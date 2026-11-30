@@ -128,6 +128,12 @@ msgstr "Als Frage formulierter Kommentar"
 msgid "Completion could not be proven"
 msgstr "Abschluss konnte nicht bewiesen werden"
 
+msgid "Condition the logic check could not decide in time"
+msgstr "Bedingung, die die Logikprüfung nicht rechtzeitig entscheiden konnte"
+
+msgid "The logic check did not finish in time"
+msgstr "Die Logikprüfung wurde nicht rechtzeitig abgeschlossen"
+
 msgid "Condition on a value that never changes"
 msgstr "Bedingung für einen Wert, der sich nie ändert"
 

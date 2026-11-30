@@ -424,12 +424,24 @@ def create_flow_blueprint(
         English. Before a walk is read (or when the id named none) the
         browser's language decides. Called only where a sentence is about to be
         rendered, never on the answering path.
+
+        A preview run is not a survey: it has no language, respondent or
+        campaign of its own, and nothing may read ``surveys`` for it. It is
+        walked in its questionnaire's language, so its questionnaire goes down
+        the ``questionnaire=`` lane and ``survey`` stays ``None`` (#2522).
         """
-        return respondent_locale(
-            repository,
-            survey=getattr(g, "_askalot_flow_walk", None),
-            accept_language=request.headers.get("Accept-Language"),
-        )
+        walk = getattr(g, "_askalot_flow_walk", None)
+        accept_language = request.headers.get("Accept-Language")
+        if walk is not None and _store().kind == "preview":
+            questionnaire = repository.get_questionnaire(walk.questionnaire_id, include_deleted=True)
+            if questionnaire is None:
+                raise LookupError(
+                    f"questionnaire {walk.questionnaire_id} decides this preview's language but cannot be read"
+                )
+            return respondent_locale(
+                repository, questionnaire=questionnaire, accept_language=accept_language
+            )
+        return respondent_locale(repository, survey=walk, accept_language=accept_language)
 
     def _failed(action: str, error: Exception):
         """The one answer to an unexpected flow failure (#2198): logged by class

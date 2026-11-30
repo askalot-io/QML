@@ -125,6 +125,12 @@ msgstr "Kérdésként megfogalmazott megjegyzés"
 msgid "Completion could not be proven"
 msgstr "A kitölthetőség nem bizonyítható"
 
+msgid "Condition the logic check could not decide in time"
+msgstr "A logikai ellenőrzés által időben el nem döntött feltétel"
+
+msgid "The logic check did not finish in time"
+msgstr "A logikai ellenőrzés nem fejeződött be az időkorláton belül"
+
 msgid "Condition on a value that never changes"
 msgstr "Soha nem változó értékre vonatkozó feltétel"
 

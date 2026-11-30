@@ -19,8 +19,10 @@ Both routes share one bound per process (#2253, D124): at most
 so an editor page sees "busy" at once instead of waiting into its own 45 s
 timeout. A validation also stops at the first phase boundary past
 ``time_cap_seconds`` (``503 validation_over_time``): a gthread cannot be killed,
-so the cap is checked between phases (load, graph, report, findings) and an
-over-long phase still runs to its end. The guard tree keeps its own solver
+so the cap is checked between phases (load, graph, report, findings), and it
+also ends the analysis's solver budget (``z3/solver_budget.py``, #2399), so the
+Z3 phase stops within the cap plus one check rather than running to its end.
+Other work in a phase (lowering, the report) still runs to its end. The guard tree keeps its own solver
 budget (``core/qml_guard_tree.py``) and shares only the bound. Nothing outside
 the routes is bounded: the template catalog build calls ``validation_answer``
 directly, and Portor's ``validate_qml_file`` and the publish gate drive
@@ -196,6 +198,12 @@ def _validation_payload(
 
     # Initialize ValidationProcessor
     processor = ValidationProcessor(state, language=language)
+    budget = processor.engine.static_builder.solver_budget
+    if deadline is not None:
+        # The request's cap bounds the solver work itself, not only the phase
+        # boundaries (#2399): checks past it answer unknown unsolved, and the
+        # next ``_within`` refuses the whole answer.
+        budget.end_by(deadline)
     _within(deadline)
 
     # Get topology statistics from the engine
@@ -238,8 +246,9 @@ def _validation_payload(
 
     # Generate comprehensive validation report
     validation_report = processor.generate_validation_report()
-    # No check past the report: what remains (the findings) is cheap, and an
-    # answer this close to done is worth more than a "not checked".
+    # No phase check past the report: what remains (the findings) is cheap, and
+    # an answer this close to done is worth more than a "not checked", unless
+    # the cap cut one of its solver checks short (below).
 
     # The graded findings themselves (#728). The diagram's two Z3 axes
     # colour three of the twenty finding types; without this list the
@@ -250,6 +259,11 @@ def _validation_payload(
     # O(items^2) solver work and this is the interactive edit-validate
     # loop, not the gate; the gate passes deep=True on its own path.
     validation_issues = processor.to_issues()
+    if deadline is not None and budget.cut_short:
+        # The cap ended a check of the report or the findings (#2399): its
+        # ``undecided_check`` / ``global_unknown`` would be the cap's, not the
+        # questionnaire's, so the answer is refused, not reported.
+        raise ValidationOverTime
 
     logger.debug(f"Validation completed for {qml_name}")
 

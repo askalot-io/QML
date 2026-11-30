@@ -55,6 +55,8 @@ ISSUE_TYPE_LABELS: dict[str, str] = {
     "globally_false_postcondition": N_("Answer check that always fails"),
     "global_unsat": N_("No respondent can complete the questionnaire"),
     "global_unknown": N_("Completion could not be proven"),
+    "undecided_check": N_("Condition the logic check could not decide in time"),
+    "validation_incomplete": N_("The logic check did not finish in time"),
     "dependency_cycle": N_("Items depend on each other in a cycle"),
     "accumulated_dead_code": N_("Item unreachable once earlier answers are given"),
     "group_dependency": N_("Items in a capped group depend on each other"),

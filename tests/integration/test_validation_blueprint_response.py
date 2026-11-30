@@ -32,7 +32,8 @@ body, and ``POST /guard-tree``, the Tree view's on-demand answer for it:
   never run more than N answers at once, the overflow is answered ``503
   validation_busy`` with ``Retry-After`` within the wait, a validation past its
   time cap stops at a phase boundary (``503 validation_over_time``) and frees its
-  slot, and a non-positive bound is refused at registration;
+  slot, the cap also bounds the solver checks themselves (#2399), and a
+  non-positive bound is refused at registration;
 - the validation answer carries no guard tree; ``POST /guard-tree`` answers it
   for the same body, refuses what ``/validation`` refuses, and is what
   ``guard_tree_answer`` answers.
@@ -489,6 +490,66 @@ class TestConcurrentValidationsAreBounded:
             assert first.status_code == 503 and first.get_json()["error"] == "validation_over_time"
             second = client.post(TREE_ROUTE, json={"content": "title: x", "name": "doc.qml"})
         assert second.status_code != 503, "the over-time run released its slot"
+
+    def test_the_cap_bounds_the_solver_work_itself(self, monkeypatch):
+        """#2399: a classification Z3 cannot finish answers ``503
+        validation_over_time`` within the cap plus one check, not after every
+        check has run its own timeout."""
+        nonlinear = """
+qmlVersion: "2.9"
+questionnaire:
+  title: Capped
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_a
+          kind: Question
+          title: A
+          input: {control: Editbox, min: 2, max: 3000000}
+        - id: q_b
+          kind: Question
+          title: B
+          input: {control: Editbox, min: 2, max: 3000000}
+        - id: r
+          kind: Question
+          title: R
+          precondition:
+            - predicate: q_a.outcome * q_b.outcome == 1000036000099
+          input: {control: Switch}
+"""
+        from askalot_qml.z3 import solver_budget
+
+        # A per-check timeout well past the cap, so only the cap can end the check.
+        monkeypatch.setattr(solver_budget, "CHECK_TIMEOUT_MS", 6_000)
+        app = self._app(max_concurrent=1, busy_wait_seconds=0.2, time_cap_seconds=1)
+        with app.test_client() as client:
+            started = time.monotonic()
+            resp = client.post(ROUTE, json={"content": nonlinear, "name": "doc.qml"})
+            elapsed = time.monotonic() - started
+
+        assert resp.status_code == 503 and resp.get_json()["error"] == "validation_over_time"
+        assert elapsed < 2.5, f"the capped validation took {elapsed:.1f}s"
+
+    def test_a_cap_that_ends_during_the_findings_refuses_the_answer(self, monkeypatch):
+        """#2399: findings made after the cap would be the cap's, so the
+        answer is refused instead of reporting them."""
+        from askalot_qml.core.validation_processor import ValidationProcessor
+
+        real = ValidationProcessor.to_issues
+
+        def to_issues_after_the_cap(self, *args, **kwargs):
+            self.engine.static_builder.solver_budget.end_by(time.monotonic() - 1)
+            return real(self, *args, **kwargs)
+
+        monkeypatch.setattr(ValidationProcessor, "to_issues", to_issues_after_the_cap)
+        with pytest.raises(vb.ValidationOverTime):
+            validation_answer(
+                (FIXTURES / "defect_unreachable.qml").read_text(),
+                "doc.qml",
+                content_origin="editor",
+                deadline=time.monotonic() + 60,
+            )
 
     def test_validation_answer_without_a_deadline_runs_to_the_end(self):
         body, status = validation_answer((FIXTURES / "defect_unreachable.qml").read_text(), "doc.qml", content_origin="editor")

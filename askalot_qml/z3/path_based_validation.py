@@ -24,7 +24,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from z3 import BoolRef, Not, Solver, sat, unsat
+from z3 import BoolRef, Not, Solver, sat, unknown, unsat
 
 from askalot_qml.z3.static_builder import StaticBuilder
 
@@ -223,10 +223,25 @@ class PathBasedValidator:
         P_i, _ = compiled_conditions[item_id]
 
         # Check per-item reachability: SAT(B ∧ P_i)?
+        # Not ``== sat``: an undecided check (#2561) claims nothing, so it must
+        # not read as NEVER here, nor as dead code below.
+        budget = self.builder.solver_budget
         solver.push()
         solver.add(P_i)
-        per_item_reachable = solver.check() == sat
+        per_item_result = budget.check(solver, item_id=item_id, what="reachability")
         solver.pop()
+        if per_item_result == unknown:
+            # Whether P_i can hold at all is undecided (#2561): no accumulated
+            # finding can then blame earlier answers, so nothing is claimed.
+            return ItemReachabilityResult(
+                item_id=item_id,
+                per_item_status="CONDITIONAL",
+                accumulated_reachable=True,
+                is_dead_code=False,
+                predecessors=predecessors,
+                message="Reachability was not decided within the solver budget",
+            )
+        per_item_reachable = per_item_result == sat
 
         # Determine per-item status
         if not per_item_reachable:
@@ -235,7 +250,7 @@ class PathBasedValidator:
             # Check if always reachable: UNSAT(B ∧ ¬P_i)?
             solver.push()
             solver.add(Not(P_i))
-            always_reachable = solver.check() == unsat
+            always_reachable = budget.check(solver, item_id=item_id, what="reachability") == unsat
             solver.pop()
             per_item_status = "ALWAYS" if always_reachable else "CONDITIONAL"
 
@@ -274,8 +289,10 @@ class PathBasedValidator:
 
         # Check SAT(A_i ∧ P_i)
         solver.add(P_i)
-        accumulated_reachable = solver.check() == sat
+        accumulated_result = budget.check(solver, item_id=item_id, what="dead_code")
         solver.pop()
+        accumulated_reachable = accumulated_result != unsat
+        accumulated_undecided = accumulated_result == unknown
 
         # Dead code: CONDITIONAL per-item but not accumulated-reachable.
         #
@@ -304,6 +321,8 @@ class PathBasedValidator:
                 "Warning: ALWAYS reachable per-item but accumulated constraints "
                 "make it unreachable. This may indicate conflicting postconditions."
             )
+        elif accumulated_undecided:
+            message = "Accumulated reachability was not decided within the solver budget"
         else:
             message = "Item is reachable under accumulated constraints"
 

@@ -24,6 +24,8 @@ Tests the store seam:
 - A paused campaign takes no new answer (403 ``campaign_not_fielding``), while
   a respondent who had already answered may answer on and finish; a reset and
   a resume are refused outside fielding (#1285).
+- Finishing a preview answers 200 in its questionnaire's language, since a
+  preview run has no language of its own (#2522).
 - A fielded survey that was ever completed is never reset (409
   ``survey_completed``, nothing written), a resumed one included; an
   in-progress one is, and a completed preview still resets (#1293).
@@ -205,6 +207,30 @@ class TestAPreviewWalkNeverTouchesSurveys:
         # Surveys is probed once to resolve the store — a lookup that returns
         # nothing. What must never happen is a survey WRITE; see below.
         assert repo.survey_writes == [], f"surveys was written: {repo.survey_writes}"
+
+    def test_finishing_a_preview_answers_200_in_the_questionnaires_language(self):
+        """#2522: a preview run has no language of its own; its sentences are
+        drawn in its questionnaire's, whatever the browser asks, and a second
+        finish says it is already completed instead of failing."""
+        repo = _RecordingRepo()
+        repo._questionnaire.language = "hu"
+        client = _client(repo, ("org-1", "org-slug", PREVIEW_ID))
+        client.get(f"/api/flow/current-item?survey_id={PREVIEW_ID}")
+
+        resp = client.post(
+            "/api/flow/finish", json={"survey_id": PREVIEW_ID}, headers={"Accept-Language": "de"}
+        )
+
+        assert resp.status_code == 200, resp.get_data(as_text=True)
+        assert resp.get_json()["status"] == "success"
+        assert resp.get_json()["message"] == "A kérdőívet sikeresen befejezte"
+        assert repo._previews[PREVIEW_ID].status == "completed"
+        assert repo.survey_writes == []
+
+        again = client.post("/api/flow/finish", json={"survey_id": PREVIEW_ID})
+
+        assert again.status_code == 200, again.get_data(as_text=True)
+        assert again.get_json()["status"] == "already_completed"
 
     def test_answering_writes_the_preview_store_and_not_surveys(self):
         repo = _RecordingRepo()
@@ -514,7 +540,8 @@ class TestResetOfAFieldedSurvey:
 
     def test_a_completed_preview_still_resets(self):
         repo, client = self._answered(PREVIEW_ID)
-        client.post("/api/flow/finish", json={"survey_id": PREVIEW_ID})
+        finished = client.post("/api/flow/finish", json={"survey_id": PREVIEW_ID})
+        assert finished.status_code == 200, finished.get_data(as_text=True)
 
         resp = client.post("/api/flow/reset", json={"survey_id": PREVIEW_ID})
 

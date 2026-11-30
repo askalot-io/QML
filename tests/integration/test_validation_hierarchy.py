@@ -16,9 +16,17 @@ reachability base):
 - The full base still carries the frozen constant, so a postcondition on a frozen
   variable still fires the INFEASIBLE / globally-false machinery.
 
+And the solver budget (#2561): a nonlinear gate Z3 cannot decide returns within
+the budget with an ``undecided_check`` warning and no verdict, its linear twin
+keeps its verdict, a check past the deadline answers ``unknown`` unsolved, an
+exhausted whole-analysis budget blocks publication (``validation_incomplete``),
+and an undecided check never becomes an ``unreachable_item``, INFEASIBLE,
+dead-code, unsafe-reference or conflicting-item finding.
+
 Reference: askalot-io/docs thesis/chapters/comprehensive_validation.tex
 """
 
+import copy
 import unittest
 from pathlib import Path
 
@@ -601,6 +609,230 @@ class TestFrozenGateReachability(unittest.TestCase):
         self.assertEqual(
             unreachable, [], f"q_gate must not raise a false unreachable_item error, got {issues}"
         )
+
+
+
+_NONLINEAR_GATE_QML = """
+qmlVersion: "2.9"
+questionnaire:
+  title: Solver budget
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_a
+          kind: Question
+          title: First factor
+          input:
+            control: Editbox
+            min: 2
+            max: 3000000
+        - id: q_b
+          kind: Question
+          title: Second factor
+          input:
+            control: Editbox
+            min: 2
+            max: 3000000
+        - id: r
+          kind: Question
+          title: Shown when the product matches
+          precondition:
+            - predicate: q_a.outcome * q_b.outcome == {target}
+          input:
+            control: Switch
+"""
+
+
+@pytest.mark.integration
+class TestSolverBudget:
+    """#2561: every validation check is bounded, and an undecided one is a
+    visible warning that claims nothing (owner decision D163)."""
+
+    @pytest.fixture(autouse=True)
+    def _short_budget(self, monkeypatch):
+        from askalot_qml.z3 import solver_budget
+
+        monkeypatch.setattr(solver_budget, "CHECK_TIMEOUT_MS", 300)
+        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 20.0)
+
+    @staticmethod
+    def _gate(target: int):
+        import time
+
+        from askalot_qml.core.publish_gate import evaluate_publish_gate_content
+
+        started = time.monotonic()
+        result = evaluate_publish_gate_content(_NONLINEAR_GATE_QML.format(target=target))
+        return result, time.monotonic() - started
+
+    def test_a_nonlinear_gate_returns_within_the_budget(self):
+        # 1000036000099 = 1000003 × 1000033: a factoring problem Z3 does not
+        # finish; unbounded, the gate never returned.
+        result, elapsed = self._gate(1000036000099)
+
+        assert elapsed < 20.0, f"the gate took {elapsed:.1f}s"
+        assert result.ok, [i for i in result.issues if i["severity"] == "error"]
+        undecided = [i for i in result.issues if i["type"] == "undecided_check"]
+        assert [i["item_id"] for i in undecided] == ["r"]
+        assert undecided[0]["severity"] == "warning"
+        assert "whether its precondition can hold" in undecided[0]["message"]
+        # Nothing is claimed about r: no unreachable or dead-code finding.
+        assert not [i for i in result.issues if i["item_id"] == "r" and i["type"] != "undecided_check"]
+
+    def test_a_linear_gate_keeps_its_verdict(self):
+        result, _ = self._gate(12)
+
+        assert result.ok
+        assert not [i for i in result.issues if i["type"] == "undecided_check"]
+        engine = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(_NONLINEAR_GATE_QML.format(target=12))))
+        assert ItemClassifier(engine.static_builder).classify_item("r")["precondition"]["status"] == "CONDITIONAL"
+
+    def test_an_undecided_check_is_never_a_verdict(self):
+        import time
+
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import Int, Solver, sat, unknown
+
+        class _CountingSolver:
+            """A real solver that counts the checks it is asked to run."""
+
+            def __init__(self):
+                self.solver = Solver()
+                self.solver.add(Int("x") > 0)
+                self.checks = 0
+
+            def set(self, *args):
+                self.solver.set(*args)
+
+            def check(self):
+                self.checks += 1
+                return self.solver.check()
+
+        budget = SolverBudget(check_timeout_ms=1_000, total_seconds=0.5)
+        solver = _CountingSolver()
+        assert budget.check(solver, item_id="q", what="reachability") == sat
+
+        time.sleep(0.6)
+
+        # Past the deadline a check is not solved at all, and answers unknown.
+        assert budget.check(solver, item_id="q", what="dead_code") == unknown
+        assert solver.checks == 1
+        assert budget.undecided == {"q": ["dead_code"]}
+
+    def test_running_out_of_the_whole_budget_blocks_publication(self, monkeypatch):
+        """Owner, 2026-11-27: one hard check is a warning, but an analysis whose
+        whole budget ran out is unfinished, so it is a blocking error."""
+        from askalot_qml.z3 import solver_budget
+
+        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 0.5)
+        result, _ = self._gate(1000036000099)
+
+        assert not result.ok
+        assert [i["type"] for i in result.issues if i["severity"] == "error"] == ["validation_incomplete"]
+
+    def test_level_4_claims_nothing_for_an_undecided_gate(self):
+        engine = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(
+            _NONLINEAR_GATE_QML.format(target=1000036000099)
+        )))
+        result = PathBasedValidator(engine.static_builder, engine.topology).validate()
+
+        assert result.item_results["r"].per_item_status == "CONDITIONAL"
+        assert not result.item_results["r"].is_dead_code
+
+    @staticmethod
+    def _processor(*items: dict) -> ValidationProcessor:
+        doc = {
+            "title": "budget",
+            "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
+            "items": [{"blockId": "b1", "kind": "Question", "title": i["id"], **i} for i in items],
+        }
+        return ValidationProcessor(QMLState(doc))
+
+    _RADIO = {"control": "Radio", "labels": {1: "one", 2: "two"}}
+
+    @staticmethod
+    def _undecide(processor: ValidationProcessor, *, what: str, times: int) -> None:
+        """Make the first ``times`` checks named ``what`` answer unknown, unsolved."""
+        from z3 import unknown
+
+        budget = processor.engine.static_builder.solver_budget
+        real = budget.check
+        left = {"n": times}
+
+        def check(solver, *, item_id, what: str = what, _what=what):
+            if what == _what and left["n"] > 0:
+                left["n"] -= 1
+                budget._record(item_id, what)
+                return unknown
+            return real(solver, item_id=item_id, what=what)
+
+        budget.check = check
+
+    def test_an_undecided_code_answer_is_not_reported_unreachable(self):
+        """#2259's exemption left undecided: no ``unreachable_item`` error."""
+        processor = self._processor({"id": "a", "input": self._RADIO, "codeBlock": "b.outcome = 1"}, {"id": "b", "input": self._RADIO})
+        self._undecide(processor, what="code_answered", times=1)
+
+        issues = [(i["type"], i["severity"]) for i in processor.to_issues() if i["item_id"] == "b"]
+
+        assert ("unreachable_item", "error") not in issues
+        assert ("undecided_check", "warning") in issues
+
+    def test_an_undecided_vacuity_check_claims_no_infeasible_postcondition(self):
+        """UNSAT(B ∧ P ∧ Q) with P's satisfiability undecided may only mean P
+        is impossible, so INFEASIBLE is not claimed."""
+        items = (
+            {"id": "a", "input": self._RADIO, "codeBlock": "v = 3"},
+            {"id": "c", "input": self._RADIO, "postcondition": [{"predicate": "v > 5"}]},
+        )
+        decided = self._processor(*items)
+        assert decided.get_item_classifications()["c"]["postcondition"]["invariant"] == "INFEASIBLE"
+
+        processor = self._processor(*items)
+        self._undecide(processor, what="postcondition", times=1)
+
+        assert processor.get_item_classifications()["c"]["postcondition"]["invariant"] == "CONSTRAINING"
+
+    def test_an_undecided_reference_check_reports_no_unsafe_reference(self):
+        loader = QMLLoader(schema_path=None)
+        doc = loader.load_from_path(str(FIXTURES_DIR / "lint_none_unsafe_reference.qml"))
+        decided = ValidationProcessor(QMLState(copy.deepcopy(doc)))
+        assert [i for i in decided.to_issues() if i["type"] == "none_unsafe_reference"]
+
+        processor = ValidationProcessor(QMLState(doc))
+        self._undecide(processor, what="reference_safety", times=10_000)
+
+        assert not [i for i in processor.to_issues() if i["type"] == "none_unsafe_reference"]
+
+    def test_an_undecided_accumulated_check_is_not_dead_code(self):
+        """Level 4: an undecided accumulated check never reads as unreachable."""
+        processor = self._processor(
+            {"id": "a", "input": self._RADIO},
+            {"id": "b", "input": self._RADIO, "precondition": [{"predicate": "a.outcome == 1"}]},
+        )
+        self._undecide(processor, what="dead_code", times=10_000)
+        engine = processor.engine
+        result = PathBasedValidator(engine.static_builder, engine.topology).validate()
+
+        assert result.item_results["b"].per_item_status == "CONDITIONAL"
+        assert not result.item_results["b"].is_dead_code
+
+    def test_an_undecided_step_names_no_conflicting_item(self):
+        items = (
+            {"id": "a", "input": self._RADIO, "postcondition": [{"predicate": "a.outcome == 1"}]},
+            {"id": "b", "input": self._RADIO},
+            {"id": "c", "input": self._RADIO, "postcondition": [{"predicate": "a.outcome == 2"}]},
+        )
+        decided = self._processor(*items)
+        assert GlobalFormula(decided.engine.static_builder).get_conflicting_items() == ["c"]
+
+        processor = self._processor(*items)
+        # The first undecided check is the whole formula's (it is not proven
+        # satisfiable, so localization runs); the second is the first step.
+        self._undecide(processor, what="global", times=2)
+
+        assert GlobalFormula(processor.engine.static_builder).get_conflicting_items() == []
 
 
 if __name__ == "__main__":

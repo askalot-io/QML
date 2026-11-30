@@ -24,7 +24,7 @@ from askalot_common.i18n import (
 )
 from askalot_common.i18n.language_names import questionnaire_language_name
 from askalot_common.tracing import create_span
-from z3 import And, Not, Solver, sat, unsat
+from z3 import And, Not, Solver, sat
 
 from askalot_qml.core.controls import label_keys
 from askalot_qml.core.qml_engine import QMLEngine
@@ -819,8 +819,11 @@ class ValidationProcessor:
                         ),
                     }
                 )
-            # Unreachable items (NEVER reachable)
-            elif pre_status == "NEVER":
+            # Unreachable items (NEVER reachable), unless whether code answers
+            # them was left undecided (#2561: ``undecided_check`` reports it).
+            elif pre_status == "NEVER" and not classification.get("precondition", {}).get(
+                "code_answered_undecided"
+            ):
                 issues.append(
                     {
                         "item_id": item_id,
@@ -1297,6 +1300,85 @@ class ValidationProcessor:
         # admissible on the interactive path beside the structural lints.
         issues.extend(self._unsafe_code_issues())
 
+        # Undecided-check finding (WARNING, #2561). Last, because every solver
+        # check above has then run under the analysis's budget.
+        issues.extend(self._undecided_check_issues())
+
+        return issues
+
+    #: What each budgeted check decides, as named in an ``undecided_check``
+    #: message (``SolverBudget.check``'s ``what``).
+    _UNDECIDED_CHECK_WORDS: dict[str, str] = {
+        "reachability": "whether its precondition can hold",
+        "postcondition": "whether its postcondition can pass",
+        "code_answered": "whether code answers it before it is asked",
+        "dead_code": "whether earlier answers make it unreachable",
+        "reference_safety": "whether the answers its precondition reads are given",
+        "uninitialized_read": "whether a variable it reads is always set first",
+    }
+
+    def _undecided_check_issues(self) -> list[dict[str, Any]]:
+        """One ``undecided_check`` WARNING per item a bounded check left open (#2561).
+
+        A check that ran out of its budget (``z3/solver_budget.py``), or that Z3
+        itself answered ``unknown``, claims nothing: the item keeps the
+        CONDITIONAL / CONSTRAINING reading and no finding is made from it. This
+        warning is how that becomes visible (owner decision D163, 2026-11-27):
+        it never blocks publication. Undecided whole-questionnaire checks are
+        reported by Level 2 as ``global_unknown`` and are not repeated here.
+
+        The one exception is the whole-analysis budget running out
+        (``SolverBudget.cut_short``): every check after it went unmade, easy
+        ones too, so the analysis is unfinished and a real error may be
+        missing. That is one ``validation_incomplete`` ERROR, which blocks
+        publication (owner, 2026-11-27); the editor's capped route refuses
+        such an answer outright (``503 validation_over_time``).
+        """
+        budget = self.engine.static_builder.solver_budget
+        issues: list[dict[str, Any]] = []
+        if budget.cut_short:
+            # The whole-analysis budget ran out (owner, 2026-11-27): checks
+            # after it were not made at all, easy ones included, so an
+            # undecided finding no longer marks a hard condition but an
+            # unfinished analysis, and errors may be missing. That blocks.
+            issues.append(
+                {
+                    "item_id": None,
+                    "severity": "error",
+                    "type": "validation_incomplete",
+                    "message": (
+                        "The logic check ran out of its time budget before it finished, so "
+                        "some items were not checked and the questionnaire's soundness is "
+                        "unknown."
+                    ),
+                    "suggestion": (
+                        "Simplify the conditions the undecided_check warnings name (products "
+                        "or powers of two answers are the usual cause), then check again."
+                    ),
+                }
+            )
+        for item_id, checks in budget.undecided.items():
+            if item_id is None:
+                continue
+            words = "; ".join(self._UNDECIDED_CHECK_WORDS.get(check, check) for check in checks)
+            issues.append(
+                {
+                    "item_id": item_id,
+                    "severity": "warning",
+                    "type": "undecided_check",
+                    "message": (
+                        f"The logic check could not decide (it ran out of time, or the solver "
+                        f"gave up) {words} "
+                        f"for '{item_id}', so nothing is claimed about it: it is treated as "
+                        "possibly shown and its checks as possibly failing."
+                    ),
+                    "suggestion": (
+                        "Simplify the conditions that involve this item: a product or power "
+                        "of two answers is the usual cause. Prefer comparisons of each answer "
+                        "with a fixed number."
+                    ),
+                }
+            )
         return issues
 
     def _unsafe_code_issues(self) -> list[dict[str, Any]]:
@@ -1580,7 +1662,9 @@ class ValidationProcessor:
                 solver.push()
                 solver.add(owner_gate)
                 solver.add(Not(builder.compile_conditions(referenced, _gate(referenced), kind="precondition")))
-                answer = solver.check() == unsat
+                # Not ``== unsat``: an undecided check (#2561) claims nothing,
+                # so it must not report the reference as unsafe.
+                answer = builder.solver_budget.check(solver, item_id=owner_id, what="reference_safety") != sat
                 solver.pop()
                 return answer
             except Exception as e:
@@ -1804,7 +1888,7 @@ class ValidationProcessor:
                     for assigner in assigners[name]:
                         if order[assigner] < order[reader]:
                             solver.add(Not(ran(assigner, name)))
-                    return solver.check() == sat
+                    return builder.solver_budget.check(solver, item_id=reader, what="uninitialized_read") == sat
                 finally:
                     solver.pop()
             except Exception as e:

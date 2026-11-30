@@ -129,6 +129,12 @@ msgstr "Commentaire formulé comme une question"
 msgid "Completion could not be proven"
 msgstr "Complétion impossible à démontrer"
 
+msgid "Condition the logic check could not decide in time"
+msgstr "Condition que la vérification logique n'a pas pu trancher à temps"
+
+msgid "The logic check did not finish in time"
+msgstr "La vérification logique n'a pas pu se terminer à temps"
+
 msgid "Condition on a value that never changes"
 msgstr "Condition sur une valeur qui ne change jamais"
 

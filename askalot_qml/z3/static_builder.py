@@ -39,9 +39,9 @@ from z3 import (
     is_const,
     is_false,
     is_true,
-    sat,
     simplify,
     substitute,
+    unknown,
     unsat,
 )
 
@@ -57,6 +57,7 @@ from askalot_qml.predicate_ast import (
     outcome_reads,
     outcome_ref_name,
 )
+from askalot_qml.z3.solver_budget import SolverBudget
 
 #: The prefix of the Bool a None test mints per predicate (``_lower_none_test``):
 #: ``answered@{item_id}#{n}``; ``StaticBuilder.answered_mint`` says what each was minted for.
@@ -1553,6 +1554,9 @@ class StaticBuilder:
         # (watchdog, IPC) can trigger Python GC which corrupts shared AST state.
         # Each StaticBuilder gets its own context so all Z3 objects are isolated.
         self.ctx = Context()
+        # Bounds every solver check of this analysis, and records what it left
+        # undecided (#2561, z3/solver_budget.py).
+        self.solver_budget = SolverBudget()
 
         # SSA version tracking: variable_name -> current_version
         self.version_map: dict[str, int] = {}
@@ -8904,12 +8908,15 @@ class StaticBuilder:
             self._place_gates[item_id] = (formula, exact, gaps)
         return self._place_gates[item_id]
 
-    def answered_by_code_only(self, item_id: str) -> bool:
+    def answered_by_code_only(self, item_id: str) -> bool | None:
         """Whether ``item_id`` is never asked only because a codeBlock answers
         it before the walk reaches it, in every walk where its gate holds
         (#2259): its gate without that conjunct is satisfiable over the
         reachability base, and in each such world the code answered it. Such
-        an item has an answer, so it is not unreachable (``code_answered_item``)."""
+        an item has an answer, so it is not unreachable (``code_answered_item``).
+
+        ``None`` when a check of it was left undecided (#2561): the exemption is
+        then unknown, and the caller must not report the item unreachable."""
         answered = self._code_answered(item_id)
         if answered is None:
             return False
@@ -8919,10 +8926,16 @@ class StaticBuilder:
             return False
         solver = Solver(ctx=self.ctx)
         solver.add(self.get_reachability_base(), gate)
-        if solver.check() != sat:
+        gate_holds = self.solver_budget.check(solver, item_id=item_id, what="code_answered")
+        if gate_holds == unsat:
             return False
+        if gate_holds == unknown:
+            return None
         solver.add(Not(answered))
-        return solver.check() == unsat
+        always_coded = self.solver_budget.check(solver, item_id=item_id, what="code_answered")
+        if always_coded == unknown:
+            return None
+        return always_coded == unsat
 
     def _gate_predicates(self, item_id: str) -> tuple[str, ...]:
         """The item's effective precondition predicates, as compiled for it."""

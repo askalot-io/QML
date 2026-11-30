@@ -5,6 +5,7 @@ from askalot_common.profiling import profile_block
 from z3 import (
     Not,
     Solver,
+    sat,
     unsat,
 )
 
@@ -55,6 +56,13 @@ class ItemClassifier:
                 }
 
             details = self.builder.item_details[item_id]
+
+            def check(solver: Solver, what: str):
+                # Every check is bounded (#2561). An ``unknown`` answer claims
+                # nothing: each verdict below needs ``unsat``, so an undecided
+                # check leaves ALWAYS/NEVER/TAUTOLOGICAL/INFEASIBLE unclaimed,
+                # and the budget records it for the ``undecided_check`` finding.
+                return self.builder.solver_budget.check(solver, item_id=item_id, what=what)
 
             # Check if item has postconditions
             has_postconditions = bool(details["postconditions"])
@@ -107,12 +115,12 @@ class ItemClassifier:
             with profile_block("z3_precondition_check", {"item_id": item_id}):
                 reachability_solver.push()
                 reachability_solver.add(Not(P_form))
-                precondition_always = reachability_solver.check() == unsat
+                precondition_always = check(reachability_solver, "reachability") == unsat
                 reachability_solver.pop()
 
                 reachability_solver.push()
                 reachability_solver.add(P_form)
-                precondition_never = reachability_solver.check() == unsat
+                precondition_never = check(reachability_solver, "reachability") == unsat
                 reachability_solver.pop()
 
             # Classification-safety: an item registered as
@@ -156,23 +164,28 @@ class ItemClassifier:
                     # the vacuous label into an INFEASIBLE error).
                     full_solver.push()
                     full_solver.add(P_form)
-                    vacuous_under_base = full_solver.check() == unsat
+                    vacuous_result = check(full_solver, "postcondition")
                     full_solver.pop()
+                    vacuous_under_base = vacuous_result == unsat
+                    # The gate is proven able to hold only on ``sat``; when that
+                    # was left undecided (#2561) an UNSAT(B ∧ P ∧ Q) below may
+                    # only mean P is impossible, so INFEASIBLE is not claimed.
+                    gate_can_hold = vacuous_result == sat
                     tautological_under_P = vacuous_under_base
-                    if Q_true is not None and not vacuous_under_base:
+                    if Q_true is not None and gate_can_hold:
                         full_solver.push()
                         full_solver.add(P_form, Not(Q_true))
-                        tautological_under_P = full_solver.check() == unsat
+                        tautological_under_P = check(full_solver, "postcondition") == unsat
                         full_solver.pop()
 
                     full_solver.push()
                     full_solver.add(P_form, Q_form)
-                    infeasible_under_P = full_solver.check() == unsat
+                    infeasible_under_P = check(full_solver, "postcondition") == unsat
                     full_solver.pop()
 
                 if tautological_under_P:
                     post_invariant = "TAUTOLOGICAL"
-                elif infeasible_under_P:
+                elif infeasible_under_P and gate_can_hold:
                     post_invariant = "INFEASIBLE"
                 else:
                     post_invariant = "CONSTRAINING"
@@ -190,14 +203,14 @@ class ItemClassifier:
                 with profile_block("z3_global_flags_check", {"item_id": item_id}):
                     full_solver.push()
                     full_solver.add(Q_form)
-                    q_globally_false = full_solver.check() == unsat
+                    q_globally_false = check(full_solver, "postcondition") == unsat
                     full_solver.pop()
 
                     q_globally_true = False
                     if Q_true is not None:
                         full_solver.push()
                         full_solver.add(Not(Q_true))
-                        q_globally_true = full_solver.check() == unsat
+                        q_globally_true = check(full_solver, "postcondition") == unsat
                         full_solver.pop()
             else:
                 # Items without postconditions have no global Q flags
@@ -210,10 +223,16 @@ class ItemClassifier:
             coverage_gaps = list(self.builder.coverage_gaps.get(item_id, []))
 
             precondition: dict[str, Any] = {"status": pre_status}
-            if pre_status == "NEVER" and self.builder.answered_by_code_only(item_id):
-                # Never asked because code answers it first on every walk
-                # (#2259): its answer exists, so it is no dead item.
-                precondition["code_answered"] = True
+            if pre_status == "NEVER":
+                code_answered = self.builder.answered_by_code_only(item_id)
+                if code_answered:
+                    # Never asked because code answers it first on every walk
+                    # (#2259): its answer exists, so it is no dead item.
+                    precondition["code_answered"] = True
+                elif code_answered is None:
+                    # Whether code answers it was left undecided (#2561): the
+                    # item is not reported unreachable on a check never made.
+                    precondition["code_answered_undecided"] = True
             return {
                 "precondition": precondition,
                 "postcondition": {
