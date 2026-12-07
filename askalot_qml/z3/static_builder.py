@@ -80,6 +80,19 @@ _UNKNOWN = frozenset({_ANY})
 #: Builtins that answer a number or raise, whatever they are given.
 _NUMERIC_CALLS = frozenset({"abs", "bool", "int", "len", "round", "sum"})
 
+#: Calls a codeBlock value lowers when their arguments do (``_lower_call_value``);
+#: any other call leaves the assigned variable free (#2492, ``_unlowered_construct``).
+_LOWERED_VALUE_CALLS = frozenset({"abs", "int", "sum"})
+
+#: Operators a codeBlock value never lowers through, as the warning names them (#2492).
+_UNLOWERED_OPERATORS: dict[type, str] = {
+    ast.Pow: "the '**' operator",
+    ast.LShift: "the '<<' operator",
+    ast.RShift: "the '>>' operator",
+    ast.BitOr: "the '|' operator",
+    ast.BitXor: "the '^' operator",
+}
+
 
 class _Operand(enum.Enum):
     """How a comparison with a string literal lowers through its operand
@@ -551,20 +564,29 @@ def _scoped_name(item_id: str, *scope: object) -> str:
 _DECLARED_LIST_LENGTHS = {"rows": "rows_len", "columns": "cols_len", "questions": "questions_len"}
 
 
-def _merge_gaps(
-    *gap_lists: tuple[tuple[int, list[str] | None, list[str] | None, bool], ...],
-) -> tuple[tuple[int, list[str] | None, list[str] | None, bool], ...]:
+#: One condition's gap from a lowering (``_lower_conditions``): its index, the
+#: items whose raise on None it could not place (wide), the names it read
+#: undecided, whether its lowering failed, and the variables it read whose
+#: value a codeBlock computed in a form the model does not lower (#2492).
+_ConditionGap = tuple[int, list[str] | None, list[str] | None, bool, list[str] | None]
+
+
+def _merge_gaps(*gap_lists: tuple[_ConditionGap, ...]) -> tuple[_ConditionGap, ...]:
     """Conditions' gaps (``_lower_conditions``) from several lowerings of the
-    same conditions, one per condition: the union of its wide items and
-    undecided reads, failed if any lowering failed."""
-    merged: dict[int, tuple[list[str], list[str], bool]] = {}
+    same conditions, one per condition: the union of its wide items,
+    undecided reads and unverified reads, failed if any lowering failed."""
+    merged: dict[int, tuple[list[str], list[str], bool, list[str]]] = {}
     for gaps in gap_lists:
-        for idx, wide, undecided, failed in gaps:
-            items, reads, fault = merged.get(idx, ([], [], False))
+        for idx, wide, undecided, failed, unverified in gaps:
+            items, reads, fault, unlowered = merged.get(idx, ([], [], False, []))
             items += [w for w in wide or [] if w not in items]
             reads += [u for u in undecided or [] if u not in reads]
-            merged[idx] = (items, reads, fault or failed)
-    return tuple((idx, items or None, reads or None, fault) for idx, (items, reads, fault) in sorted(merged.items()))
+            unlowered += [v for v in unverified or [] if v not in unlowered]
+            merged[idx] = (items, reads, fault or failed, unlowered)
+    return tuple(
+        (idx, items or None, reads or None, fault, unlowered or None)
+        for idx, (items, reads, fault, unlowered) in sorted(merged.items())
+    )
 
 
 def _bound_in_scope(node: ast.Name, parents: dict[ast.AST, ast.AST]) -> bool:
@@ -1701,7 +1723,7 @@ class StaticBuilder:
         self._pre_stores: dict[str, dict[int, BoolRef]] = {}
         self._block_unheld = False
         self._place_gates: dict[
-            str, tuple[BoolRef, bool, tuple[tuple[int, list[str] | None, list[str] | None, bool], ...]]
+            str, tuple[BoolRef, bool, tuple[_ConditionGap, ...]]
         ] = {}
         # The same gates without the code-answered conjunct (#2259,
         # ``answered_by_code_only``).
@@ -1760,13 +1782,27 @@ class StaticBuilder:
         # undecided. ``_code_mints`` counts the free values minted in code.
         self._undecided_variables: set[str] = set()
         self._code_mints = 0
+        # #2492: per SSA version (``_ssa_key``), the constructs a codeBlock or
+        # codeInit computed it with that the model does not lower (a loop, an
+        # unpacking, a call such as ``bool()`` or ``len()``, a comprehension
+        # it cannot unroll), or that a version it was computed from carries
+        # (``_register_variable_assignment``). Such a version is a free Int,
+        # sound but unconstrained, so a condition reading it is checked
+        # against no value; ``_unverified_reads`` collects, for the condition
+        # being compiled, the variables it read at such a version
+        # (``_note_unverified``), and the condition's gap names them
+        # (``inexact_condition``). Exactness is untouched: the condition is
+        # exact in every world the model admits, and the free Int only admits
+        # more of them, so every verdict over it stands.
+        self._unverified_versions: dict[str, tuple[str, ...]] = {}
+        self._unverified_reads: list[str] | None = None
         # The one free Int of each answer or matrix cell a store may put text into
         # (``_unmodelled_read``).
         self._stored_reads: dict[str, ExprRef] = {}
         # Whether the predicate being compiled failed (``_compile_predicate``).
         self._compile_failed = False
         # What the last ``_compile_predicate`` left undecided and whether it failed.
-        self._last_compile: tuple[list[str], bool] = ([], False)
+        self._last_compile: tuple[list[str], bool, list[str]] = ([], False, [])
 
         # Domain constraints D_i(S_i) - only min/max and enumeration constraints
         # These define the valid value space for each item variable
@@ -2472,7 +2508,7 @@ class StaticBuilder:
         """``{(block id, kind, condition_idx): {field: items}}``: for each block
         condition with a coverage gap, the union over its items of the items
         each gap names in ``wide_items``, ``skippable_items``,
-        ``ternary_items`` and ``undecided_reads`` (#1817).
+        ``ternary_items``, ``undecided_reads`` and ``unverified_reads`` (#1817).
 
         The block predicate lowers in each item's own context, where the item's
         own outcome is answered and another member's may not be, so each item's
@@ -2487,7 +2523,7 @@ class StaticBuilder:
                 if scope != "block":
                     continue
                 reads = merged.setdefault((owner, gap["kind"], idx), {})
-                for field in ("wide_items", "skippable_items", "ternary_items", "undecided_reads"):
+                for field in ("wide_items", "skippable_items", "ternary_items", "undecided_reads", "unverified_reads"):
                     names = reads.setdefault(field, [])
                     names.extend(n for n in gap.get(field) or [] if n not in names)
         return merged
@@ -3370,6 +3406,22 @@ class StaticBuilder:
         ast.ClassDef,
     )
 
+    # How an author reads each unfollowed statement, for the ``inexact_condition``
+    # warning on a condition reading what it assigns (#2492).
+    _UNFOLLOWED_CONSTRUCTS: dict[type, str] = {
+        ast.For: "a for loop",
+        ast.AsyncFor: "a for loop",
+        ast.While: "a while loop",
+        ast.With: "a with block",
+        ast.AsyncWith: "a with block",
+        ast.Try: "a try block",
+        ast.TryStar: "a try block",
+        ast.Match: "a match statement",
+        ast.FunctionDef: "a function definition",
+        ast.AsyncFunctionDef: "a function definition",
+        ast.ClassDef: "a class definition",
+    }
+
     def _lower_code_assignments(
         self, tree: ast.Module, context_id: str, parent_map: dict, reads: _CodeReads
     ) -> None:
@@ -3576,7 +3628,13 @@ class StaticBuilder:
                     if path is not None:
                         z3_value = self._on_path(path, z3_value, self._path_old_value(var_name, context_id))
                     self._register_variable_assignment(
-                        var_name, z3_value, rhs_deps, context_id, binds=self._binds_for_certain(node, path, context_id, reads)
+                        var_name,
+                        z3_value,
+                        rhs_deps,
+                        context_id,
+                        binds=self._binds_for_certain(node, path, context_id, reads),
+                        unverified=self._unlowered_value(value_node, value),
+                        keeps_old=path is not None or old is not None,
                     )
             elif isinstance(target, ast.Attribute) and target.attr == "outcome":
                 # Handle item.outcome = expr (e.g., q_total.outcome = q1.outcome + q2.outcome)
@@ -3599,7 +3657,19 @@ class StaticBuilder:
                 deps = self._extract_dependencies_from_ast(node.value) | enclosing_deps
                 for name in ast.walk(target):
                     if isinstance(name, ast.Name) and name.id not in self.item_vars:
-                        self._register_variable_assignment(name.id, None, set(deps), context_id)
+                        self._register_variable_assignment(
+                            name.id, None, set(deps), context_id, unverified="tuple unpacking"
+                        )
+
+    def _unlowered_value(self, value_node: ast.AST, value: ExprRef | None) -> str | None:
+        """The construct a codeBlock value did not lower for (#2492,
+        ``_unlowered_construct``), or ``None`` when it lowered, or when it is
+        ``None`` or text: a ``None`` store is read as raising
+        (``_none_variables``) and text is the string model's
+        (``undecided_reads``), each reported its own way."""
+        if value is not None or is_none_literal(value_node) or self._carries_string(value_node):
+            return None
+        return self._unlowered_construct(value_node)
 
     def _read_back(self, target: ast.expr) -> ast.expr | None:
         """A read of what assignment target ``target`` holds (a name, an
@@ -3644,9 +3714,15 @@ class StaticBuilder:
                     # ``s += 1`` raises on a string, ``s += "a"`` makes one.
                     rhs_z3 = None
                 old_z3 = self._get_current_z3_var(var_name)
-                z3_value = reads.guarded(node, self._apply_aug_op(node.op, old_z3, rhs_z3, node.value), old_z3)
+                applied = self._apply_aug_op(node.op, old_z3, rhs_z3, node.value)
+                z3_value = reads.guarded(node, applied, old_z3)
                 z3_value = self._on_path(path, z3_value, old_z3)
-                self._register_variable_assignment(var_name, z3_value, rhs_deps, context_id)
+                unverified = self._unlowered_value(node.value, rhs_z3)
+                if unverified is None and rhs_z3 is not None and applied is None:
+                    # The value lowered, the operator did not (``**=``, a
+                    # ``//=`` by a variable).
+                    unverified = _UNLOWERED_OPERATORS.get(type(node.op), f"the '{ast.unparse(node)}' update")
+                self._register_variable_assignment(var_name, z3_value, rhs_deps, context_id, unverified=unverified)
         elif isinstance(target, ast.Subscript):
             # ``m.outcome[0][1] += v`` reads and writes one cell.
             item_id, indices = self._outcome_subscript(target)
@@ -3747,9 +3823,10 @@ class StaticBuilder:
                         widened.setdefault(name.id, set()).update(widened_deps)
         for name in self._bound_names(statement):
             widened.setdefault(name, set())
+        construct = self._UNFOLLOWED_CONSTRUCTS.get(type(statement), f"a {type(statement).__name__} statement")
         for var_name, deps in widened.items():
             if var_name not in self.item_vars:
-                self._register_variable_assignment(var_name, None, deps, context_id)
+                self._register_variable_assignment(var_name, None, deps, context_id, unverified=construct)
 
     @staticmethod
     def _bound_names(node: ast.AST) -> set[str]:
@@ -3789,7 +3866,9 @@ class StaticBuilder:
             if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name)
         }
         for name in sorted(names - set(self.item_vars)):
-            self._register_variable_assignment(name, None, set(), context_id)
+            self._register_variable_assignment(
+                name, None, set(), context_id, unverified="an assignment expression (:=)"
+            )
 
     def _lower_code_value(
         self, node: ast.AST, context_id: str, reads: _CodeReads, *, encoded: bool = False
@@ -3833,16 +3912,50 @@ class StaticBuilder:
         return not self._block_unheld and self._plain_writer(context_id) and is_true(self._writer_ran(context_id))
 
     def _register_variable_assignment(
-        self, var_name: str, z3_value: ExprRef | None, deps: set[str], context_id: str, *, binds: bool = False
+        self,
+        var_name: str,
+        z3_value: ExprRef | None,
+        deps: set[str],
+        context_id: str,
+        *,
+        binds: bool = False,
+        unverified: str | None = None,
+        keeps_old: bool = False,
     ):
         """Register an SSA variable assignment with dependencies and Z3
         constraint; ``binds`` when it certainly runs once its block is reached
-        (``_binds_for_certain``)."""
+        (``_binds_for_certain``); ``unverified`` names the construct the model
+        did not lower when the value is left free for one (#2492).
+
+        The new version carries that construct, and every construct of the
+        versions its value reads (its ``var:`` dependencies, the target's own
+        version before this write for ``v = v + 1``), so ``w = v + 1`` after
+        ``v = bool(k)`` is reported as unverified too, and a later exact
+        write (``v = 0``) is not. ``keeps_old``: the new version is the
+        version before this write where the write is not reached (under an
+        ``if``, or where an earlier read raises), so it carries that
+        version's constructs too: ``if k > 9: v = 0`` after ``v = bool(k)``
+        still leaves ``v`` free off the branch."""
         before_version = self.version_map.get(var_name)
+        constructs: list[str] = [unverified] if unverified else []
+        if keeps_old and before_version is not None:
+            constructs.extend(
+                c for c in self._unverified_versions.get(_ssa_key(var_name, before_version), ()) if c not in constructs
+            )
+        for dep in sorted(deps):
+            if not dep.startswith("var:"):
+                continue
+            name = dep[4:]
+            version = before_version if name == var_name else self.version_map.get(name)
+            if version is not None:
+                inherited = self._unverified_versions.get(_ssa_key(name, version), ())
+                constructs.extend(c for c in inherited if c not in constructs)
         new_version = self._get_next_version(var_name)
         if binds:
             self._binding_versions.add((var_name, new_version))
         versioned_name = _ssa_key(var_name, new_version)
+        if constructs:
+            self._unverified_versions[versioned_name] = tuple(constructs)
         var_node = f"var:{var_name}"
 
         # Create Z3 variable for this version
@@ -4380,6 +4493,7 @@ class StaticBuilder:
         """Get current Z3 variable for a given variable name."""
         if var_name in self.item_vars:
             return self.item_vars[var_name]
+        self._note_unverified(var_name)
         if var_name in self._open_reads:
             return self._open_reads[var_name]
 
@@ -4393,6 +4507,63 @@ class StaticBuilder:
         self.z3_vars[_ssa_key(var_name, 0)] = z3_var
         self.version_map[var_name] = 0
         return z3_var
+
+    def _read_constructs(self, var_name: str) -> tuple[str, ...]:
+        """The unlowered constructs (#2492) of the version of ``var_name`` a
+        read sees now: any version's for an open read (``_runtime_versions``:
+        it may be any of them), else the current one's."""
+        if var_name in self._open_reads:
+            found: list[str] = []
+            for version, _ in self.version_history.get(var_name, []):
+                found.extend(c for c in self._unverified_versions.get(_ssa_key(var_name, version), ()) if c not in found)
+            return tuple(found)
+        version = self.version_map.get(var_name)
+        return () if version is None else self._unverified_versions.get(_ssa_key(var_name, version), ())
+
+    def _note_unverified(self, var_name: str) -> None:
+        """Record ``var_name`` as read unverified by the condition being
+        compiled (``_compile_predicate``) when the version it reads was
+        computed in a form the model does not lower (#2492). A codeBlock
+        reads none here (``_unverified_reads`` is ``None`` then): what it
+        computes from such a version carries the construct on instead
+        (``_register_variable_assignment``)."""
+        if self._unverified_reads is None or var_name in self._unverified_reads:
+            return
+        if self._read_constructs(var_name):
+            self._unverified_reads.append(var_name)
+
+    def unverified_constructs(self, var_name: str) -> list[str]:
+        """Every construct the model does not lower that computed some
+        version of ``var_name`` (#2492), in the order first met, for the
+        ``inexact_condition`` message: ``["bool()"]``, ``["a while loop"]``."""
+        found: list[str] = []
+        for version, _ in self.version_history.get(var_name, []):
+            found.extend(c for c in self._unverified_versions.get(_ssa_key(var_name, version), ()) if c not in found)
+        return found
+
+    @staticmethod
+    def _unlowered_construct(node: ast.AST) -> str:
+        """The construct that keeps a codeBlock value from lowering, named for
+        an author (#2492): the outermost comprehension (``a comprehension``,
+        only one over ``range(...)`` of literals unrolls) or call the value
+        lowering does not hold (``bool()``, ``len()``, ``min()``,
+        ``math.floor()``), found
+        breadth first, or an operator it does not hold (``**``, a ``//`` by a
+        variable), else a generic phrase. ``sum`` / ``int`` /
+        ``abs`` lower when their arguments do, so the cause is inside them."""
+        for sub in ast.walk(node):
+            if isinstance(sub, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+                return "a comprehension"
+            if isinstance(sub, ast.Call):
+                if not (isinstance(sub.func, ast.Name) and sub.func.id in _LOWERED_VALUE_CALLS):
+                    return f"{ast.unparse(sub.func)}()"
+            if isinstance(sub, ast.BinOp) and type(sub.op) in _UNLOWERED_OPERATORS:
+                return _UNLOWERED_OPERATORS[type(sub.op)]
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.FloorDiv, ast.Mod)):
+                right = sub.right
+                if not (isinstance(right, ast.Constant) and type(right.value) is int and right.value > 0):
+                    return f"'{'//' if isinstance(sub.op, ast.FloorDiv) else '%'}' by a value other than a positive whole literal"
+        return "an expression the static model does not hold"
 
     def _unsupported_node_kinds(self, tree: ast.AST) -> list[str]:
         """Return AST node-type names of nodes the static translator can't lower.
@@ -4450,6 +4621,8 @@ class StaticBuilder:
         wide_items: list[str] | None = None,
         ternary_items: list[str] | None = None,
         undecided_reads: list[str] | None = None,
+        unverified_reads: list[str] | None = None,
+        matrix_set_items: list[str] | None = None,
     ) -> None:
         """Record a coverage gap (R13) and emit a one-shot WARNING (R7).
 
@@ -4462,7 +4635,8 @@ class StaticBuilder:
         the Range cause. ``group_items`` likewise names the QuestionGroups it
         read, or a codeBlock wrote, in a form the model does not hold (#184),
         ``matrix_items`` the MatrixQuestions it read other than cell by
-        cell (#1781), and ``skippable_items`` the Questions a refused
+        cell (#1781), ``matrix_set_items`` those of them it read only as
+        cells that may be unanswered put into a set (#2449), and ``skippable_items`` the Questions a refused
         ``len(set([...])) == k`` holds that may read ``None`` (#1799), and
         ``ternary_items`` the skippable Questions it read through a ternary
         branch (#1867).
@@ -4472,6 +4646,10 @@ class StaticBuilder:
         (#1815). ``undecided_reads`` names the variables and items a condition
         that did lower compares with a string through a free Bool
         (``_string_choice``): what it decides about them is not proven.
+        ``unverified_reads`` names the variables a condition read at a version
+        a codeBlock computed in a form the model does not lower (#2492,
+        ``unverified_constructs`` says which): a free Int, so no contradiction
+        through them is found.
         """
         gaps = self.coverage_gaps.setdefault(item_id, [])
         # Deduplicate by (kind, condition_idx) — same condition shouldn't log twice.
@@ -4489,6 +4667,8 @@ class StaticBuilder:
             gap["group_items"] = list(group_items)
         if matrix_items:
             gap["matrix_items"] = list(matrix_items)
+        if matrix_set_items:
+            gap["matrix_set_items"] = list(matrix_set_items)
         if skippable_items:
             gap["skippable_items"] = list(skippable_items)
         if ternary_items:
@@ -4497,7 +4677,18 @@ class StaticBuilder:
             gap["wide_items"] = list(wide_items)
         if undecided_reads:
             gap["undecided_reads"] = list(undecided_reads)
+        if unverified_reads:
+            gap["unverified_reads"] = list(unverified_reads)
         gaps.append(gap)
+        if unverified_reads and not wide_items and not undecided_reads:
+            self.logger.warning(
+                "static validator read %s in %s on %s #%d at a value code computes in a form it does not lower",
+                unverified_reads,
+                kind,
+                item_id,
+                condition_idx,
+            )
+            return
         if undecided_reads and not wide_items:
             self.logger.warning(
                 "static validator left a comparison of %s with a string undecided in %s on %s #%d",
@@ -5347,6 +5538,7 @@ class StaticBuilder:
                         matrix_items,
                         skippable_items,
                         ternary_items=ternary_items,
+                        matrix_set_items=self._matrix_set_reads(tree.body, matrix_items),
                     )
 
             # Return only item dependencies for backward compatibility
@@ -5686,6 +5878,32 @@ class StaticBuilder:
             if nullable_cell or (depth != 2 and not (depth == 0 and id(node) in none_operands)):
                 found.append(item_id)
         return found
+
+    def _matrix_set_reads(self, tree: ast.AST, matrix_items: list[str]) -> list[str]:
+        """Of ``matrix_items`` (``_unlowered_matrix_reads``), those named only
+        because a cell that may be unanswered is read into ``set(...)``
+        (``len(set([...])) == k``, #2449): the condition reads cells, not the
+        whole answer or a row, and the cause is the ``None`` member a set
+        holds. The warning then names that cause and a verified rewrite
+        instead of the whole-or-row message."""
+        if not matrix_items:
+            return []
+        parents = self._build_parent_map(tree)
+        none_operands = {id(operand) for operand in none_test_operands(tree)}
+        in_set: set[str] = set()
+        other: set[str] = set()
+        for node in ast.walk(tree):
+            item_id = outcome_ref_name(node)
+            if item_id not in matrix_items:
+                continue
+            top, depth = self._subscript_top(node, parents)
+            if depth == 0 and id(node) in none_operands:
+                continue
+            if depth == 2 and self._in_set(top, parents) and not self._slot_through_ternary(top, parents):
+                in_set.add(item_id)
+            elif depth != 2 or self._slot_through_ternary(top, parents):
+                other.add(item_id)
+        return [item_id for item_id in matrix_items if item_id in in_set and item_id not in other]
 
     @staticmethod
     def _subscript_top(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> tuple[ast.AST, int]:
@@ -8790,7 +9008,7 @@ class StaticBuilder:
             formula, exact, gaps, minted = cached
             formula = self._remint(formula, minted)
         if record_wide:
-            for idx, wide, undecided, failed in gaps:
+            for idx, wide, undecided, failed, unverified in gaps:
                 if failed:
                     # A fault in the lowering is a skipped condition, never a silent one.
                     self._record_coverage_gap(item_id, kind, idx, ["Error"])
@@ -8800,7 +9018,15 @@ class StaticBuilder:
                     # build pass skips them): a withheld verdict is never silent
                     # (#1815), and neither is a comparison with text left
                     # undecided (``_note_undecided``).
-                    self._record_coverage_gap(item_id, kind, idx, [], wide_items=wide, undecided_reads=undecided)
+                    self._record_coverage_gap(
+                        item_id,
+                        kind,
+                        idx,
+                        [],
+                        wide_items=wide,
+                        undecided_reads=undecided,
+                        unverified_reads=unverified,
+                    )
         return formula, exact
 
     def _mint(self, make: Callable[[], Any]) -> Any:
@@ -8829,7 +9055,7 @@ class StaticBuilder:
 
     def _lower_conditions(
         self, item_id: str, predicates: tuple[str, ...], kind: ConditionKind, blank: bool
-    ) -> tuple[BoolRef, bool, tuple[tuple[int, list[str] | None, list[str] | None, bool], ...]]:
+    ) -> tuple[BoolRef, bool, tuple[_ConditionGap, ...]]:
         """Lower ``item_id``'s ``predicates`` (``_compile_conditions``):
         ``(conjunction of those that lowered, whether every one lowered exact,
         each condition's gap: (index, wide items, undecided reads, whether its
@@ -8887,7 +9113,7 @@ class StaticBuilder:
 
     def _place_gate(
         self, item_id: str
-    ) -> tuple[BoolRef, bool, tuple[tuple[int, list[str] | None, list[str] | None, bool], ...]]:
+    ) -> tuple[BoolRef, bool, tuple[_ConditionGap, ...]]:
         """The item's gate at its place (#2260), lowered once and shared by its
         precondition's and its other conditions' compiles (``_lower_conditions``),
         so asked-at-its-place reads one state in both; what it mints belongs to
@@ -8943,11 +9169,11 @@ class StaticBuilder:
 
     def _lower_conditions_at(
         self, item_id: str, predicates: tuple[str, ...], kind: ConditionKind, blank: bool, *, late: bool
-    ) -> tuple[BoolRef, bool, tuple[tuple[int, list[str] | None, list[str] | None, bool], ...]]:
+    ) -> tuple[BoolRef, bool, tuple[_ConditionGap, ...]]:
         """``_lower_conditions`` at the item's place, or with what a later
         codeBlock may write free (``late``)."""
         compiled_conditions = []
-        gaps: list[tuple[int, list[str] | None, list[str] | None, bool]] = []
+        gaps: list[_ConditionGap] = []
         exact = True
         at_submission = self._built and item_id in self._submission_versions
         outer_versions = self._enter_submission(item_id, late=late) if at_submission else None
@@ -8956,15 +9182,20 @@ class StaticBuilder:
             for idx, predicate in enumerate(predicates):
                 if predicate:
                     compiled, wide = self._compile_predicate(predicate, item_id, kind, blank=blank)
-                    undecided, failed = self._last_compile
+                    undecided, failed, unverified = self._last_compile
                     # An undecided read leaves the condition wider than it is:
-                    # its consumers claim only what a wider formula proves.
+                    # its consumers claim only what a wider formula proves. An
+                    # unverified read (#2492) does not: the condition is exact
+                    # in every world the model admits; the free Int only admits
+                    # more worlds than the walk has, which weakens no verdict
+                    # (a contradiction through it is just not found), so only
+                    # the check it could not make is reported.
                     if compiled is None or wide or undecided:
                         exact = False
                     if compiled is not None:
                         compiled_conditions.append(compiled)
-                    if failed or (compiled is not None and (wide or undecided)):
-                        gaps.append((idx, wide or None, list(undecided) or None, failed))
+                    if failed or (compiled is not None and (wide or undecided or unverified)):
+                        gaps.append((idx, wide or None, list(undecided) or None, failed, list(unverified) or None))
         finally:
             self._lowering_late = outer_late
             if outer_versions is not None:
@@ -9314,8 +9545,11 @@ class StaticBuilder:
         ``_last_compile``: a compile nested in another (a postcondition's
         blank acceptance, ``_blank_acceptance``) restores the outer one's on
         the way out, adding its undecided reads to them, since its formula is
-        part of the outer one, but never its failure."""
+        part of the outer one, but never its failure. The variables it read at
+        a version the model does not lower (``_note_unverified``, #2492) are
+        its own the same way."""
         outer_reads, outer_failed = self._undecided_reads, self._compile_failed
+        outer_unverified, self._unverified_reads = self._unverified_reads, []
         self._undecided_reads, self._compile_failed = [], False
         try:
             tree = self._parsed(predicate, "eval")
@@ -9332,10 +9566,14 @@ class StaticBuilder:
             self._distinct_refusals.pop(context, None)
             self._ternary_refusals.pop(context, None)
             reads, failed = self._undecided_reads or [], self._compile_failed
-            self._last_compile = (reads, failed)
+            unverified = self._unverified_reads or []
+            self._last_compile = (reads, failed, unverified)
             if outer_reads is not None:
                 outer_reads.extend(name for name in reads if name not in outer_reads)
+            if outer_unverified is not None:
+                outer_unverified.extend(name for name in unverified if name not in outer_unverified)
             self._undecided_reads, self._compile_failed = outer_reads, outer_failed
+            self._unverified_reads = outer_unverified
 
     def debug_dump(self) -> str:
         """Generate debug output."""

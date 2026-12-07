@@ -67,6 +67,7 @@ ISSUE_TYPE_LABELS: dict[str, str] = {
     "skipped_condition": N_("Condition the logic check could not verify"),
     "inexact_condition": N_("Condition verified only approximately"),
     "unsafe_code": N_("Code that is not allowed"),
+    "duplicate_id": N_("Id used more than once"),
     "write_only_variable": N_("Variable set but never read"),
     "pass_through_alias": N_("Variable that only copies another"),
     "duplicate_input_bound": N_("Answer check repeats the input limits"),

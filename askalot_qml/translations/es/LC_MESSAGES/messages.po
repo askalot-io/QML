@@ -122,6 +122,9 @@ msgstr "Error en el bloque de código"
 msgid "Code that is not allowed"
 msgstr "Código no permitido"
 
+msgid "Id used more than once"
+msgstr "Identificador usado más de una vez"
+
 msgid "Comment worded as a question"
 msgstr "Comentario redactado como pregunta"
 

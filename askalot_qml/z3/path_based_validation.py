@@ -24,9 +24,12 @@ import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
-from z3 import BoolRef, Not, Solver, sat, unknown, unsat
+from z3 import BoolRef, Not, Solver, unknown, unsat
 
 from askalot_qml.z3.static_builder import StaticBuilder
+
+#: The base the per-item checks run over (``base_solver``: B only), for the budget's per-gate memory.
+_GATE_SCOPE = "path_based.per_item"
 
 if TYPE_CHECKING:
     from askalot_qml.core.qml_topology import QMLTopology
@@ -104,23 +107,14 @@ class PathBasedValidator:
         dead_code_items = []
         topological_order = self.topology.get_topological_order() or []
 
-        # Build predecessor map from topological order
-        predecessors_map = self._build_predecessors_map(topological_order)
-
-        # Pre-compile each item's (P_i, P_i ⇒ Q_i) once and assert the domain base once
-        # into a single persistent solver, then reuse both across every per-item
-        # check. An item that is a predecessor of M others would otherwise have
-        # its P/Q recompiled M times, and the domain base rebuilt and re-asserted
-        # once per item — O(items^2) of redundant Z3 work. After the build a
+        # Pre-compile each item's (P_i, P_i ⇒ Q_i) once, so an item that is a
+        # predecessor of M others is not recompiled M times. After the build a
         # compile depends only on its item and conditions, so the formula held
         # here is the one a per-check compile would answer, up to the names of
-        # the symbols a compile mints fresh (StaticBuilder._compile_conditions),
-        # and a check asserts each item's formula once, never two copies of it;
-        # per-item constraints are scoped with push()/pop() so the shared base is
-        # never disturbed. The implication is
-        # left out when P_i did not lower whole (StaticBuilder.item_implication):
-        # a wider P_i would assume Q_i where the real gate is false and report
-        # a reachable item as dead code.
+        # the symbols a compile mints fresh (StaticBuilder._compile_conditions).
+        # The implication is left out when P_i did not lower whole
+        # (StaticBuilder.item_implication): a wider P_i would assume Q_i where
+        # the real gate is false and report a reachable item as dead code.
         base = self.builder.get_domain_base()
         compiled_conditions: dict[str, tuple[BoolRef, BoolRef]] = {
             iid: (
@@ -129,17 +123,49 @@ class PathBasedValidator:
             )
             for iid, details in self.builder.item_details.items()
         }
-        solver = Solver(ctx=self.ctx)
-        solver.add(base)
 
-        for item_id in topological_order:
+        # Two solvers, each asserting B once. ``base_solver`` holds only B and
+        # answers the per-item checks inside push()/pop(). ``prefix_solver``
+        # holds the accumulated prefix: Pred(i) is the topological prefix, so
+        # Pred(i+1) = Pred(i) ∪ {i} and each item's implication is asserted
+        # once, after its own check, and never popped (#2041): O(items)
+        # solver.add calls for the pass, where re-asserting each item's
+        # predecessors inside its own scope would be O(items²).
+        #
+        # Pred(i) is every item earlier in the topological order, not only
+        # I_i's data-flow ancestors. Accumulating a non-ancestor's implication
+        # is sound: when P_j is unsatisfiable it is vacuous, and when P_j is
+        # always true (an always-present sibling) Q_j constrains every
+        # execution reaching I_i — which is how a tax-bracket postcondition on
+        # a sibling makes a low-income item dead. Dead code therefore depends
+        # on the order; QMLTopology's stable-Kahn order (by QML file index, the
+        # one FlowProcessor follows) makes it reproducible.
+        base_solver = Solver(ctx=self.ctx)
+        base_solver.add(base)
+        prefix_solver = Solver(ctx=self.ctx)
+        prefix_solver.add(base)
+        # Per-item checks are solved once per distinct precondition formula
+        # (the budget's ``check_gate``). A block's gate is composed into each
+        # member, so a 786-item questionnaire holds only a few hundred
+        # distinct P_i; Z3 hash-conses ASTs, so equal formulas share an id
+        # within the builder's context.
+
+        for idx, item_id in enumerate(topological_order):
             result = self._check_item_reachability(
-                item_id, predecessors_map, solver, compiled_conditions
+                item_id,
+                topological_order[:idx],
+                base_solver,
+                prefix_solver,
+                compiled_conditions,
             )
             item_results[item_id] = result
 
             if result.is_dead_code:
                 dead_code_items.append(item_id)
+
+            compiled = compiled_conditions.get(item_id)
+            if compiled is not None:
+                prefix_solver.add(compiled[1])
 
         has_dead_code = len(dead_code_items) > 0
         message = (
@@ -155,42 +181,12 @@ class PathBasedValidator:
             message=message,
         )
 
-    def _build_predecessors_map(self, topological_order: list[str]) -> dict[str, list[str]]:
-        """
-        Build Pred(i) for each item: every item earlier in the topological order.
-
-        Per the accumulated-reachability definition, Pred(i) = {j : I_j ≺ I_i} —
-        all items preceding I_i in the topological order, NOT only I_i's data-flow
-        ancestors. Accumulating a non-ancestor predecessor's implication
-        (P_j ⇒ Q_j) is sound: when P_j is unsatisfiable the implication is vacuous,
-        and when P_j is always true (an always-present sibling) its postcondition
-        Q_j genuinely constrains every execution that reaches I_i. This is what
-        lets accumulated reachability catch dead code whose killing constraint is
-        carried by an always-present sibling rather than a direct ancestor (e.g.
-        a tax-bracket postcondition that forces a lower bound on income, making a
-        sibling low-income item unreachable).
-
-        Consequently dead-code detection depends on the topological order.
-        QMLTopology emits a deterministic stable-Kahn order (keyed by QML file
-        index) — the same canonical order the runtime FlowProcessor follows — so
-        the result is reproducible for a given questionnaire.
-
-        Args:
-            topological_order: Items in topological order
-
-        Returns:
-            Dict mapping item_id to list of predecessor item_ids
-        """
-        return {
-            item_id: list(topological_order[:idx])
-            for idx, item_id in enumerate(topological_order)
-        }
-
     def _check_item_reachability(
         self,
         item_id: str,
-        predecessors_map: dict[str, list[str]],
-        solver: Solver,
+        predecessors: list[str],
+        base_solver: Solver,
+        prefix_solver: Solver,
         compiled_conditions: dict[str, tuple[BoolRef, BoolRef]],
     ) -> ItemReachabilityResult:
         """
@@ -198,10 +194,13 @@ class PathBasedValidator:
 
         Args:
             item_id: The item to check
-            predecessors_map: Map of item_id to predecessor list
-            solver: Shared persistent solver with the domain base B already
-                asserted. Every check here is wrapped in ``push()`` / ``pop()``
-                so the base is asserted once for the whole pass, not per item.
+            predecessors: Pred(i), every item before this one in the
+                topological order
+            base_solver: Solver holding only the domain base B; every check
+                here is wrapped in ``push()`` / ``pop()``.
+            prefix_solver: Solver holding B and the implications of every
+                item before this one in the topological order, i.e. A_i. The
+                caller adds this item's implication after the check.
             compiled_conditions: Pre-compiled (P_i, P_i ⇒ Q_i) per item.
 
         Returns:
@@ -217,20 +216,11 @@ class PathBasedValidator:
                 message="Item not found in builder details",
             )
 
-        predecessors = predecessors_map.get(item_id, [])
-
         # First, get per-item precondition status (pre-compiled in validate()).
         P_i, _ = compiled_conditions[item_id]
 
-        # Check per-item reachability: SAT(B ∧ P_i)?
-        # Not ``== sat``: an undecided check (#2561) claims nothing, so it must
-        # not read as NEVER here, nor as dead code below.
-        budget = self.builder.solver_budget
-        solver.push()
-        solver.add(P_i)
-        per_item_result = budget.check(solver, item_id=item_id, what="reachability")
-        solver.pop()
-        if per_item_result == unknown:
+        per_item_status = self._per_item_status(item_id, P_i, base_solver)
+        if per_item_status is None:
             # Whether P_i can hold at all is undecided (#2561): no accumulated
             # finding can then blame earlier answers, so nothing is claimed.
             return ItemReachabilityResult(
@@ -241,18 +231,6 @@ class PathBasedValidator:
                 predecessors=predecessors,
                 message="Reachability was not decided within the solver budget",
             )
-        per_item_reachable = per_item_result == sat
-
-        # Determine per-item status
-        if not per_item_reachable:
-            per_item_status = "NEVER"
-        else:
-            # Check if always reachable: UNSAT(B ∧ ¬P_i)?
-            solver.push()
-            solver.add(Not(P_i))
-            always_reachable = budget.check(solver, item_id=item_id, what="reachability") == unsat
-            solver.pop()
-            per_item_status = "ALWAYS" if always_reachable else "CONDITIONAL"
 
         # If per-item is NEVER, no need to check accumulated (already unreachable)
         if per_item_status == "NEVER":
@@ -277,20 +255,11 @@ class PathBasedValidator:
                 message="Item is ALWAYS reachable with no dependencies",
             )
 
-        # Build accumulated formula: A_i = B ∧ ∧{j∈Pred(i)}(P_j ⇒ Q_j) on the
-        # shared base solver, scoped by push()/pop() so it reverts to just B.
-        solver.push()
-
-        # Add implications from all predecessors (P/Q pre-compiled in validate()).
-        for pred_id in predecessors:
-            pred_compiled = compiled_conditions.get(pred_id)
-            if pred_compiled is not None:
-                solver.add(pred_compiled[1])
-
-        # Check SAT(A_i ∧ P_i)
-        solver.add(P_i)
-        accumulated_result = budget.check(solver, item_id=item_id, what="dead_code")
-        solver.pop()
+        # Check SAT(A_i ∧ P_i): the prefix solver already holds A_i.
+        prefix_solver.push()
+        prefix_solver.add(P_i)
+        accumulated_result = self.builder.solver_budget.check(prefix_solver, item_id=item_id, what="dead_code")
+        prefix_solver.pop()
         accumulated_reachable = accumulated_result != unsat
         accumulated_undecided = accumulated_result == unknown
 
@@ -334,6 +303,27 @@ class PathBasedValidator:
             predecessors=predecessors,
             message=message,
         )
+
+    def _per_item_status(self, item_id: str, P_i: BoolRef, base_solver: Solver) -> str | None:
+        """NEVER, ALWAYS or CONDITIONAL for P_i over B; ``None`` if undecided.
+
+        Each check is solved once per distinct P_i: the budget's
+        ``check_gate`` remembers its answer by P_i's AST id, and an undecided
+        one is still recorded as an ``undecided_check`` for every item behind
+        the gate (#2629). An undecided ALWAYS check answers CONDITIONAL: it
+        claims only that P_i can hold.
+        """
+        budget = self.builder.solver_budget
+        # SAT(B ∧ P_i)? Not ``== sat``: an undecided check claims nothing, so
+        # it must not read as NEVER.
+        reachable = budget.check_gate(base_solver, P_i, scope=_GATE_SCOPE, item_id=item_id, what="reachability")
+        if reachable == unknown:
+            return None
+        if reachable == unsat:
+            return "NEVER"
+        # UNSAT(B ∧ ¬P_i)?
+        always = budget.check_gate(base_solver, Not(P_i), scope=_GATE_SCOPE, item_id=item_id, what="reachability")
+        return "ALWAYS" if always == unsat else "CONDITIONAL"
 
     def get_dead_code_items(self) -> list[str]:
         """

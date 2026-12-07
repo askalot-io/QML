@@ -394,8 +394,8 @@ def _quality_gate_density(
 
 
 def inexact_gap_withholds_nothing(classification: Mapping[str, Any], gap: Mapping[str, Any]) -> bool:
-    """Whether an inexact condition's gap (``wide_items``, ``undecided_reads``)
-    withholds no verdict, so neither the ``inexact_condition`` warning nor D4
+    """Whether an inexact condition's gap (``wide_items``, ``undecided_reads``,
+    ``unverified_reads``) withholds no verdict, so neither the ``inexact_condition`` warning nor D4
     counts it: the item is unreachable (its postcondition vacuous, its
     precondition NEVER) or its postcondition INFEASIBLE, which a wider formula
     still proves and an error already reports."""
@@ -415,7 +415,9 @@ def _verification_coverage(
     A predicate that fell back to runtime enforcement (unsupported AST node),
     reads a Textarea's text (free text has no Z3 model: only a comparison with
     a number is decided, anything else about the text is not), or contains a
-    phantom name is authored logic the formal layer does not verify. ``group_dependency`` gaps are
+    phantom name, or reads a variable a codeBlock computed in a form the
+    model does not lower (#2492, ``unverified_reads``), is authored logic the
+    formal layer does not verify. ``group_dependency`` gaps are
     excluded — those are structural errors, not verification degradation, and
     so is an inexact condition that withholds no verdict
     (``inexact_gap_withholds_nothing``): D4 counts what the report shows.
@@ -438,7 +440,9 @@ def _verification_coverage(
             kind = gap.get("kind", "")
             if kind == "group_dependency":
                 continue
-            if (gap.get("wide_items") or gap.get("undecided_reads")) and inexact_gap_withholds_nothing(
+            if (
+                gap.get("wide_items") or gap.get("undecided_reads") or gap.get("unverified_reads")
+            ) and inexact_gap_withholds_nothing(
                 classifications.get(owner_id, {}), gap
             ):
                 continue
@@ -459,6 +463,9 @@ def _verification_coverage(
             elif gap.get("undecided_reads"):
                 reads = block_reads[key]["undecided_reads"] if scope == "block" else gap["undecided_reads"]
                 detail = f"{kind} leaves what it decides about {', '.join(reads)} undecided"
+            elif gap.get("unverified_reads"):
+                reads = block_reads[key]["unverified_reads"] if scope == "block" else gap["unverified_reads"]
+                detail = f"{kind} reads {', '.join(reads)}, computed in a form the validator does not verify"
             elif kind == "undefined_name":
                 detail = f"phantom identifier '{gap.get('identifier', '?')}'"
             elif kind == "textarea_in_predicate":

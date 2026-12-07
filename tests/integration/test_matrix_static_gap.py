@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 """Integration tests proving static Z3 validation classifies matrix postconditions.
 
-Verifies the three documented matrix patterns (symmetry, fixed-sum,
-ranking/distinctness) reach the static validator as ``CONSTRAINING``
-classifications under ``ItemClassifier``. The runtime side is covered by
-``test_matrix_constraints.py``.
+Tests which documented matrix patterns the static validator verifies:
+- symmetry and fixed-sum lower: ``CONSTRAINING`` with no skipped-condition gap
+- ranking as ``len(set([...cells...])) == k`` over cells that may be
+  unanswered is skipped (a gap naming the cells-in-a-set cause, #2449), and
+  its warning suggests only verified forms, never the set form
+- the pairwise ``!=`` rewrite the warning suggests lowers, and its
+  contradiction is found
+- Range matrix ends, whole-answer and row reads, code-written cells
+
+These integration tests run real fixtures through the builder and the
+classifier, and tell "lowered" from "skipped" by the coverage gap, since a
+skipped postcondition is classified ``CONSTRAINING`` too. The runtime side is
+covered by ``test_matrix_constraints.py``.
 
 A Range matrix cell is a ``[low, high]`` pair (#1474,
 ``fixtures/range_matrix.qml``): each cell holds two bounded variables,
@@ -16,7 +25,8 @@ Static-builder language support relied on:
 - ``ast.Subscript`` two-level reads (``X.outcome[j][k]``)
 - ``ast.ListComp`` / ``GeneratorExp`` static unrolling
 - Fold lowering: ``sum`` → ``z3.Sum``, ``all`` / ``any`` → ``z3.And`` / ``z3.Or``,
-  ``len(set([…])) == k`` → ``z3.Distinct``
+  ``len(set([…])) == k`` → ``z3.Distinct`` only over values that cannot be
+  ``None`` (a cell that may be unanswered is a ``None`` member of the set)
 - Two-arg ``range(start, stop)``
 - Per-cell ``item_{id}@{r}@{c}`` Z3 variables for ``MatrixQuestion`` items
   (``item_{id}@{r}@{c}@lo`` / ``@hi`` for a Range matrix)
@@ -55,40 +65,73 @@ def create_engine(filename: str) -> QMLEngine:
 @pytest.mark.integration
 @pytest.mark.z3
 class TestMatrixStaticGap:
-    """Z3 validator should classify each matrix postcondition as CONSTRAINING."""
+    """Each documented matrix pattern is either lowered (``CONSTRAINING`` and
+    no skipped-condition gap) or reported skipped. A skipped postcondition falls back to
+    ``CONSTRAINING`` too, so the classification alone cannot tell them apart:
+    the gap does (#2449)."""
 
-    def test_symmetry_postcondition_is_constraining(self):
-        engine = create_engine("matrix_symmetry.qml")
-        classifier = ItemClassifier(engine.static_builder)
-        classifications = classifier.classify_all_items()
+    @staticmethod
+    def _lowered(filename: str, item_id: str) -> None:
+        engine = create_engine(filename)
+        classifications = ItemClassifier(engine.static_builder).classify_all_items()
+        postcond = classifications.get(item_id, {}).get("postcondition", {})
+        assert postcond.get("invariant") == "CONSTRAINING", postcond
+        # A skipped condition's gap names what did not lower; a lowered one
+        # records none, or only how it is wider (``wide_items``, #1815).
+        skipped = [
+            gap
+            for gap in engine.static_builder.coverage_gaps.get(item_id, [])
+            if gap["unsupported_nodes"] or gap.get("matrix_items")
+        ]
+        assert skipped == []
 
-        postcond = classifications.get("factor_relationships", {}).get("postcondition", {})
-        assert postcond.get("invariant") == "CONSTRAINING", (
-            f"Expected CONSTRAINING, got {postcond.get('invariant')}. "
-            f"Full postcond block: {postcond}"
-        )
+    def test_symmetry_postcondition_is_lowered(self):
+        self._lowered("matrix_symmetry.qml", "factor_relationships")
 
-    def test_fixed_sum_postcondition_is_constraining(self):
-        engine = create_engine("matrix_fixed_sum.qml")
-        classifier = ItemClassifier(engine.static_builder)
-        classifications = classifier.classify_all_items()
+    def test_fixed_sum_postcondition_is_lowered(self):
+        self._lowered("matrix_fixed_sum.qml", "quarterly_budget")
 
-        postcond = classifications.get("quarterly_budget", {}).get("postcondition", {})
-        assert postcond.get("invariant") == "CONSTRAINING", (
-            f"Expected CONSTRAINING, got {postcond.get('invariant')}. "
-            f"Full postcond block: {postcond}"
-        )
-
-    def test_ranking_postcondition_is_constraining(self):
+    def test_ranking_set_postcondition_is_skipped_not_verified(self):
+        """``len(set([...cells...])) == 4`` over Dropdown cells that may be
+        unanswered: an empty cell is a ``None`` member of the set, which
+        ``Distinct`` cannot hold, so the check is skipped, and the gap says it
+        is for that cause (cells in a set), not a whole or row read."""
         engine = create_engine("matrix_ranking.qml")
-        classifier = ItemClassifier(engine.static_builder)
-        classifications = classifier.classify_all_items()
+        gaps = engine.static_builder.coverage_gaps.get("product_attribute_ranks", [])
+        assert [(g["kind"], g.get("matrix_set_items")) for g in gaps] == [
+            ("postcondition", ["product_attribute_ranks"])
+        ], gaps
 
-        postcond = classifications.get("product_attribute_ranks", {}).get("postcondition", {})
-        assert postcond.get("invariant") == "CONSTRAINING", (
-            f"Expected CONSTRAINING, got {postcond.get('invariant')}. "
-            f"Full postcond block: {postcond}"
+    def test_ranking_warning_suggests_only_verified_forms(self):
+        """The warning names what was read (cells put into a set) and why it
+        was refused (a cell may be unanswered), and its suggestion never
+        recommends the set form it has just refused (#2449)."""
+        from askalot_qml.core.validation_processor import ValidationProcessor
+
+        state = create_engine("matrix_ranking.qml").state
+        issues = [i for i in ValidationProcessor(state).to_issues() if i["type"] == "skipped_condition"]
+        assert len(issues) == 1, issues
+        assert "cells of the MatrixQuestion 'product_attribute_ranks' into a set" in issues[0]["message"]
+        assert "may be unanswered" in issues[0]["message"]
+        assert "as a whole or by row" not in issues[0]["message"]
+        assert "len(set(" not in issues[0]["suggestion"]
+        assert "!=" in issues[0]["suggestion"]
+
+    def test_the_suggested_pairwise_rewrite_is_verified(self):
+        """The rewrite the warning suggests lowers (no gap), and a ranking
+        check no answer can pass through it is found INFEASIBLE."""
+        loader = QMLLoader(schema_path=None)
+        pairwise = (
+            "all([product_attribute_ranks.outcome[j][k] != product_attribute_ranks.outcome[j][l] "
+            "for j in range(3) for k in range(4) for l in range(4) if k < l])"
         )
+        for extra, expected in (("", "CONSTRAINING"), (" and product_attribute_ranks.outcome[0][0] == product_attribute_ranks.outcome[0][1]", "INFEASIBLE")):
+            data = loader.load_from_path(str(FIXTURES_DIR / "matrix_ranking.qml"))
+            data["items"][0]["postcondition"] = [{"predicate": pairwise + extra, "hint": "h"}]
+            builder = QMLEngine(QMLState(data)).static_builder
+            classifications = ItemClassifier(builder).classify_all_items()
+            assert classifications["product_attribute_ranks"]["postcondition"]["invariant"] == expected
+            assert not builder.coverage_gaps.get("product_attribute_ranks"), builder.coverage_gaps
 
 
 @pytest.mark.integration

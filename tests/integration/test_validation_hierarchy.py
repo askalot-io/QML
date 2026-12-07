@@ -21,7 +21,15 @@ the budget with an ``undecided_check`` warning and no verdict, its linear twin
 keeps its verdict, a check past the deadline answers ``unknown`` unsolved, an
 exhausted whole-analysis budget blocks publication (``validation_incomplete``),
 and an undecided check never becomes an ``unreachable_item``, INFEASIBLE,
-dead-code, unsafe-reference or conflicting-item finding.
+dead-code, unsafe-reference or conflicting-item finding. A gate Z3 itself
+leaves undecided is solved once per analysis, in the classifier and in Level 4,
+yet recorded for every item behind it, while an ``unknown`` the deadline caused
+is asked again (#2629).
+
+And Level 4's monotone prefix (#2041): an item's own implication is not in its
+accumulated check, the prefix keeps every earlier implication and asserts each
+once, and each distinct gate, decided or undecided, is solved once and an
+undecided one recorded for every item behind it.
 
 Reference: askalot-io/docs thesis/chapters/comprehensive_validation.tex
 """
@@ -753,21 +761,113 @@ class TestSolverBudget:
 
     @staticmethod
     def _undecide(processor: ValidationProcessor, *, what: str, times: int) -> None:
-        """Make the first ``times`` checks named ``what`` answer unknown, unsolved."""
+        """Make the first ``times`` checks named ``what`` answer unknown, unsolved,
+        as a Z3 timeout would (not the whole-analysis deadline)."""
         from z3 import unknown
 
         budget = processor.engine.static_builder.solver_budget
-        real = budget.check
+        real = budget._check
         left = {"n": times}
 
-        def check(solver, *, item_id, what: str = what, _what=what):
+        def _check(solver, *, item_id, what: str = what, _what=what):
             if what == _what and left["n"] > 0:
                 left["n"] -= 1
                 budget._record(item_id, what)
-                return unknown
+                return unknown, False
             return real(solver, item_id=item_id, what=what)
 
-        budget.check = check
+        budget._check = _check
+
+    @staticmethod
+    def _count_checks(processor: ValidationProcessor, *, what: str) -> list:
+        """Every check named ``what`` the budget actually ran, by item id, in order."""
+        budget = processor.engine.static_builder.solver_budget
+        real = budget._check
+        asked: list = []
+
+        def _check(solver, *, item_id, what: str, _what=what):
+            if what == _what:
+                asked.append(item_id)
+            return real(solver, item_id=item_id, what=what)
+
+        budget._check = _check
+        return asked
+
+    def test_the_classifier_solves_an_undecided_gate_once(self):
+        """Two items behind one gate Z3 cannot decide: the classifier solves
+        its two reachability checks for the first item only, and both items
+        record the undecided check (#2629)."""
+        processor = self._processor(
+            {"id": "a", "input": self._RADIO},
+            {"id": "b", "input": self._RADIO, "precondition": [{"predicate": "a.outcome == 1"}]},
+            {"id": "c", "input": self._RADIO, "precondition": [{"predicate": "a.outcome == 1"}]},
+        )
+        self._undecide(processor, what="reachability", times=10_000)
+        asked = self._count_checks(processor, what="reachability")
+
+        statuses = ItemClassifier(processor.engine.static_builder).classify_all_items()
+
+        assert asked.count("b") == 2
+        assert asked.count("c") == 0
+        undecided = processor.engine.static_builder.solver_budget.undecided
+        assert undecided.get("b") == ["reachability"]
+        assert undecided.get("c") == ["reachability"]
+        assert statuses["c"]["precondition"]["status"] == "CONDITIONAL"
+
+    def test_a_gate_the_deadline_cut_short_is_not_remembered(self):
+        """Past the whole-analysis deadline a gate answers unknown unsolved,
+        and that answer is not kept as the gate's."""
+        import time
+
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import Int, Solver, unknown
+
+        budget = SolverBudget(total_seconds=0.05)
+        solver = Solver()
+        budget.check(solver, item_id=None, what="warm")
+        time.sleep(0.1)
+
+        assert budget.check_gate(solver, Int("x") > 0, scope="s", item_id="b", what="reachability") == unknown
+        assert budget.cut_short
+        assert budget._gate_answers == {}
+
+    def test_an_answer_is_not_shared_between_solvers(self):
+        """The same gate over another solver (another base) is solved again."""
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import Int, Solver, sat, unsat
+
+        budget = SolverBudget()
+        x = Int("x")
+        wide, narrow = Solver(), Solver()
+        narrow.add(x < 0)
+
+        assert budget.check_gate(wide, x > 0, scope="s", item_id="b", what="reachability") == sat
+        assert budget.check_gate(narrow, x > 0, scope="s", item_id="b", what="reachability") == unsat
+
+    def test_an_answer_the_deadline_left_open_is_asked_again(self):
+        """An ``unknown`` because the whole analysis ran out says nothing about
+        the gate, so the next ask solves it."""
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import Int, Solver, sat, unknown
+
+        budget = SolverBudget()
+        solver = Solver()
+        x = Int("x")
+        gate = x > 0
+        real = budget._check
+        answers = iter([(unknown, True)])
+
+        def _check(solver, *, item_id, what):
+            for answer in answers:
+                budget._record(item_id, what)
+                return answer
+            return real(solver, item_id=item_id, what=what)
+
+        budget._check = _check
+
+        assert budget.check_gate(solver, gate, scope="s", item_id="b", what="reachability") == unknown
+        assert budget.check_gate(solver, gate, scope="s", item_id="c", what="reachability") == sat
+        assert budget.undecided == {"b": ["reachability"]}
 
     def test_an_undecided_code_answer_is_not_reported_unreachable(self):
         """#2259's exemption left undecided: no ``unreachable_item`` error."""
@@ -833,6 +933,155 @@ class TestSolverBudget:
         self._undecide(processor, what="global", times=2)
 
         assert GlobalFormula(processor.engine.static_builder).get_conflicting_items() == []
+
+
+@pytest.mark.integration
+class TestLevel4MonotonePrefix:
+    """#2041(a): Level 4 asserts each item's implication once, into a prefix
+    solver that only grows, and decides each distinct gate's per-item status
+    once."""
+
+    _RADIO3 = {"control": "Radio", "labels": {1: "one", 2: "two", 3: "three"}}
+
+    @staticmethod
+    def _run(processor: ValidationProcessor):
+        engine = processor.engine
+        return PathBasedValidator(engine.static_builder, engine.topology).validate()
+
+    @classmethod
+    def _validate(cls, *items: dict):
+        return cls._run(TestSolverBudget._processor(*items))
+
+    def test_an_items_own_implication_is_not_in_its_accumulated_check(self):
+        """A_i holds the implications *before* i: an item whose postcondition
+        no answer meets is INFEASIBLE, not dead code."""
+        result = self._validate(
+            {"id": "a", "input": self._RADIO3},
+            {
+                "id": "b",
+                "input": self._RADIO3,
+                "precondition": [{"predicate": "a.outcome == 1"}],
+                "postcondition": [{"predicate": "b.outcome == 7"}],
+            },
+        )
+
+        assert result.item_results["b"].per_item_status == "CONDITIONAL"
+        assert result.dead_code_items == []
+
+    def test_the_prefix_keeps_every_earlier_implication(self):
+        """The postcondition that kills ``d`` was asserted two items earlier."""
+        result = self._validate(
+            {"id": "a", "input": self._RADIO3},
+            {"id": "k", "input": self._RADIO3, "postcondition": [{"predicate": "a.outcome >= 2"}]},
+            {"id": "f", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome >= 1"}]},
+            {"id": "d", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 1"}]},
+        )
+
+        assert result.dead_code_items == ["d"]
+        assert result.item_results["f"].accumulated_reachable
+
+    def test_each_implication_is_asserted_once(self, monkeypatch):
+        """Twelve items cost O(items) ``add`` calls, not one per predecessor
+        per item (66 more for twelve items)."""
+        from askalot_qml.z3 import path_based_validation
+        from z3 import Solver
+
+        adds = {"n": 0}
+
+        class CountingSolver(Solver):
+            def add(self, *args):
+                adds["n"] += 1
+                return super().add(*args)
+
+        monkeypatch.setattr(path_based_validation, "Solver", CountingSolver)
+        items = [{"id": "a", "input": self._RADIO3}] + [
+            {"id": f"q{n}", "input": self._RADIO3, "postcondition": [{"predicate": "a.outcome >= 1"}]}
+            for n in range(11)
+        ]
+        result = self._validate(*items)
+
+        assert len(result.item_results) == 12
+        # Two base adds, then per item at most: P (and ¬P, first gate only),
+        # P for the accumulated check, and its implication.
+        assert adds["n"] <= 2 + 3 * 12 + 1
+
+    def test_each_distinct_gate_is_classified_once(self):
+        """Two items behind one gate cost two per-item checks, not four; each
+        gate keeps its own status."""
+        processor = TestSolverBudget._processor(
+            {"id": "a", "input": self._RADIO3},
+            {"id": "b", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 1"}]},
+            {"id": "c", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 1"}]},
+            {"id": "n", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 9"}]},
+        )
+        budget = processor.engine.static_builder.solver_budget
+        real = budget._check
+        asked: list[tuple[str, str]] = []
+
+        def _check(solver, *, item_id, what):
+            asked.append((item_id, what))
+            return real(solver, item_id=item_id, what=what)
+
+        budget._check = _check
+        result = self._run(processor)
+
+        per_item = [item for item, what in asked if what == "reachability"]
+        assert per_item.count("b") == 2
+        assert per_item.count("c") == 0
+        statuses = {k: v.per_item_status for k, v in result.item_results.items()}
+        assert statuses == {"a": "ALWAYS", "b": "CONDITIONAL", "c": "CONDITIONAL", "n": "NEVER"}
+
+    def test_an_undecided_gate_is_solved_once_and_recorded_for_each_item(self):
+        """#2629: a gate Z3 cannot decide costs one solver call, not one per
+        item behind it, and every item behind it records the undecided check."""
+        processor = TestSolverBudget._processor(
+            {"id": "a", "input": self._RADIO3},
+            {"id": "b", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 1"}]},
+            {"id": "c", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 1"}]},
+        )
+        TestSolverBudget._undecide(processor, what="reachability", times=10_000)
+        asked = TestSolverBudget._count_checks(processor, what="reachability")
+        result = self._run(processor)
+
+        assert asked.count("b") == 1
+        assert asked.count("c") == 0
+        undecided = processor.engine.static_builder.solver_budget.undecided
+        assert undecided.get("b") == ["reachability"]
+        assert undecided.get("c") == ["reachability"]
+        assert result.item_results["c"].per_item_status == "CONDITIONAL"
+
+    def test_an_undecided_always_check_is_solved_once(self):
+        """``a.outcome == 1`` can hold, but whether it always holds is left
+        open: both items read CONDITIONAL and both record the open check, and
+        the second item solves neither check again (#2629)."""
+        from z3 import unknown
+
+        processor = TestSolverBudget._processor(
+            {"id": "a", "input": self._RADIO3},
+            {"id": "b", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 1"}]},
+            {"id": "c", "input": self._RADIO3, "precondition": [{"predicate": "a.outcome == 1"}]},
+        )
+        budget = processor.engine.static_builder.solver_budget
+        real = budget._check
+        calls: dict[str, int] = {}
+
+        def _check(solver, *, item_id, what):
+            # Per item, the second per-item check is the ALWAYS check.
+            if what == "reachability" and item_id in ("b", "c"):
+                calls[item_id] = calls.get(item_id, 0) + 1
+                if calls[item_id] == 2:
+                    budget._record(item_id, what)
+                    return unknown, False
+            return real(solver, item_id=item_id, what=what)
+
+        budget._check = _check
+        result = self._run(processor)
+
+        assert calls == {"b": 2}
+        assert result.item_results["b"].per_item_status == "CONDITIONAL"
+        assert result.item_results["c"].per_item_status == "CONDITIONAL"
+        assert budget.undecided.get("b") == ["reachability"]
+        assert budget.undecided.get("c") == ["reachability"]
 
 
 if __name__ == "__main__":

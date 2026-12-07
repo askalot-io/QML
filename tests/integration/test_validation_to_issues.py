@@ -169,6 +169,10 @@ severity (error/warning), machine type, human message, and suggestion:
 - Questionnaire-level condition lint (#559): a root-level ``precondition`` or
   ``postcondition`` key surfaces as a ``questionnaire_level_condition``
   ``warning`` (one per key), and a questionnaire with neither is silent.
+- Duplicate-id lint (#2448): a block id used twice, and an item id used twice
+  across blocks or within one block, is a ``duplicate_id`` **error** naming the
+  id and every position, so the publish gate refuses it while the document
+  still loads; distinct ids are silent.
 - Hygiene owner fallback: a codeInit-only hygiene finding carries the ``"codeInit"``
   owner label, never ``item_id=None``.
 - Publish gate (``evaluate_publish_gate_content``): the soundness gate every
@@ -207,6 +211,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 from askalot_common.i18n import SUPPORTED_LOCALES
+from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.core.validation_processor import (
     _CHECKBOX_NONE_LABEL,
@@ -708,6 +713,80 @@ class TestUninitializedVariableRead:
         )[0]
         assert finding["severity"] == "warning"
         assert "codeInit" in finding["suggestion"]
+
+
+@pytest.mark.integration
+class TestDuplicateIdLint:
+    """#2448: ids key every condition, outcome and dataset column, so a block
+    id or an item id used twice leaves which one a reference means undefined.
+    A validator error, not a load refusal: the publish gate refuses the
+    document, while a stored one that already carries a duplicate still loads.
+    """
+
+    @staticmethod
+    def _document(blocks: list[tuple[str, list[str]]]) -> str:
+        """A QML document with one Editbox Question per item id, per block."""
+        return _dump_yaml(
+            {
+                "qmlVersion": "2.0",
+                "questionnaire": {
+                    "title": "Dup",
+                    "blocks": [
+                        {
+                            "id": block_id,
+                            "title": block_id,
+                            "items": [
+                                {
+                                    "id": item_id,
+                                    "kind": "Question",
+                                    "title": f"{item_id}?",
+                                    "input": {"control": "Editbox", "min": 0, "max": 10},
+                                }
+                                for item_id in item_ids
+                            ],
+                        }
+                        for block_id, item_ids in blocks
+                    ],
+                },
+            }
+        )
+
+    def _duplicates(self, blocks: list[tuple[str, list[str]]]) -> list[dict[str, Any]]:
+        result = evaluate_publish_gate_content(self._document(blocks))
+        return [i for i in result.issues if i["type"] == "duplicate_id"]
+
+    def test_duplicate_block_id(self):
+        """The issue's document: block ``b_one`` twice, each holding ``q_a``."""
+        result = evaluate_publish_gate_content(self._document([("b_one", ["q_a"]), ("b_one", ["q_a"])]))
+
+        assert not result.ok
+        findings = {i["item_id"]: i for i in result.issues if i["type"] == "duplicate_id"}
+        assert set(findings) == {"b_one", "q_a"}
+        assert findings["b_one"]["severity"] == "error"
+        assert "Block id 'b_one'" in findings["b_one"]["message"]
+        assert "blocks 1 and 2" in findings["b_one"]["message"]
+
+    def test_duplicate_item_id(self):
+        """Across blocks and within one block, every position is named."""
+        across = self._duplicates([("b_one", ["q_a"]), ("b_two", ["q_x", "q_a"])])
+        assert len(across) == 1 and across[0]["severity"] == "error"
+        assert "Item id 'q_a'" in across[0]["message"]
+        assert "items 1 and 3" in across[0]["message"]
+        assert "'b_one' and 'b_two'" in across[0]["message"]
+
+        within = self._duplicates([("b_one", ["q_a", "q_b", "q_a", "q_a"])])
+        assert len(within) == 1
+        assert "items 1, 3 and 4" in within[0]["message"]
+        assert "block 'b_one'" in within[0]["message"]
+
+    def test_the_document_still_loads(self):
+        """A stored questionnaire with a duplicate keeps loading: the refusal
+        is the publish gate's, never the loader's."""
+        data = QMLLoader(schema_path=None).load_from_string(self._document([("b", ["q_a", "q_a"])]))
+        assert [item["id"] for item in data["items"]] == ["q_a", "q_a"]
+
+    def test_distinct_ids_are_silent(self):
+        assert self._duplicates([("b_one", ["q_a"]), ("b_two", ["q_b"])]) == []
 
 
 @pytest.mark.integration
@@ -2756,7 +2835,7 @@ class TestStringLiteralComparison:
         with patch.object(StaticBuilder, "_lower_predicate", side_effect=RuntimeError("fault")):
             builder._compile_predicate("q.outcome == 1", "g", "precondition")
 
-        assert builder._last_compile == ([], True)
+        assert builder._last_compile == ([], True, [])
         assert builder._compile_failed is False
         assert builder._undecided_reads == ["outer", "v"]
 

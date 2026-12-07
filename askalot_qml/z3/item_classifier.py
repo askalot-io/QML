@@ -11,6 +11,9 @@ from z3 import (
 
 from askalot_qml.z3.static_builder import StaticBuilder
 
+#: The base the precondition checks run over (the reachability base), for the budget's per-gate memory.
+_GATE_SCOPE = "item_classifier.reachability"
+
 
 class ItemClassifier:
     """
@@ -113,15 +116,16 @@ class ItemClassifier:
             # else CONDITIONAL
             # ------------------------------
             with profile_block("z3_precondition_check", {"item_id": item_id}):
-                reachability_solver.push()
-                reachability_solver.add(Not(P_form))
-                precondition_always = check(reachability_solver, "reachability") == unsat
-                reachability_solver.pop()
-
-                reachability_solver.push()
-                reachability_solver.add(P_form)
-                precondition_never = check(reachability_solver, "reachability") == unsat
-                reachability_solver.pop()
+                # A gate shared by many items (a block gate in every member) is
+                # solved once, decided or not (#2629); each item behind an
+                # undecided gate still records its own undecided check.
+                budget = self.builder.solver_budget
+                precondition_always = budget.check_gate(
+                    reachability_solver, Not(P_form), scope=_GATE_SCOPE, item_id=item_id, what="reachability"
+                ) == unsat
+                precondition_never = budget.check_gate(
+                    reachability_solver, P_form, scope=_GATE_SCOPE, item_id=item_id, what="reachability"
+                ) == unsat
 
             # Classification-safety: an item registered as
             # conditionally-present (capped-Group draw / Roster bit) is

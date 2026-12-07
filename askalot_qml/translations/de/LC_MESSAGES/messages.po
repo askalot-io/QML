@@ -122,6 +122,9 @@ msgstr "Fehler im codeBlock"
 msgid "Code that is not allowed"
 msgstr "Nicht zulässiger Code"
 
+msgid "Id used more than once"
+msgstr "Mehrfach vergebene ID"
+
 msgid "Comment worded as a question"
 msgstr "Als Frage formulierter Kommentar"
 

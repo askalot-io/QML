@@ -39,6 +39,13 @@ from askalot_qml.predicate_ast import (
 from askalot_qml.z3.item_classifier import ItemClassifier
 from askalot_qml.z3.static_builder import StaticBuilder
 
+
+def _ordinals(positions: list[Any]) -> str:
+    """``[1, 4]`` as ``"1 and 4"``, ``[1, 2, 5]`` as ``"1, 2 and 5"``."""
+    words = [str(p) for p in positions]
+    return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
+
+
 #: YAML spellings of literals that are NOT Python names, mapped to the fix
 #: (#201). A QML `predicate:` is a YAML *string* holding a **Python** expression,
 #: so `q_eligible.outcome == false` parses `false` as an identifier that resolves
@@ -1057,7 +1064,14 @@ class ValidationProcessor:
                 # (``undecided_reads``): what it decides about those values is
                 # not proven, and an undecided verdict is never silent. Named
                 # by the variables and items it reads, never by a literal.
-                elif gap.get("wide_items") or gap.get("undecided_reads"):
+                # A condition reading a variable a codeBlock computed with a
+                # construct the model does not lower (``unverified_reads``,
+                # #2492: a loop, an unpacking, ``bool()``, ``len()``, a
+                # comprehension it cannot unroll): the variable is a free Int,
+                # so no contradiction through it is found. Same type, since
+                # the verdict is not exact, with its own message naming the
+                # variable and the construct.
+                elif gap.get("wide_items") or gap.get("undecided_reads") or gap.get("unverified_reads"):
                     # NEVER / INFEASIBLE are what a wider formula still proves:
                     # nothing was withheld, and the error already speaks; D4
                     # applies the same rule (``inexact_gap_withholds_nothing``).
@@ -1106,6 +1120,24 @@ class ValidationProcessor:
                         suggestions.append(
                             "Assign the value from literals or coded answers only, or "
                             "compare the coded answer it comes from."
+                        )
+                    if reads.get("unverified_reads"):
+                        named = ", ".join(
+                            f"'{v}' (computed with {' and '.join(builder.unverified_constructs(v))})"
+                            for v in reads["unverified_reads"]
+                        )
+                        messages.append(
+                            f"{scope} '{owner}' has a {gap_kind} that reads {named}, a form the "
+                            f"static validator does not verify, so it takes the value as any "
+                            f"number: a {gap_kind} no answer can satisfy through it is not "
+                            f"found. The interview still checks it."
+                        )
+                        suggestions.append(
+                            "Compute the value in a verified form: plain assignments and "
+                            "arithmetic, if / elif / else, a ternary, abs(), int(<comparison>) "
+                            "(for bool(x), int(x != 0)), sum([...]) over listed values, or a "
+                            "comprehension over range() with literal bounds; or state the "
+                            "check on the answers the value comes from."
                         )
                     emit(
                         {
@@ -1164,6 +1196,26 @@ class ValidationProcessor:
                             "codeBlock write are runtime-only and unverified. A Range "
                             "QuestionGroup answer reads as 'qg.outcome[i].low' / '.high'."
                         )
+                    elif matrix_items and set(matrix_items) <= set(gap.get("matrix_set_items") or []):
+                        # #2449: cells, not the whole answer or a row, put into a
+                        # set while a cell may be unanswered. The suggestion
+                        # names only forms that are verified, never the set
+                        # form it has just refused.
+                        named = ", ".join(f"'{m}'" for m in matrix_items)
+                        cause = (
+                            f"it puts cells of the MatrixQuestion {named} into a set, and a "
+                            f"cell may be unanswered: an unanswered cell is an empty member "
+                            f"of the set, which the static model cannot hold"
+                        )
+                        suggestion = (
+                            "Compare the cells pairwise instead, which is verified: "
+                            "'all([m.outcome[j][k] != m.outcome[j][l] for j in range(R) "
+                            "for k in range(C) for l in range(C) if k < l])' refuses a repeated "
+                            "answer within a row. An unanswered cell differs from every "
+                            "answered one, so to require every cell, add a completeness check "
+                            "of its own ('m.outcome[j][k] is not None' per cell); the "
+                            "interview enforces it, though it is not statically verified."
+                        )
                     elif matrix_items:
                         named = ", ".join(f"'{m}'" for m in matrix_items)
                         cause = (
@@ -1174,8 +1226,8 @@ class ValidationProcessor:
                             "A matrix answer is proven cell by cell: read "
                             "'m.outcome[j][k]' with literal indices or comprehension "
                             "variables, alone or in the supported folds ('sum', 'all', "
-                            "'any', 'len(set([...])) == k'). The whole answer or a whole "
-                            "row read as a value is runtime-only and unverified."
+                            "'any', pairwise '!=' between cells). The whole answer or a "
+                            "whole row read as a value is runtime-only and unverified."
                         )
                     elif skippable_items:
                         named = ", ".join(f"'{q}'" for q in skippable_items)
@@ -1300,10 +1352,74 @@ class ValidationProcessor:
         # admissible on the interactive path beside the structural lints.
         issues.extend(self._unsafe_code_issues())
 
+        # Duplicate-id lint (ERROR, #2448). Structural, no solver.
+        issues.extend(self._duplicate_id_issues())
+
         # Undecided-check finding (WARNING, #2561). Last, because every solver
         # check above has then run under the analysis's budget.
         issues.extend(self._undecided_check_issues())
 
+        return issues
+
+    def _duplicate_id_issues(self) -> list[dict[str, Any]]:
+        """A block id, or an item id anywhere in the document (across blocks or
+        within one), used more than once (#2448, ERROR): one issue per id,
+        naming every position in file order.
+
+        Every condition, outcome read, codeBlock write and dataset column is
+        keyed by id, and every index over the document (``QMLState``'s item
+        and block indexes, the Z3 model) keeps one of the holders, so which
+        one a reference means is undefined. A validator error, not a load
+        refusal: the publish gate refuses it, while a stored questionnaire
+        that already carries one keeps loading, so a survey in the field
+        never stops.
+
+        A QuestionGroup's ``questions`` and a MatrixQuestion's ``rows`` and
+        ``columns`` are plain text addressed by position (``qg.outcome[i]``,
+        ``m.outcome[r][c]``), not ids, so there is no sub-item id to check.
+        """
+        issues: list[dict[str, Any]] = []
+        block_positions: dict[str, list[int]] = {}
+        for position, block in enumerate(self.state.get_blocks(), start=1):
+            block_positions.setdefault(str(block.get("id")), []).append(position)
+        for block_id, positions in block_positions.items():
+            if len(positions) < 2:
+                continue
+            issues.append(
+                {
+                    "item_id": block_id,
+                    "severity": "error",
+                    "type": "duplicate_id",
+                    "message": (
+                        f"Block id '{block_id}' is used by blocks {_ordinals(positions)} "
+                        f"(counted in file order). Conditions and items are keyed by "
+                        f"id, so which block a reference means is undefined."
+                    ),
+                    "suggestion": "Give each block an id of its own.",
+                }
+            )
+        item_positions: dict[str, list[tuple[int, str]]] = {}
+        for position, item in enumerate(self.state.get_items(), start=1):
+            item_positions.setdefault(str(item.get("id")), []).append((position, str(item.get("blockId"))))
+        for item_id, held in item_positions.items():
+            if len(held) < 2:
+                continue
+            holders = list(dict.fromkeys(block_id for _, block_id in held))
+            blocks = f"block{'s' if len(holders) > 1 else ''} " + _ordinals([f"'{b}'" for b in holders])
+            issues.append(
+                {
+                    "item_id": item_id,
+                    "severity": "error",
+                    "type": "duplicate_id",
+                    "message": (
+                        f"Item id '{item_id}' is used by items {_ordinals([p for p, _ in held])} "
+                        f"(counted across the questionnaire in file order), in {blocks}. Conditions, outcomes "
+                        f"and dataset columns are keyed by id, so which item a reference "
+                        f"reads, and which answer is kept, is undefined."
+                    ),
+                    "suggestion": "Give each item an id of its own, and update the conditions and code that read it.",
+                }
+            )
         return issues
 
     #: What each budgeted check decides, as named in an ``undecided_check``

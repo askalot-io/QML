@@ -119,6 +119,9 @@ msgstr "Hiba a kódblokkban"
 msgid "Code that is not allowed"
 msgstr "Nem engedélyezett kód"
 
+msgid "Id used more than once"
+msgstr "Többször használt azonosító"
+
 msgid "Comment worded as a question"
 msgstr "Kérdésként megfogalmazott megjegyzés"
 

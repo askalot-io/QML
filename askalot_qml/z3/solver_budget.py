@@ -26,13 +26,22 @@ already the one owner of an analysis's Z3 context, so every solver owner
 (``ItemClassifier``, ``GlobalFormula``, ``PathBasedValidator``, the lint
 solvers in ``ValidationProcessor``, the builder's own code-answered check)
 shares one deadline without a new argument.
+
+A precondition gate is solved once per base (#2629). One block gate is
+composed into every member item, so asking it per item repeats the same work,
+and an undecided one spends a per-check timeout per member, which can run the
+whole deadline out (100 members x 2 s > 180 s). :meth:`SolverBudget.check_gate`
+remembers the answer for that exact formula over that base and gives it again
+without solving; an ``unknown`` is recorded again for each item that asks, so
+every item behind the gate gets its own warning. An ``unknown`` the deadline
+caused says nothing about the gate and is not remembered.
 """
 
 from __future__ import annotations
 
 import time
 
-from z3 import Solver, unknown
+from z3 import BoolRef, CheckSatResult, Solver, unknown
 
 #: Per-check bound, in milliseconds. Real checks take milliseconds.
 CHECK_TIMEOUT_MS = 2_000
@@ -59,6 +68,11 @@ class SolverBudget:
         #: check undecided: a capped caller then refuses the answer, because its
         #: undecided findings would be the cap's, not the questionnaire's.
         self.cut_short = False
+        #: (scope, solver id, formula AST id) -> (the solver, the formula, its
+        #: answer) for every gate asked, except an ``unknown`` the deadline
+        #: caused. The solver and the formula are held so neither id can be
+        #: reused by another object while it is a key here.
+        self._gate_answers: dict[tuple[str, int, int], tuple[Solver, BoolRef, CheckSatResult]] = {}
 
     def end_by(self, deadline: float) -> None:
         """Bring the whole-analysis deadline forward to ``deadline`` (``time.monotonic``).
@@ -77,7 +91,7 @@ class SolverBudget:
             self._deadline = time.monotonic() + self.total_seconds
         return self._deadline
 
-    def check(self, solver: Solver, *, item_id: str | None, what: str):
+    def check(self, solver: Solver, *, item_id: str | None, what: str) -> CheckSatResult:
         """``solver.check()`` under the budget: ``sat``, ``unsat`` or ``unknown``.
 
         ``what`` names the check (``"reachability"``, ``"dead_code"``, …) so the
@@ -85,19 +99,54 @@ class SolverBudget:
         itself is recorded the same way as one from the budget: either way the
         solver produced no evidence.
         """
+        result, _ = self._check(solver, item_id=item_id, what=what)
+        return result
+
+    def check_gate(
+        self, solver: Solver, gate: BoolRef, *, scope: str, item_id: str | None, what: str
+    ) -> CheckSatResult:
+        """Whether ``gate`` can hold over ``solver``'s assertions, solved once per gate and scope.
+
+        ``gate`` is pushed onto ``solver``, checked under the budget and
+        popped. An answer is shared only by asks with the same ``scope`` (the
+        caller's name for its base) on the same solver object, whose
+        assertions must not change between asks outside push/pop. A later such
+        ask of the same gate gets the remembered answer without solving; an
+        ``unknown`` is recorded against the asking item each time.
+        """
+        key = (scope, id(solver), gate.get_id())
+        if key in self._gate_answers:
+            result = self._gate_answers[key][2]
+            if result == unknown:
+                self._record(item_id, what)
+            return result
+        solver.push()
+        try:
+            solver.add(gate)
+            result, by_deadline = self._check(solver, item_id=item_id, what=what)
+        finally:
+            solver.pop()
+        if not by_deadline:
+            self._gate_answers[key] = (solver, gate, result)
+        return result
+
+    def _check(self, solver: Solver, *, item_id: str | None, what: str) -> tuple[CheckSatResult, bool]:
+        """``(result, by_deadline)``: ``by_deadline`` when the whole-analysis deadline, not Z3, left it undecided."""
         remaining_ms = int((self._started_deadline() - time.monotonic()) * 1000)
         if remaining_ms <= 0:
             self.cut_short = True
             self._record(item_id, what)
-            return unknown
+            return unknown, True
         timeout_ms = max(1, min(self.check_timeout_ms, remaining_ms))
         solver.set("timeout", timeout_ms)
         result = solver.check()
+        by_deadline = False
         if result == unknown:
             if timeout_ms < self.check_timeout_ms:
                 self.cut_short = True
+                by_deadline = True
             self._record(item_id, what)
-        return result
+        return result, by_deadline
 
     def _record(self, item_id: str | None, what: str) -> None:
         checks = self.undecided.setdefault(item_id, [])
