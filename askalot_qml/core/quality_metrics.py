@@ -179,7 +179,7 @@ def compute_quality_report(
         "quality_gate_density": _quality_gate_density(
             items, classifications, postcondition_records
         ),
-        "verification_coverage": _verification_coverage(state, builder, classifications),
+        "verification_coverage": _verification_coverage(state, builder),
         "structural_complexity": _structural_complexity(state, topology, items),
         "order_coherence": _order_coherence(items, topology),
         "path_diversity": _path_diversity(classifications, topology),
@@ -393,34 +393,17 @@ def _quality_gate_density(
 # ---------------------------------------------------------------------------
 
 
-def inexact_gap_withholds_nothing(classification: Mapping[str, Any], gap: Mapping[str, Any]) -> bool:
-    """Whether an inexact condition's gap (``wide_items``, ``undecided_reads``,
-    ``unverified_reads``) withholds no verdict, so neither the ``inexact_condition`` warning nor D4
-    counts it: the item is unreachable (its postcondition vacuous, its
-    precondition NEVER) or its postcondition INFEASIBLE, which a wider formula
-    still proves and an error already reports."""
-    post = classification.get("postcondition", {}) or {}
-    if post.get("vacuous"):
-        return True
-    if gap.get("kind") == "postcondition" and post.get("invariant") == "INFEASIBLE":
-        return True
-    return gap.get("kind") == "precondition" and (classification.get("precondition", {}) or {}).get("status") == "NEVER"
-
-
-def _verification_coverage(
-    state: QMLState, builder: StaticBuilder, classifications: Mapping[str, Any]
-) -> dict[str, Any]:
+def _verification_coverage(state: QMLState, builder: StaticBuilder) -> dict[str, Any]:
     """Share of authored predicates fully inside Z3's reach.
 
     A predicate that fell back to runtime enforcement (unsupported AST node),
     reads a Textarea's text (free text has no Z3 model: only a comparison with
     a number is decided, anything else about the text is not), or contains a
-    phantom name, or reads a variable a codeBlock computed in a form the
-    model does not lower (#2492, ``unverified_reads``), is authored logic the
-    formal layer does not verify. ``group_dependency`` gaps are
-    excluded — those are structural errors, not verification degradation, and
-    so is an inexact condition that withholds no verdict
-    (``inexact_gap_withholds_nothing``): D4 counts what the report shows.
+    phantom name, or reads a variable or an answer code leaves in a form the
+    model does not verify (#2492, ``unverified_reads``: the condition is left
+    out whole), is authored logic the formal layer does not verify.
+    ``group_dependency`` gaps are excluded — those are structural errors, not
+    verification degradation. D4 counts what the report shows.
     """
     total_predicates = 0
     for item in state.get_all_items():
@@ -440,29 +423,16 @@ def _verification_coverage(
             kind = gap.get("kind", "")
             if kind == "group_dependency":
                 continue
-            if (
-                gap.get("wide_items") or gap.get("undecided_reads") or gap.get("unverified_reads")
-            ) and inexact_gap_withholds_nothing(
-                classifications.get(owner_id, {}), gap
-            ):
-                continue
             idx = gap.get("condition_idx", 0)
             condition_owner, scope = builder.condition_owner(owner_id, kind, idx)
-            wide_items = gap.get("wide_items")
             if scope == "block":
                 key = (condition_owner, kind, idx)
                 if key in seen_block_conditions:
                     continue
                 seen_block_conditions.add(key)
-                wide_items = wide_items and block_reads[key]["wide_items"]
             detail = kind
             if gap.get("unsupported_nodes"):
                 detail = f"{kind} fell back to runtime: {', '.join(gap['unsupported_nodes'])}"
-            elif wide_items:
-                detail = f"{kind} only partly verified: may read None of {', '.join(wide_items)}"
-            elif gap.get("undecided_reads"):
-                reads = block_reads[key]["undecided_reads"] if scope == "block" else gap["undecided_reads"]
-                detail = f"{kind} leaves what it decides about {', '.join(reads)} undecided"
             elif gap.get("unverified_reads"):
                 reads = block_reads[key]["unverified_reads"] if scope == "block" else gap["unverified_reads"]
                 detail = f"{kind} reads {', '.join(reads)}, computed in a form the validator does not verify"

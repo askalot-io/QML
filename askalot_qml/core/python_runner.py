@@ -192,8 +192,8 @@ class PythonRunner:
         _forbidden_attrs (set): Set of attribute patterns that are disallowed.
     Methods:
         safe_print(*args, **kwargs): A wrapper around the built-in print function that prefixes output.
-        run_code(code: str, **kwargs) -> dict: Safely executes Python code string in restricted environment.
-        eval_expr(expr: str, **kwargs) -> bool: Safely evaluates Python expression and returns boolean result.
+        run_code(code: str, /, **kwargs) -> dict: Safely executes Python code string in restricted environment.
+        eval_expr(expr: str, /, **kwargs) -> bool: Safely evaluates Python expression and returns boolean result.
         validate_code(code: str) -> Optional[Sentence]: Validates code for safety using AST analysis.
         validate_expr(expr: str) -> Optional[Sentence]: Validates expression for safety using AST analysis.
     Example:
@@ -569,9 +569,12 @@ class PythonRunner:
         for key in ("__annotate__", "__conditional_annotations__", "__annotations__"):
             env.pop(key, None)
 
-    def run_code(self, code: str, **kwargs) -> dict:
+    def run_code(self, code: str, /, **kwargs) -> dict:
         """
         Safely execute code and return the local environment.
+
+        ``code`` is positional-only: the keyword arguments are the author's
+        variables and item proxies, and an item may be named ``code``.
 
         Args:
             code: The Python code to execute
@@ -672,9 +675,12 @@ class PythonRunner:
                     del env[name]
         return found
 
-    def eval_expr(self, expr: str, **kwargs) -> bool:
+    def eval_expr(self, expr: str, /, **kwargs) -> bool:
         """
         Safely evaluate an expression and return the result as a boolean.
+
+        ``expr`` is positional-only, as ``run_code``'s ``code`` is: an item
+        may be named ``expr``.
 
         Args:
             expr: The Python expression to evaluate
@@ -715,9 +721,11 @@ class PythonRunner:
                 raise RuntimeError(f"Expression raised {type(e).__name__}") from e
             return bool(result)
 
-    def eval_value(self, expr: str, **kwargs):
+    def eval_value(self, expr: str, /, **kwargs):
         """
         Safely evaluate an expression and return the RAW result (no bool coercion).
+
+        ``expr`` is positional-only, as ``eval_expr``'s is.
 
         Use this for non-predicate expressions where the natural type matters —
         e.g., Roster `iterateOver` which must resolve to an int bitmask.

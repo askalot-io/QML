@@ -21,33 +21,21 @@ severity (error/warning), machine type, human message, and suggestion:
 - A Textarea item's ``.outcome`` referenced in a precondition/postcondition or a
   codeBlock surfaces as a ``textarea_in_predicate`` ``warning`` naming the
   Textarea item and the referencing location; an unreferenced Textarea is silent.
-  A text leaf lowers on its own (#2241): a check that the text is not empty is
-  undecided, not infeasible or globally false, and a gate comparing the text
-  with a string is not unreachable; one comparing it with a number (a negative
-  one included), or ``in`` a list of numbers or an empty list, is decided
-  (unless a codeBlock stores into the Textarea); one comparison is one fact in
-  every condition, so two gates on it agree and ``== c or != c`` always holds;
-  and an infeasible check on a coded answer stays an error beside the text, in
-  its own condition or the same one.
-- A comparison with a string literal is decided as Python decides it (#2243):
-  a coded answer equals no string (``0 != ""`` holds, ``q.outcome == "1"`` on
-  code 1 gates an unreachable item, ``in [1, "x"]`` is ``in [1]``), a variable
-  assigned text compares by its text (``mode = "short"`` makes
-  ``mode == "long"`` NEVER), its numbers never meet a string however large,
-  and ``""`` is falsy; two reads of one answer are one value, also when a
-  store may put text into it; a value the model does not hold exactly (a
-  call's result, a name no code assigns, an unconstrained version, an answer
-  a store may put text into, what a codeBlock assigns after an undecided
-  test) is undecided, claims no guarantee and says so in one
-  ``inexact_condition`` warning (none beside a decided verdict, and D4 counts
-  only what is shown; a block's names every member's reads), also when the
-  string model cannot be read; a condition left out for a string, or whose
-  lowering fails, is a skipped condition; no finding prints a literal; the
-  findings are the same under every ``PYTHONHASHSEED``; and every
-  counterexample the soundness fuzzer found (a row store, an encoded variable
-  against a value that may hold text, an ordering of what may hold text, a
-  name that may be unbound) holds on every walk of the runtime; a compile
-  from the compile cache records the gaps a cold one does.
+  A comparison of the text with text is outside the verified grammar and
+  reported once, as a skipped condition; one comparing it with a number (a
+  negative one included), or ``in`` a list of numbers or an empty list, is
+  decided (#2241, unless a codeBlock stores into the Textarea); and an
+  infeasible check on a coded answer stays an error beside the text.
+- Text a codeBlock or codeInit writes has no Int: a variable written text is
+  unverified and a condition reading it is left out with one
+  ``inexact_condition`` naming "a text value"; an ordering on it is never
+  claimed infeasible; an answer a store may leave text in, or an alias of
+  its item may write, is unverified too, so a condition on it claims nothing,
+  a contradiction or a bound of its domain included; a condition
+  whose lowering fails is a skipped condition, one that does not parse or
+  that the sandbox refuses is reported once; no finding prints a literal; and
+  every counterexample the soundness fuzzer found holds on every walk of the
+  runtime.
 - Every codeBlock write into an answer is a version of its own (#2257, D122):
   an item's own postcondition reads the answer as submitted, not what its
   codeBlock writes; a later gate reads the last of two writes; a written
@@ -99,17 +87,13 @@ severity (error/warning), machine type, human message, and suggestion:
   assigns something to itself, a postcondition admitting exactly one answer of
   a choice control, and a Checkbox "none of the above" option that can be
   ticked beside the others — each beside the shapes it must leave alone.
-- A ``len(set([...])) == k`` over Questions that may be unanswered is a
-  ``skipped_condition`` naming them and the guard that proves it (#1799);
-  the guarded form raises no warning.
-- A condition that lowers wider than it is (a raise on None the model cannot
-  place) is an ``inexact_condition`` warning naming the item and the guard of
-  its kind, not repeated on a dead item's postcondition nor recorded for a
-  codeBlock guard; no item in any fixture, the B390 edge cases included, is
-  inexact without a warning or an error (#1815).
+- A condition left out of the model (outside the verified grammar) is a
+  ``skipped_condition`` naming the construct, on a Textarea owner too, and
+  never recorded for a codeBlock guard; every raise of an in-grammar condition
+  is placed, so it raises no warning; no item in any fixture, the B390 edge
+  cases included, is inexact without a warning or an error (#1815).
 - A block condition the builder records once per item is reported once,
-  against the block, naming every read any member finds wide, and counted
-  once by verification coverage (#1817).
+  against the block, and counted once by verification coverage (#1817).
 - An item id that conditions cannot name is refused by the loader (#1783).
 - A Checkbox's Z3 domain is a bitmask (#1140): a gate on a combination of
   ticked keys, or on nothing ticked, is reachable; one on an undeclared bit or
@@ -221,7 +205,7 @@ from askalot_qml.core.validation_processor import (
     _none_unsafe_item_references,
 )
 from askalot_qml.models.qml_state import QMLState
-from askalot_qml.z3.static_builder import StaticBuilder, _StringModel
+from askalot_qml.z3.static_builder import StaticBuilder
 from z3 import Int
 
 from tests.helpers.soundness_fuzz import unsound
@@ -367,7 +351,8 @@ class TestUndefinedNameLint:
         that produces it") is unactionable here — nobody intended a variable
         named `false`. Two live dev campaigns fielded exactly this shape, and
         the AI designer keeps reproducing the YAML spelling, so the fix has to
-        be named."""
+        be named. The fix is the answer's code, not `True` / `False`: a boolean
+        literal is outside the verified condition grammar."""
         issues = _processor("lint_yaml_boolean_predicate.qml").to_issues()
         undefined = {
             i["item_id"]: i for i in issues if i["type"] == "undefined_name"
@@ -377,13 +362,13 @@ class TestUndefinedNameLint:
 
         false_issue = undefined["q_pillar1_full"]
         assert false_issue["severity"] == "error"
-        assert "'False'" in false_issue["suggestion"]
+        assert "'== 0'" in false_issue["suggestion"]
         assert "Python expressions" in false_issue["suggestion"]
         # The unactionable generic advice must NOT be what the author reads.
         assert "add a codeBlock" not in false_issue["suggestion"]
 
         true_issue = undefined["q_pillar1_simplified"]
-        assert "'True'" in true_issue["suggestion"]
+        assert "'== 1'" in true_issue["suggestion"]
 
     def test_targeted_suggestion_does_not_displace_a_real_outcome_match(self):
         """A phantom that DOES resolve to an existing `q_<name>` still gets the
@@ -1607,6 +1592,24 @@ class TestRatingScaleAuthoringLints:
         assert "'m.outcome[0][1]' with '>='" in issue["message"]
         assert "'and m.outcome[0][1] <= 5'" in issue["suggestion"]
 
+    def test_each_cell_read_by_a_negative_index_keeps_its_own_name(self):
+        """A bound on one cell read from the end does not silence the
+        ordering of another: each negative index names its own cell."""
+        items = (
+            "        - id: m\n"
+            "          kind: MatrixQuestion\n"
+            '          title: "Rate"\n'
+            "          rows: [r1]\n"
+            "          columns: [c1, c2]\n"
+            "          scale: {polarity: bipolar, points: 5}\n"
+            "          input:\n"
+            "            control: Radio\n"
+            "            labels: {1: a, 2: b, 3: c, 4: d, 5: e, 8: f}\n"
+        )
+        items += _gated("q_next", "precondition", "m.outcome[0][-2] <= 5 and m.outcome[0][-1] >= 4")
+        (issue,) = _scale_issues(items)
+        assert "'m.outcome[0][-1]' with '>='" in issue["message"]
+
     def test_following_the_suggested_bound_silences_the_warning(self):
         items = (
             "        - id: g\n"
@@ -1769,12 +1772,13 @@ class TestTextareaInPredicateLint:
     ``textarea_in_predicate`` WARNING.
 
     A Textarea has a string outcome with no Z3 integer variable. A leaf
-    comparing the text with a literal lowers on its own (#2241): a free Bool,
-    so a verdict resting on it alone is undecided, or False / True where no
-    text equals the literal (a number); the rest of the condition still
-    lowers, so a contradiction on a coded answer is still an error. WARNING
-    (not error) so stored files that already do this still save. Built from
-    inline states — no parity fixture uses a Textarea outcome in logic.
+    comparing it with whole numbers is decided, since no text equals a
+    number (#2241), and the rest of the condition still lowers, so a
+    contradiction on a coded answer is still an error. A comparison of the
+    text with text is outside the verified grammar: one skipped condition,
+    and no second warning. WARNING (not error) so stored files that already
+    do this still save. Built from inline states — no parity fixture uses a
+    Textarea outcome in logic.
     """
 
     def _state(self, gate: dict[str, Any]) -> QMLState:
@@ -1839,37 +1843,31 @@ class TestTextareaInPredicateLint:
         assert issue["item_id"] == "q_follow"
         assert "codeBlock" in issue["message"]
 
-    def test_a_check_on_the_textareas_own_text_is_undecided_not_an_error(self):
+    def test_a_check_on_the_textareas_own_text_is_skipped_not_an_error(self):
         """``q_comment.outcome != ""`` on the Textarea itself ("please type in an
-        answer", #2241) is satisfiable by any text: the model holds no text, so
-        the check is undecided, CONSTRAINING (the warning says so), never
-        infeasible nor globally false."""
+        answer", #2241) compares text with text: outside the verified
+        grammar, so it is one skipped condition, never an error."""
         state = self._state({})
         state.get_item("q_comment")["postcondition"] = [{"predicate": 'q_comment.outcome != ""'}]
-        processor = ValidationProcessor(state)
-        issues = processor.to_issues()
+        issues = ValidationProcessor(state).to_issues()
 
         assert [i for i in issues if i["severity"] == "error"] == [], issues
-        textarea = [i for i in issues if i["type"] == "textarea_in_predicate"]
-        assert [(i["item_id"], i["severity"]) for i in textarea] == [("q_comment", "warning")]
-        assert processor.get_item_classifications()["q_comment"]["postcondition"] == {
-            "invariant": "CONSTRAINING",
-            "vacuous": False,
-            "global": {"q_globally_true": False, "q_globally_false": False},
-        }
+        assert [i["type"] for i in issues if i["item_id"] == "q_comment"] == ["skipped_condition"]
 
     def test_a_gate_on_textarea_text_is_not_proven_unreachable(self):
         """A precondition comparing the text to a literal holds for that text, so
-        the item it gates is not proven unreachable (#2241)."""
+        the item it gates is not proven unreachable (#2241): a text comparison
+        is outside the verified condition grammar, left out whole and reported
+        once, as a skipped condition."""
         state = self._state({"precondition": [{"predicate": 'q_comment.outcome == "yes"'}]})
         issues = ValidationProcessor(state).to_issues()
 
         assert [i for i in issues if i["severity"] == "error"] == [], issues
-        assert [i["type"] for i in issues if i["item_id"] == "q_follow"] == ["textarea_in_predicate"]
+        assert [i["type"] for i in issues if i["item_id"] == "q_follow"] == ["skipped_condition"]
 
     def test_a_contradiction_beside_a_textarea_is_still_an_error(self):
         """An infeasible check on a coded answer stays an error in a questionnaire
-        that also reads free text: only the text is left undecided."""
+        that also reads free text: only the text check is left out."""
         state = self._state({"postcondition": [{"predicate": "q_follow.outcome == 3"}]})
         state.get_item("q_comment")["postcondition"] = [{"predicate": 'q_comment.outcome != ""'}]
         issues = ValidationProcessor(state).to_issues()
@@ -1881,23 +1879,6 @@ class TestTextareaInPredicateLint:
             ("q_follow", "globally_false_postcondition"),
             (None, "global_unsat"),
         }
-
-    def test_a_coded_contradiction_beside_a_text_read_in_one_check_is_an_error(self):
-        """``q_follow.outcome == 3 and q_comment.outcome != ""``: whatever the text,
-        no answer to q_follow (1 or 2) is 3, so the check is infeasible. The
-        text leaf lowers on its own, so it does not hide the contradiction."""
-        state = self._state(
-            {"postcondition": [{"predicate": 'q_follow.outcome == 3 and q_comment.outcome != ""'}]}
-        )
-        issues = ValidationProcessor(state).to_issues()
-
-        errors = {(i["item_id"], i["type"]) for i in issues if i["severity"] == "error"}
-        assert errors == {
-            ("q_follow", "infeasible_postcondition"),
-            ("q_follow", "globally_false_postcondition"),
-            (None, "global_unsat"),
-        }
-        assert [i["type"] for i in issues if i["severity"] == "warning"] == ["textarea_in_predicate"]
 
     def test_a_gate_comparing_the_text_with_a_number_is_unreachable(self):
         """A Textarea answer is a string and a skipped one None; neither equals
@@ -1935,26 +1916,6 @@ class TestTextareaInPredicateLint:
         state = self._items({"id": "t", "input": {"control": "Textarea"}, "postcondition": [{"predicate": predicate}]})
         return ValidationProcessor(state).get_item_classifications()["t"]["postcondition"]["invariant"]
 
-    def test_one_comparison_in_two_gates_is_one_fact(self):
-        """``y`` and ``x`` are both asked when ``t.outcome == "yes"``, so ``x``'s
-        check on ``y``'s answer reads an item asked wherever ``x`` is: no
-        ``none_unsafe_reference``. The two gates share one Bool for the text."""
-        gate = [{"predicate": 't.outcome == "yes"'}]
-        number = {"control": "Editbox", "min": 0, "max": 10}
-        state = self._items(
-            {"id": "t", "input": {"control": "Textarea"}},
-            {"id": "y", "input": number, "precondition": gate},
-            {"id": "x", "input": number, "precondition": gate, "postcondition": [{"predicate": "x.outcome <= y.outcome"}]},
-        )
-        issues = ValidationProcessor(state).to_issues()
-
-        assert [i["type"] for i in issues if i["type"] != "textarea_in_predicate"] == [], issues
-
-    def test_a_comparison_or_its_negation_always_holds(self):
-        """``!=`` is the negation of the ``==`` of the same literal, so either
-        one holds for every text: the check is tautological."""
-        assert self._own_check('t.outcome == "a" or t.outcome != "a"') == "TAUTOLOGICAL"
-
     def test_a_negative_number_is_a_number(self):
         """``-1`` folds to a literal, so no text equals it: the coded
         contradiction beside it is still infeasible, and a gate on ``== -1``
@@ -1975,12 +1936,6 @@ class TestTextareaInPredicateLint:
         errors = [(i["item_id"], i["type"]) for i in ValidationProcessor(state).to_issues() if i["severity"] == "error"]
         assert errors == [("q_follow", "unreachable_item")]
 
-    def test_membership_in_a_list_holding_a_string_is_undecided(self):
-        """A text may be ``"a"``, so a list holding it decides nothing, its
-        numbers dropped or not."""
-        assert self._own_check('t.outcome in ["a", 1]') == "CONSTRAINING"
-        assert self._own_check('t.outcome not in ["a", "b"]') == "CONSTRAINING"
-
     def test_membership_in_an_empty_list_is_decided(self):
         """Nothing is in ``[]``."""
         assert self._own_check("t.outcome in []") == "INFEASIBLE"
@@ -1988,17 +1943,19 @@ class TestTextareaInPredicateLint:
 
 
 @pytest.mark.integration
-class TestStringLiteralComparison:
-    """A comparison with a string literal is decided as Python decides it.
+class TestTextCodeWrites:
+    """Text that a codeBlock or codeInit writes has no Int in the model.
 
-    A coded answer equals no string; a variable that may hold text keeps
-    numbers and strings apart in its value, so two strings are equal exactly
-    when their text is, a number never equals a string however large, the
-    empty string is the one falsy string, and no verdict depends on
-    ``hash()``. A value the model does not
-    hold exactly (a call's result, a name no code assigns, an unconstrained
-    version, an answer a codeBlock may store text into) leaves what a
-    condition decides about it undecided, and says so.
+    A variable version that may hold text is no verified whole number and
+    carries the construct ("a text value") into what is computed from it: a
+    condition reading it is left out whole, with an ``inexact_condition``
+    naming it, so a postcondition an ordering on it waives at runtime is
+    never claimed INFEASIBLE. An answer a store may leave text in is
+    unverified as a whole, every cell of a matrix with it, and so is one an
+    alias of its item may write. A comparison of text in a
+    condition is outside the verified grammar
+    (``test_unverified_constructs.py``). The counterexamples the soundness
+    fuzzer found are checked against every walk of the runtime (``unsound``).
     """
 
     @staticmethod
@@ -2019,7 +1976,7 @@ class TestStringLiteralComparison:
             "precondition": [{"predicate": predicate}],
         }
         doc: dict[str, Any] = {
-            "title": "string-literals",
+            "title": "text-writes",
             "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
             "items": [q, gated],
         }
@@ -2031,252 +1988,20 @@ class TestStringLiteralComparison:
         processor = ValidationProcessor(QMLState(self._qml(control, predicate, code, init)))
         return processor, processor.to_issues()
 
-    def _gate(
-        self, control: dict[str, Any], predicate: str, code: str | None = None, init: str | None = None
-    ) -> tuple[str, list[str]]:
-        """``g``'s reachability and the types of its error findings."""
-        processor, issues = self._issues(control, predicate, code, init)
-        errors = [i["type"] for i in issues if i["severity"] == "error" and i["item_id"] == "g"]
-        return processor.get_item_classifications()["g"]["precondition"]["status"], errors
-
-    def _findings(self, control: dict[str, Any], predicate: str, code: str | None = None, init: str | None = None):
-        """The types of ``g``'s findings."""
-        return [i["type"] for i in self._issues(control, predicate, code, init)[1] if i["item_id"] == "g"]
-
     @staticmethod
     def _radio(*codes: int) -> dict[str, Any]:
         return {"control": "Radio", "labels": {code: f"Option {code}" for code in codes}}
 
-    def test_an_empty_string_does_not_equal_an_answer_of_zero(self):
-        """``0 != ""`` is True, so a gate asking for an answer of 0 that is not
-        the empty string is reachable."""
-        status, errors = self._gate({"control": "Editbox", "min": 0, "max": 0}, 'q.outcome != "" and q.outcome == 0')
-
-        assert errors == []
-        assert status == "CONDITIONAL"
-
-    def test_a_coded_answer_never_equals_a_string(self):
-        """``1 == "1"`` is False, so ``q.outcome == "1"`` gates an unreachable
-        item whatever the codes, a code equal to the text's hash in this
-        process included."""
-        alias = hash("1") % 1000000
-        for control in (self._radio(1, 2), self._radio(1, 2, alias)):
-            assert self._gate(control, 'q.outcome == "1"') == ("NEVER", ["unreachable_item"]), control
-            assert self._gate(control, '"1" == q.outcome') == ("NEVER", ["unreachable_item"]), control
-
-    @pytest.mark.parametrize(
-        ("predicate", "expected"),
-        [
-            ('q.outcome in [3, "x"]', ("NEVER", ["unreachable_item"])),
-            ('q.outcome in [1, "x"] and q.outcome != 1', ("NEVER", ["unreachable_item"])),
-            ('q.outcome not in [1, 2, "x"]', ("CONDITIONAL", [])),
-            ('q.outcome not in [1, "x"] and q.outcome != 2', ("CONDITIONAL", [])),
-        ],
-    )
-    def test_membership_drops_the_strings_of_its_list(self, predicate, expected):
-        """``q.outcome in [k, "x"]`` is ``q.outcome in [k]``: no answer is
-        ``"x"``, so only the numbers decide, also when an answer's code equals
-        the hash of ``"x"`` in this process."""
-        control = self._radio(1, 2, hash("x") % 1000000)
-
-        assert self._gate(control, predicate) == expected
-        assert self._gate(control, predicate.replace(', "x"', "")) == expected
-
-    def test_membership_in_strings_only_is_decided(self):
-        """With every member a string, ``in`` is never true, whatever the
-        answers' codes."""
-        control = self._radio(1, 2, hash("a") % 1000000)
-        assert self._gate(control, 'q.outcome in ["a", "b"]') == ("NEVER", ["unreachable_item"])
-
-    @pytest.mark.parametrize(
-        ("init", "predicate", "status"),
-        [
-            ('mode = "short"', 'mode == "long"', "NEVER"),
-            ('mode = "short"', 'mode == "short"', "ALWAYS"),
-            ('mode = "short"', 'mode != "long"', "ALWAYS"),
-            ('mode = "short"', 'mode in ["long", 1]', "NEVER"),
-            ('mode = "short" if True else 1', "mode == 1", "NEVER"),
-            ('mode = "short" if True else 1', 'mode == 1 or mode == "short"', "ALWAYS"),
-        ],
-    )
-    def test_a_variable_holding_text_compares_by_its_text(self, init, predicate, status):
-        """A variable assigned only literals (or coded answers) compares
-        exactly: two strings are equal when their text is, and a string never
-        equals a number. A gate on such a codeInit value is decided, and the
-        frozen-variable lint says so too."""
-        processor, issues = self._issues(self._radio(1, 2), predicate, init=init)
-
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == status
-        assert ("codeInit", "frozen_variable") in [(i["item_id"], i["type"]) for i in issues]
-        assert "inexact_condition" not in [i["type"] for i in issues]
-
-    @pytest.mark.parametrize(
-        ("init", "predicate", "status"),
-        [
-            ('label = ""', "not label", "ALWAYS"),
-            ('label = ""', "label", "NEVER"),
-            ('label = "x"', "label", "ALWAYS"),
-            ('label = "x"', "not label", "NEVER"),
-        ],
-    )
-    def test_the_empty_string_is_the_one_falsy_string(self, init, predicate, status):
-        """``bool("")`` is False and ``bool("x")`` True."""
-        assert self._gate(self._radio(1, 2), predicate, init=init)[0] == status
-
-    @pytest.mark.parametrize(
-        ("predicate", "code", "named"),
-        [
-            ('v == "zebra"', "v = str(q.outcome)", "v"),
-            ('v in [1, "zebra"]', "v = str(q.outcome)", "v"),
-            ('q.outcome == "zebra"', 'q.outcome = "zebra"', "q"),
-            ('any(x == 5 for x in range(2)) or x == "zebra"', None, "x"),
-        ],
-    )
-    def test_an_undecided_comparison_is_a_visible_warning(self, predicate, code, named):
-        """A value the model does not hold exactly leaves the comparison
-        undecided: one warning on the condition, naming its owner, the value
-        and the condition kind, never the literal."""
-        _, issues = self._issues(self._radio(1, 2), predicate, code)
-        inexact = [i for i in issues if i["type"] == "inexact_condition"]
-
-        assert [i["item_id"] for i in inexact] == ["g"], issues
-        message = inexact[0]["message"]
-        assert f"'{named}'" in message and "precondition" in message and "'g'" in message
-        assert "zebra" not in message + inexact[0]["suggestion"]
-
-    def test_an_undecided_comparison_beside_never_raises_no_warning(self):
-        """Beside NEVER nothing is withheld: the error speaks."""
-        assert self._findings(self._radio(1, 2), 'v == "zebra" and q.outcome == 7', "v = str(q.outcome)") == [
-            "unreachable_item"
-        ]
-
-    @pytest.mark.parametrize(
-        ("control", "predicate"),
-        [
-            ({"control": "Editbox", "min": 0, "max": 9}, 'q.outcome != ""'),
-            ({"control": "Radio", "labels": {1: "Yes", 2: "No"}}, 'q.outcome == "1"'),
-            ({"control": "Radio", "labels": {1: "Yes", 2: "No"}}, 'q.outcome in [1, "x"]'),
-            ({"control": "Radio", "labels": {1: "Yes", 2: "No"}}, '1 == "1" or q.outcome == 1'),
-        ],
-    )
-    def test_a_decided_comparison_raises_no_warning(self, control, predicate):
-        """A coded answer or a literal compared with a string is decided, so
-        nothing is withheld and nothing is said."""
-        assert "inexact_condition" not in self._findings(control, predicate)
-
-    @pytest.mark.parametrize(
-        ("predicate", "expected"),
-        [
-            ('0 < q.outcome == "x"', ("NEVER", ["unreachable_item"])),
-            ('1 < q.outcome != "x"', ("CONDITIONAL", [])),
-        ],
-    )
-    def test_a_chain_holding_text_is_read_pair_by_pair(self, predicate, expected):
-        """``0 < q.outcome == "x"`` is ``0 < q.outcome and q.outcome == "x"``:
-        a coded answer is never ``"x"``, so the gate is decided as Python
-        decides it."""
-        assert self._gate(self._radio(1, 2), predicate) == expected
-
-    @pytest.mark.parametrize(
-        ("predicate", "init"),
-        [
-            ('q.outcome < "x"', None),
-            ('0 < mode == "short"', 'mode = "short"'),
-            ('0 < q.outcome in ["a", None]', None),
-            ('q.outcome in ["a", None]', None),
-            ('q.outcome in "abc"', None),
-            ("mode < 3", 'mode = "short"'),
-            ("mode + 1 == 3", 'mode = "short"'),
-        ],
-    )
-    def test_a_condition_left_out_for_a_string_is_reported(self, predicate, init):
-        """An ordering with text (it raises against a number), also as one
-        pair of a chain, a list member the model holds no value for
-        (``None``), ``in`` a string and arithmetic on text do not lower, and
-        each is a skipped condition, never a silent one."""
-        processor, issues = self._issues(self._radio(1, 2), predicate, init=init)
-
-        assert [i["type"] for i in issues if i["item_id"] == "g"] == ["skipped_condition"], issues
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
-
-    @pytest.mark.parametrize(
-        ("predicate", "code"),
-        [
-            ('q.outcome["walrusnote"] == "zebra"', None),
-            ('q.outcome["walrusnote"] == "zebra"', "q.outcome = 1"),
-            ('v == "zebra"', "v = str(q.outcome)"),
-            ('q.outcome < "zebra"', None),
-        ],
-    )
-    def test_no_finding_prints_a_literal(self, predicate, code):
-        """A finding names items, variables and condition kinds; the text of a
-        literal is the author's data and never appears."""
-        _, issues = self._issues(self._radio(1, 2), predicate, code)
-
-        assert issues
-        for issue in issues:
-            text = issue["message"] + (issue["suggestion"] or "")
-            assert "zebra" not in text and "walrusnote" not in text, issue
-
-    @pytest.mark.parametrize(
-        "labels",
-        [{1: "①", 2: "②"}, {1: "One", "--5": "Minus", "²": "Square"}],
-    )
-    def test_label_text_that_is_no_ascii_number_reads_as_text(self, labels):
-        """A label key or text that only looks numeric (circled digits, a
-        superscript, a doubled sign) is no number: the comparison with text is
-        still decided."""
-        assert self._gate({"control": "Radio", "labels": labels}, 'q.outcome == "x"') == (
-            "NEVER",
-            ["unreachable_item"],
-        )
-
-    def test_a_string_model_that_cannot_be_read_leaves_text_comparisons_visible(self):
-        """When reading the questionnaire's strings fails, every comparison
-        with text is undecided and said so, never dropped silently."""
-        with patch.object(_StringModel, "_profile", side_effect=RuntimeError("unreadable")):
-            processor, issues = self._issues(self._radio(1, 2), 'q.outcome == "x"')
-
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] != "NEVER"
-        assert "inexact_condition" in [i["type"] for i in issues if i["item_id"] == "g"]
-
-    @pytest.mark.parametrize(
-        ("code", "predicate"),
-        [
-            ('q.outcome = ""', "not q.outcome"),
-            ('q.outcome = "x"', "q.outcome != 1 and q.outcome != 2"),
-            ('q.outcome = "x"', "q.outcome == 7"),
-        ],
-    )
-    def test_text_stored_into_an_answer_frees_every_read_of_it(self, code, predicate):
-        """Once a codeBlock may store text into a coded answer, the answer's
-        domain no longer bounds it: a number comparison or truth test on it is
-        not proven from the domain, and the condition says so."""
-        processor, issues = self._issues(self._radio(1, 2), predicate, code)
-
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
-        assert [i["type"] for i in issues if i["item_id"] == "g"] == ["inexact_condition"], issues
-
-    @pytest.mark.parametrize("predicate", ["a == b and q.outcome == 7", "a in [b, 3] and q.outcome == 7"])
-    def test_text_and_arithmetic_in_one_variable_compare_exactly(self, predicate):
-        """A variable holding text on one path and arithmetic on another
-        compares exactly with another that holds text: its number and a
-        string never share a value, so the contradiction beside it stands."""
-        assert self._gate(self._radio(1, 2), predicate, "a = q.outcome + 1", init='a = "x"\nb = "y"') == (
-            "NEVER",
-            ["unreachable_item"],
-        )
-
     @staticmethod
     def _items(*specs: dict[str, Any], init: str | None = None) -> QMLState:
         """A one-block questionnaire of ``specs`` (each ``{"id", "input", ...}``)."""
-        return QMLState(TestStringLiteralComparison._doc(*specs, init=init))
+        return QMLState(TestTextCodeWrites._doc(*specs, init=init))
 
     @staticmethod
     def _doc(*specs: dict[str, Any], init: str | None = None) -> dict[str, Any]:
         """The document ``_items`` wraps."""
         doc: dict[str, Any] = {
-            "title": "string-literals",
+            "title": "text-writes",
             "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
             "items": [{"blockId": "b1", "kind": "Question", "title": s["id"], **s} for s in specs],
         }
@@ -2293,11 +2018,70 @@ class TestStringLiteralComparison:
         findings = [i["type"] for i in processor.to_issues() if i["item_id"] == "g"]
         return processor.get_item_classifications()["g"], findings
 
-    def test_a_large_number_never_meets_a_string(self):
-        """``mode`` holds text from codeInit and a number from an answer with
-        no lower bound; ``r.outcome * 1000`` reaches any multiple of 1000 down
-        to -9000. A number in ``mode`` equal to it is a real walk, so the gate
-        is reachable: text and numbers are told apart, not cut by a bound."""
+    @staticmethod
+    def _matrix(code: str) -> dict[str, Any]:
+        """A 2x1 Radio matrix ``m`` (codes 1, 2) with ``code`` as its codeBlock."""
+        return {
+            "id": "m",
+            "kind": "MatrixQuestion",
+            "rows": ["r1", "r2"],
+            "columns": ["c1"],
+            "input": {"control": "Radio", "labels": {1: "a", 2: "b"}},
+            "codeBlock": code,
+        }
+
+    @pytest.mark.parametrize(
+        "code",
+        ['x = "a"', 'x = "a" - 1', 'x = "a" * 2', 'x = -"a"', 'x = "a" if q.outcome == 1 else 5', 'x -= "a"'],
+    )
+    def test_a_text_write_leaves_the_variable_unverified_and_says_so(self, code):
+        """After ``x = 5`` in codeInit a text write (or arithmetic on text,
+        which raises or builds text, #2048) leaves no number in ``x``: the
+        gate ``x == 5`` is reachable, and its warning names the text value."""
+        processor, issues = self._issues(self._radio(1, 2), "x == 5", code, init="x = 5")
+        inexact = [i for i in issues if i["item_id"] == "g" and i["type"] == "inexact_condition"]
+
+        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
+        assert len(inexact) == 1 and "a text value" in inexact[0]["message"], issues
+
+    @pytest.mark.parametrize(
+        ("init", "code", "check"),
+        [
+            ('w = 0', 'w = "a"', "w < 0 and w > 0"),
+            ('w = 0', 'w = sorted(["a", "b"])[0]', "w < 0 and w > 0"),
+        ],
+    )
+    def test_an_ordering_of_what_may_hold_text_is_never_infeasible(self, init, code, check):
+        """An ordering of a variable that may hold text raises in Python, and a
+        postcondition that raises is waived: no number stands for the text,
+        so the check is never proven INFEASIBLE (fuzzer seeds 1324, 1650)."""
+        entry, findings = self._judged(
+            {"id": "q", "input": self._radio(1, 2), "codeBlock": code},
+            {"id": "g", "input": self._radio(1, 2), "postcondition": [{"predicate": check}]},
+            init=init,
+        )
+
+        assert entry["postcondition"]["invariant"] != "INFEASIBLE"
+        assert "infeasible_postcondition" not in findings
+
+    def test_a_variable_compared_with_one_that_may_hold_text_is_not_decided(self):
+        """``mode == y`` with ``mode = "1"`` and ``y = str(q.outcome)``: ``y`` may
+        be ``"1"``, so the gate is reachable, and the warning says it reads
+        values the model does not hold."""
+        entry, findings = self._judged(
+            {"id": "q", "input": self._radio(1, 2), "codeBlock": "y = str(q.outcome)"},
+            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "mode == y"}]},
+            init='mode = "1"\ny = 0',
+        )
+
+        assert entry["precondition"]["status"] == "CONDITIONAL"
+        assert "inexact_condition" in findings
+
+    def test_a_variable_written_text_then_a_number_reaches_any_number(self):
+        """``mode`` holds text from codeInit and then a number from an answer
+        with no lower bound; ``r.outcome * 1000`` reaches any multiple of 1000
+        down to -9000. A number in ``mode`` equal to it is a real walk, so the
+        gate is reachable."""
         state = self._items(
             {"id": "q", "input": {"control": "Editbox", "max": 10}, "codeBlock": "mode = q.outcome"},
             {"id": "r", "input": {"control": "Editbox", "min": -9, "max": 9}},
@@ -2313,33 +2097,62 @@ class TestStringLiteralComparison:
         assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
         assert [i for i in processor.to_issues() if i["severity"] == "error"] == []
 
+    @pytest.mark.parametrize(
+        ("code", "predicate"),
+        [
+            ('q.outcome = ""', "not q.outcome"),
+            ('q.outcome = "x"', "q.outcome != 1 and q.outcome != 2"),
+        ],
+    )
+    def test_text_stored_into_an_answer_leaves_it_unverified(self, code, predicate):
+        """Once a codeBlock stores text into a coded answer, the answer is no
+        verified number: a number comparison or truth test on it is not
+        decided from the answer's domain."""
+        processor, issues = self._issues(self._radio(1, 2), predicate, code)
+
+        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
+        assert [i for i in issues if i["severity"] == "error"] == [], issues
+
+    @pytest.mark.parametrize(
+        ("predicate", "code"),
+        [
+            ('q.outcome["walrusnote"] == "zebra"', None),
+            ('q.outcome["walrusnote"] == "zebra"', "q.outcome = 1"),
+            ('v == "zebra"', "v = str(q.outcome)"),
+            ('q.outcome < "zebra"', None),
+        ],
+    )
+    def test_no_finding_prints_a_literal(self, predicate, code):
+        """A finding names items, variables, constructs and condition kinds;
+        the text of a literal is the author's data and never appears."""
+        _, issues = self._issues(self._radio(1, 2), predicate, code)
+
+        assert issues
+        for issue in issues:
+            text = issue["message"] + (issue["suggestion"] or "")
+            assert "zebra" not in text and "walrusnote" not in text, issue
+
     @pytest.mark.parametrize("store", ['q.outcome = "x"', "x = q\nx.outcome = 1"])
-    def test_one_answer_is_one_value_in_a_condition(self, store):
-        """Two reads of one answer are one term, also when a store may put
-        text into it (or any item, through an alias), so a contradiction on it
-        still stands. (An ordering on an answer that may hold text raises in
-        Python, so it is refused rather than compared.)"""
-        state = self._items(
-            {"id": "q", "input": {"control": "Editbox", "min": 0, "max": 9}},
-            {"id": "p", "input": self._radio(1, 2), "codeBlock": store},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "q.outcome == 5 and q.outcome == 3"}]},
+    @pytest.mark.parametrize("predicate", ["q.outcome == 5 and q.outcome == 3", "q.outcome > 9"])
+    def test_a_condition_on_an_answer_a_store_leaves_unverified_claims_nothing(self, store, predicate):
+        """Once a store may put text into an answer, or an alias of its item
+        may write it, no number stands for the answer: a condition reading it
+        is left out whole and reported, a contradiction on it and a bound
+        outside its domain included."""
+        processor = ValidationProcessor(
+            self._items(
+                {"id": "q", "input": {"control": "Editbox", "min": 0, "max": 9}},
+                {"id": "p", "input": self._radio(1, 2), "codeBlock": store},
+                {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": predicate}]},
+            )
         )
-        errors = [(i["item_id"], i["type"]) for i in ValidationProcessor(state).to_issues() if i["severity"] == "error"]
+        findings = [i for i in processor.to_issues() if i["item_id"] == "g"]
 
-        assert ("g", "unreachable_item") in errors
+        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
+        assert [i["type"] for i in findings] == ["inexact_condition"]
+        assert "'q.outcome'" in findings[0]["message"]
 
-    def test_a_number_stored_through_an_alias_keeps_the_answers_domain(self):
-        """``x.outcome = 1`` may write any item, but only a number: every
-        answer stays bound by its domain, so no answer to ``q`` exceeds 9."""
-        state = self._items(
-            {"id": "q", "input": {"control": "Editbox", "min": 0, "max": 9}},
-            {"id": "p", "input": self._radio(1, 2), "codeBlock": "x = q\nx.outcome = 1"},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "q.outcome > 9"}]},
-        )
-
-        assert ValidationProcessor(state).get_item_classifications()["g"]["precondition"]["status"] == "NEVER"
-
-    def test_an_answer_text_may_be_stored_into_reads_alike_in_code_and_conditions(self):
+    def test_an_answer_text_is_stored_into_reads_alike_in_code_and_conditions(self):
         """``x`` is assigned exactly when ``q.outcome == 1``, and ``g`` asks for
         both: the codeBlock's read and the gate's read of ``q`` are one value,
         so the read of ``x`` is never uninitialized."""
@@ -2352,134 +2165,29 @@ class TestStringLiteralComparison:
 
         assert "uninitialized_read" not in [i["type"] for i in ValidationProcessor(state).to_issues()]
 
-    def test_a_string_model_that_cannot_be_read_still_lowers_text_assignments(self):
-        """The degraded model takes ``mode = "short"`` without failing, and the
-        gate on it is undecided and said so."""
-        with patch.object(_StringModel, "_profile", side_effect=RuntimeError("unreadable")):
-            processor, issues = self._issues(self._radio(1, 2), 'mode == "short"', init='mode = "short"')
-
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
-        assert "inexact_condition" in [i["type"] for i in issues if i["item_id"] == "g"]
-
     def test_a_fault_while_lowering_a_condition_is_reported(self):
         """A condition whose lowering fails is a skipped condition, never one
         that is dropped silently."""
-        with patch.object(StaticBuilder, "_lower_string_compare", side_effect=RuntimeError("fault")):
-            _, issues = self._issues(self._radio(1, 2), 'q.outcome == "x"')
+        with patch.object(StaticBuilder, "_lower_kleene", side_effect=RuntimeError("fault")):
+            _, issues = self._issues(self._radio(1, 2), "q.outcome == 1")
 
         assert "skipped_condition" in [i["type"] for i in issues if i["item_id"] == "g"]
 
-    def test_an_undecided_gate_claims_no_guarantee(self):
-        """``v`` is ``"yes"`` exactly when ``z.outcome == 1`` (else a call's text),
-        so ``g`` is asked only when ``y`` is; the model holds the call's text as
-        anything, so it cannot prove ``y`` asked and says so as an undecided
-        read, never as a ``none_unsafe_reference`` on ``y``."""
-        state = self._items(
-            {"id": "z", "input": self._radio(1, 2), "codeBlock": 'v = "yes" if z.outcome == 1 else str(z.outcome)'},
-            {
-                "id": "y",
-                "input": {"control": "Editbox", "min": 0, "max": 9},
-                "precondition": [{"predicate": "z.outcome == 1"}],
-            },
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": 'v == "yes" and y.outcome > 3'}]},
-        )
-        types = [(i["item_id"], i["type"]) for i in ValidationProcessor(state).to_issues()]
-
-        assert ("g", "none_unsafe_reference") not in types, types
-        assert ("g", "inexact_condition") in types
-
-    @pytest.mark.parametrize("value", ["str(q.outcome)", "foo()"])
-    def test_a_variable_a_block_assigns_after_an_undecided_test_is_undecided(self, value):
-        """``flag`` depends on a comparison with text the codeBlock cannot
-        decide: the gate on ``flag`` says so."""
-        state = self._items(
-            {
-                "id": "q",
-                "input": self._radio(1, 2),
-                "codeBlock": f'mode = {value}\nif mode == "a":\n    flag = 1\nelse:\n    flag = 0',
-            },
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "flag == 1"}]},
-        )
-
-        assert "inexact_condition" in [i["type"] for i in ValidationProcessor(state).to_issues() if i["item_id"] == "g"]
-
-    def test_verification_coverage_counts_only_what_the_report_shows(self):
-        """An undecided read beside NEVER withholds nothing and is not shown,
-        so it does not lower verification coverage either."""
-        processor, issues = self._issues(self._radio(1, 2), 'v == "zebra" and q.outcome == 7', "v = str(q.outcome)")
-        d4 = processor.get_quality_report()["dimensions"]["verification_coverage"]
-
-        assert "inexact_condition" not in [i["type"] for i in issues]
-        assert d4["metrics"]["degraded_predicates"] == 0, d4
-
-    def test_a_comparison_with_an_unconstrained_version_is_said_to_be_undecided(self):
-        """``x = mode or "b"`` gives ``x`` no value in the model, though it
-        holds only text: the comparison through it is undecided and said so."""
-        _, issues = self._issues(self._radio(1, 2), 'x == "b"', init='mode = ""\nx = mode or "b"')
-
-        assert "inexact_condition" in [i["type"] for i in issues if i["item_id"] == "g"]
-
-    def test_a_name_no_code_assigns_holds_anything(self):
-        """``lang = other`` (``other`` assigned nowhere) may hold any text, so
-        ``lang == "en"`` is undecided and said so, never NEVER."""
-        processor, issues = self._issues(self._radio(1, 2), 'lang == "en"', "lang = other")
-
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
-        assert [(i["type"], i["severity"]) for i in issues if i["item_id"] == "g"] == [("inexact_condition", "warning")]
-
-    def test_a_block_finding_names_every_members_reads(self):
-        """A block condition is reported once, naming the union of its members'
-        reads: a member whose own read is answered there cannot hide the read
-        another member finds wide."""
-        radio = self._radio(1, 2)
-        doc = {
-            "title": "string-literals",
-            "blocks": [
-                {"id": "b0", "kind": "Group", "title": "A"},
-                {
-                    "id": "blk",
-                    "kind": "Group",
-                    "title": "B",
-                    "precondition": [{"predicate": 'v == "zebra" or abs(m1.outcome) > 0'}],
-                },
-            ],
-            "items": [
-                {"id": "z", "blockId": "b0", "kind": "Question", "title": "z", "input": radio, "codeBlock": "v = str(z.outcome)"},
-                {
-                    "id": "m1",
-                    "blockId": "blk",
-                    "kind": "Question",
-                    "title": "m1",
-                    "input": radio,
-                    "precondition": [{"predicate": "z.outcome == 1"}],
-                },
-                {"id": "m2", "blockId": "blk", "kind": "Question", "title": "m2", "input": radio},
-            ],
-        }
-        inexact = [i for i in ValidationProcessor(QMLState(doc)).to_issues() if i["type"] == "inexact_condition"]
-
-        assert [i["item_id"] for i in inexact] == ["blk"], inexact
-        assert "'m1', which may be unanswered" in inexact[0]["message"]
-        assert "reads 'v'" in inexact[0]["message"]
-
-    @staticmethod
-    def _matrix(code: str) -> dict[str, Any]:
-        """A 2x1 Radio matrix ``m`` (codes 1, 2) with ``code`` as its codeBlock."""
-        return {
-            "id": "m",
-            "kind": "MatrixQuestion",
-            "rows": ["r1", "r2"],
-            "columns": ["c1"],
-            "input": {"control": "Radio", "labels": {1: "a", 2: "b"}},
-            "codeBlock": code,
-        }
-
-    @pytest.mark.parametrize("stored", ['"x"', "None"])
-    def test_each_matrix_cell_a_store_reaches_is_its_own_value(self, stored):
+    @pytest.mark.parametrize(
+        ("stored", "unreached_status", "unreached_findings"),
+        [
+            ("m.outcome[1][0] + 0", "NEVER", ["unreachable_item"]),
+            ("None", "CONDITIONAL", ["inexact_condition"]),
+            ('"x"', "CONDITIONAL", ["inexact_condition"]),
+        ],
+    )
+    def test_each_matrix_cell_a_store_reaches_is_its_own_value(self, stored, unreached_status, unreached_findings):
         """A store into one cell frees that cell only: two cells are two
         values (``m.outcome[0][0] == 1 and m.outcome[1][0] == 2`` is
         reachable), and a cell no store reaches keeps its domain (``== 7`` is
-        NEVER). Storing ``None`` frees nothing and leaves no warning."""
+        NEVER). A store of ``None`` or of text is outside the code grammar
+        and leaves the whole answer unverified, the cell it does not reach
+        included: a condition on it claims nothing."""
         both = self._items(
             self._matrix(f"m.outcome[0][0] = {stored}"),
             {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "m.outcome[0][0] == 1 and m.outcome[1][0] == 2"}]},
@@ -2489,14 +2197,12 @@ class TestStringLiteralComparison:
             {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "m.outcome[1][0] == 7"}]},
         )
         processor = ValidationProcessor(both)
-        issues = processor.to_issues()
 
         assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
-        assert "unreachable_item" not in [i["type"] for i in issues]
-        assert ("inexact_condition" in [i["type"] for i in issues]) == (stored != "None")
+        assert "unreachable_item" not in [i["type"] for i in processor.to_issues()]
         processor = ValidationProcessor(unreached)
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "NEVER"
-        assert [i["type"] for i in processor.to_issues() if i["item_id"] == "g"] == ["unreachable_item"]
+        assert processor.get_item_classifications()["g"]["precondition"]["status"] == unreached_status
+        assert [i["type"] for i in processor.to_issues() if i["item_id"] == "g"] == unreached_findings
 
     def test_two_cells_text_is_stored_into_are_two_values(self):
         """A store through a computed row reaches every cell, and each cell
@@ -2510,47 +2216,17 @@ class TestStringLiteralComparison:
         assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
         assert "unreachable_item" not in [i["type"] for i in processor.to_issues()]
 
-    def test_a_value_that_may_hold_anything_copied_into_a_text_variable_is_undecided(self):
-        """``y`` (a call's result) may be ``"a"``, so after ``x = y`` the
-        postcondition ``x == "a"`` is not infeasible: it is undecided and said
-        so."""
-        state = self._items(
-            {"id": "g", "input": self._radio(1, 2), "postcondition": [{"predicate": 'x == "a"'}]},
-            init="x = ''\ny = sorted(['a'])[0]\nx = y",
-        )
-        processor = ValidationProcessor(state)
-        issues = processor.to_issues()
-
-        assert processor.get_item_classifications()["g"]["postcondition"]["invariant"] == "CONSTRAINING"
-        assert {"infeasible_postcondition", "globally_false_postcondition"}.isdisjoint(i["type"] for i in issues)
-        assert "inexact_condition" in [i["type"] for i in issues if i["item_id"] == "g"]
-
-    @pytest.mark.parametrize(("stored", "inexact"), [("1", False), ('"x"', True)])
-    def test_an_unpacking_store_pairs_element_by_element(self, stored, inexact):
-        """``q.outcome, unused = 1, 0`` stores a number, so ``q.outcome == 5``
-        stays NEVER with no warning; storing ``"x"`` that way frees the
-        answer, and the gate says so."""
-        state = self._items(
-            {"id": "q", "input": self._radio(1, 2), "codeBlock": f"q.outcome, unused = {stored}, 0"},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "q.outcome == 5"}]},
-        )
-        processor = ValidationProcessor(state)
-        findings = [i["type"] for i in processor.to_issues() if i["item_id"] == "g"]
-
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == ("CONDITIONAL" if inexact else "NEVER")
-        assert ("inexact_condition" in findings) == inexact
-
-    def test_storing_none_into_an_answer_keeps_its_domain(self):
-        """``q.outcome = None`` is the None model's, not text: ``q.outcome ==
-        5`` stays NEVER, with no inexact warning."""
+    def test_storing_none_into_an_answer_leaves_it_unverified(self):
+        """``q.outcome = None`` is outside the code grammar: a gate on
+        ``q.outcome`` is left out and reported, and claims no NEVER."""
         state = self._items(
             {"id": "q", "input": self._radio(1, 2), "codeBlock": "if q.outcome == 2:\n    q.outcome = None"},
             {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "q.outcome == 5"}]},
         )
         processor = ValidationProcessor(state)
 
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "NEVER"
-        assert [i["type"] for i in processor.to_issues() if i["item_id"] == "g"] == ["unreachable_item"]
+        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
+        assert [i["type"] for i in processor.to_issues() if i["item_id"] == "g"] == ["inexact_condition"]
 
     def test_a_predicate_that_does_not_parse_is_reported_once(self):
         """A syntax error is ``unsafe_code``'s finding alone, never also a
@@ -2568,318 +2244,6 @@ class TestStringLiteralComparison:
 
         assert "unsafe_code" in findings
         assert "skipped_condition" not in findings
-
-    @pytest.mark.parametrize("failing", ["_code_trees", "_is_textarea"])
-    def test_a_string_model_whose_reading_fails_degrades_without_reading_again(self, failing):
-        """When reading the code or the Textarea items fails, the degraded
-        model reads neither again: the build completes, and the gate on text is
-        undecided and said so."""
-        reading = {"inside": False}
-        original_init = _StringModel.__init__
-
-        def init(model, builder, **kwargs):
-            reading["inside"] = True
-            try:
-                original_init(model, builder, **kwargs)
-            finally:
-                reading["inside"] = False
-
-        original = getattr(StaticBuilder, failing)
-
-        def fail(builder, *args):
-            if reading["inside"]:
-                raise RuntimeError("unreadable")
-            return original(builder, *args)
-
-        with patch.object(_StringModel, "__init__", init), patch.object(StaticBuilder, failing, fail):
-            processor, issues = self._issues(self._radio(1, 2), 'mode == "short"', init='mode = "short"')
-
-        assert processor.get_item_classifications()["g"]["precondition"]["status"] == "CONDITIONAL"
-        assert "inexact_condition" in [i["type"] for i in issues if i["item_id"] == "g"]
-
-    @pytest.mark.parametrize(
-        "test",
-        ['foo() and mode == "a"', 'any(k == "a" for k in [q.outcome]) or foo()'],
-    )
-    def test_a_test_left_out_for_no_text_reason_leaves_what_it_assigns_decided(self, test):
-        """``mode == "a"`` (``mode`` holds only ``"a"``) and ``k == "a"`` (``k``
-        a number the comprehension binds) are decided: the test is left out for
-        the call alone, as without text, so the gate on ``flag`` gets no
-        inexact warning."""
-        state = self._items(
-            {
-                "id": "q",
-                "input": self._radio(1, 2),
-                "codeBlock": f'mode = "a"\nif {test}:\n    flag = 1\nelse:\n    flag = 0',
-            },
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "flag == 1"}]},
-        )
-
-        assert "inexact_condition" not in [i["type"] for i in ValidationProcessor(state).to_issues()]
-
-    # Each test below is a counterexample the soundness fuzzer
-    # (``tests/helpers/soundness_fuzz.py``) or the review found, written out:
-    # the static verdict must hold on every walk of the runtime.
-
-    def test_an_encoded_variable_against_a_value_that_may_hold_text_is_undecided(self):
-        """``mode == y`` with ``y = str(q.outcome)``: ``y`` may be ``"1"``, so
-        the gate is reachable; comparing ``mode``'s encoding with ``y`` doubled
-        proved it NEVER. It is undecided, and said so."""
-        entry, findings = self._judged(
-            {"id": "q", "input": self._radio(1, 2), "codeBlock": "y = str(q.outcome)"},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "mode == y"}]},
-            init='mode = "1"\ny = 0',
-        )
-
-        assert entry["precondition"]["status"] == "CONDITIONAL"
-        assert "inexact_condition" in findings
-
-    def test_a_ternary_tested_on_text_lowers_or_is_reported(self):
-        """A ternary whose test is a truth test of text lowers (``"a"`` is
-        truthy, so the gate always holds); one whose test refuses (an ordering
-        of text) is a skipped condition, never a silent drop."""
-        code = 'if q.outcome == 2:\n    mode = ""'
-        entry, findings = self._judged(
-            {"id": "q", "input": self._radio(1, 2)},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "(1 if mode else 2) == 1"}]},
-            init='mode = "a"',
-        )
-        assert entry["precondition"]["status"] == "ALWAYS"
-        assert findings == []
-
-        _, findings = self._judged(
-            {"id": "q", "input": self._radio(1, 2), "codeBlock": code},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "(1 if mode < 3 else 2) == 1"}]},
-            init='mode = "a"',
-        )
-        assert findings == ["skipped_condition"]
-
-    def test_a_comprehension_reads_each_cell_at_its_own_index(self):
-        """Only cell ``[1][0]`` holds text, so ``any(m.outcome[r][0] == "x"
-        ...)`` reads cell 0 decided and cell 1 undecided: one reading memoised
-        for both indices proved it NEVER."""
-        entry, findings = self._judged(
-            self._matrix('m.outcome[1][0] = "x"'),
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": 'any([m.outcome[r][0] == "x" for r in range(2)])'}]},
-        )
-
-        assert entry["precondition"]["status"] != "NEVER"
-        assert "unreachable_item" not in findings
-
-    def test_a_row_store_reaches_the_cells_of_the_row(self):
-        """``m.outcome[0] = ["b"]`` stores text into cell ``[0][0]``, so
-        ``m.outcome[0][0] == "b"`` is reachable (fuzzer seed 3009 on the round-6
-        head)."""
-        entry, findings = self._judged(
-            self._matrix('m.outcome[0] = ["b"]'),
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": 'm.outcome[0][0] == "b"'}]},
-        )
-
-        assert entry["precondition"]["status"] == "CONDITIONAL"
-        assert "unreachable_item" not in findings
-
-    @pytest.mark.parametrize(
-        ("init", "code", "check"),
-        [
-            (None, 'q.outcome = "x"', "q.outcome < 0 and q.outcome > 0"),
-            ('w = 0', 'w = sorted(["a", "b"])[0]', "w < 0 and w > 0"),
-        ],
-    )
-    def test_an_ordering_of_what_may_hold_text_is_refused(self, init, code, check):
-        """An ordering of an answer text is stored into, or of a variable that
-        may hold anything, raises in Python on text, and a postcondition that
-        raises is waived: comparing the free Int proved the check INFEASIBLE
-        (fuzzer seeds 1324, 1650). It is a skipped condition."""
-        entry, findings = self._judged(
-            {"id": "q", "input": self._radio(1, 2), "codeBlock": code},
-            {"id": "g", "input": self._radio(1, 2), "postcondition": [{"predicate": check}]},
-            init=init,
-        )
-
-        assert entry["postcondition"]["invariant"] != "INFEASIBLE"
-        assert "skipped_condition" in findings
-
-    def test_a_name_that_may_be_unbound_is_no_decided_comparison(self):
-        """``v`` is bound only when ``q`` is asked, and ``v != "a"`` raises
-        (NameError) when it is not, which skips ``g``: a number never equals
-        text, but the gate is not ALWAYS."""
-        entry, findings = self._judged(
-            {"id": "p", "input": self._radio(1, 2)},
-            {"id": "q", "input": self._radio(1, 2), "precondition": [{"predicate": "p.outcome == 1"}], "codeBlock": "v = 1"},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": 'v != "a"'}]},
-        )
-
-        assert entry["precondition"]["status"] == "CONDITIONAL"
-        assert "inexact_condition" in findings
-
-    def test_a_gate_the_code_refutes_leaves_an_undecided_check_vacuous(self):
-        """``g`` is gated on ``v == "a"``, which ``a``'s codeBlock makes false
-        for everyone, and checks a value read undecided: no answer is ever
-        judged, so the check is vacuous (TAUTOLOGICAL, as beside a NEVER gate),
-        never an INFEASIBLE error (fuzzer seeds 142, 163)."""
-        entry, findings = self._judged(
-            {"id": "a", "input": self._radio(1, 2), "codeBlock": 'v = "b"\ny = str(a.outcome)'},
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": 'v == "a"'}],
-             "postcondition": [{"predicate": 'g.outcome == 1 and y != "x"'}]},
-            init='v = "a"\ny = 0',
-        )
-
-        assert entry["postcondition"]["invariant"] == "TAUTOLOGICAL"
-        assert "infeasible_postcondition" not in findings
-
-    def test_a_name_no_code_assigns_copied_into_a_text_variable_is_no_number(self):
-        """``x = other`` (``other`` assigned nowhere) may leave ``x`` anything,
-        here ``""`` (the codeInit stops there): it is no doubled number, so
-        ``x == ""`` is not NEVER."""
-        entry, findings = self._judged(
-            {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": 'x == ""'}]},
-            init='x = ""\nx = other',
-        )
-
-        assert entry["precondition"]["status"] != "NEVER"
-        assert "unreachable_item" not in findings
-
-    def test_a_cached_compile_records_the_gaps_a_cold_one_does(self):
-        """``g``'s three conditions read a value undecided, fault while
-        lowering, and read a stored answer. Compiled from cold, and compiled
-        again from the compile cache after a ``compile_conditions`` call
-        (which records nothing) filled it, they record the same gaps and give
-        the same formula and exactness: the cache replays the undecided reads
-        and the ``Error`` gap as it replays the wide ones."""
-        conditions = [{"predicate": 'v == "a"'}, {"predicate": "w > 0"}, {"predicate": "q.outcome == 1"}]
-        doc = self._doc(
-            {"id": "q", "input": self._radio(1, 2), "codeBlock": 'v = str(q.outcome)\nq.outcome = "x"'},
-            {"id": "g", "input": self._radio(1, 2), "precondition": conditions},
-            init="v = 0\nw = 1",
-        )
-        original = StaticBuilder._lower_predicate
-
-        def lower(builder, node, context, kind, *args, **kwargs):
-            if isinstance(node, ast.Compare) and isinstance(node.left, ast.Name) and node.left.id == "w":
-                raise RuntimeError("fault")
-            return original(builder, node, context, kind, *args, **kwargs)
-
-        def compiled(warm: bool) -> tuple[str, bool, list[dict[str, Any]]]:
-            builder = StaticBuilder(QMLState(copy.deepcopy(doc)))
-            builder.coverage_gaps.pop("g", None)
-            with patch.object(StaticBuilder, "_lower_predicate", lower):
-                if warm:
-                    builder.compile_conditions("g", conditions, kind="precondition")
-                    assert builder.coverage_gaps.get("g") in (None, [])
-                formula, exact = builder.compile_conditions_exactly("g", conditions, kind="precondition")
-            # A hit re-mints the fresh symbols (``#n``), so compare up to them.
-            return re.sub(r"#\d+", "#n", str(formula)), exact, builder.coverage_gaps.get("g", [])
-
-        cold, hit = compiled(warm=False), compiled(warm=True)
-
-        assert hit == cold
-        assert cold[1] is False
-        assert [gap.get("undecided_reads") for gap in cold[2] if gap.get("undecided_reads")] == [["v"], ["q"]]
-        assert any("Error" in gap.get("unsupported_nodes", []) for gap in cold[2]), cold[2]
-
-    def test_a_cached_compile_mints_its_own_open_read_comparison(self):
-        """A comparison with text through an open read (a variable with no
-        value at the reading item's submission) is a fresh Bool per lowering,
-        so a compile from the cache mints its own (``_mint``, ``_remint``);
-        the shared text symbols (``str@`` per term and literal set) stay one
-        per builder."""
-        builder = StaticBuilder(self._items({"id": "g", "input": self._radio(1, 2), "codeBlock": "v = str(g.outcome)"}))
-        node = ast.parse("v", mode="eval").body
-        value = Int("open@g@v", builder.ctx)
-        builder._open_reads, builder._minting = {"v": value}, []
-        fresh = builder._string_choice(node, value, frozenset({"a"}))
-        minted = tuple(builder._minting)
-        builder._open_reads, builder._minting = {}, []
-        shared = builder._string_choice(node, value, frozenset({"a"}))
-        builder._minting = None
-
-        assert [made for made, _ in minted] == [fresh]
-        assert str(builder._remint(fresh, minted)) != str(fresh)
-        assert builder._string_choice(node, value, frozenset({"a"})) is shared
-
-    def test_each_roster_iteration_reads_its_own_stored_answer(self):
-        """A Roster member text is stored into is one free Int per iteration
-        where its own conditions read it (each iteration's own Int,
-        ``item_q@iter{K}``): one Int for every iteration would tie answers the
-        runtime keeps apart."""
-        qml = (
-            'qmlVersion: "2.0"\nquestionnaire:\n  title: T\n  blocks:\n'
-            "    - id: b0\n      title: B0\n      items:\n"
-            "        - id: pick\n          kind: Question\n          title: Pick\n"
-            "          input: {control: Checkbox, labels: {1: A, 2: B}}\n"
-            "    - id: b1\n      title: B1\n      kind: Roster\n      iterateOver: \"pick.outcome\"\n"
-            "      labels: {1: A, 2: B}\n      items:\n"
-            "        - id: q\n          kind: Question\n          title: Q\n"
-            "          input: {control: Radio, labels: {1: X, 2: Y}}\n"
-            "          codeBlock: \"q.outcome = 'x'\"\n"
-            "          postcondition:\n            - predicate: \"q.outcome != 5\"\n"
-        )
-        builder = StaticBuilder(QMLState(QMLLoader().load_from_string(qml)))
-
-        assert {"item_q@iter1", "item_q@iter2"} <= set(builder._stored_reads), sorted(builder._stored_reads)
-
-    def test_a_compile_nested_in_another_keeps_its_bookkeeping_apart(self):
-        """A compile inside another (a postcondition's blank acceptance) keeps
-        its own failure and leaves the outer compile's: its undecided reads
-        join the outer ones, since its formula is part of the outer one, but
-        its failure does not."""
-        builder = StaticBuilder(
-            self._items(
-                {"id": "q", "input": self._radio(1, 2), "codeBlock": "v = str(q.outcome)"},
-                {"id": "g", "input": self._radio(1, 2)},
-            )
-        )
-        builder._undecided_reads, builder._compile_failed = ["outer"], False
-
-        builder._compile_predicate('v == "a"', "g", "precondition")
-        with patch.object(StaticBuilder, "_lower_predicate", side_effect=RuntimeError("fault")):
-            builder._compile_predicate("q.outcome == 1", "g", "precondition")
-
-        assert builder._last_compile == ([], True, [])
-        assert builder._compile_failed is False
-        assert builder._undecided_reads == ["outer", "v"]
-
-    def test_only_what_an_undecided_branch_assigns_is_undecided(self):
-        """``flag`` is assigned under a test on text the block cannot decide;
-        ``other`` is assigned outside it, from a number, and stays decided."""
-        q = {
-            "id": "q",
-            "input": self._radio(1, 2),
-            "codeBlock": 'mode = str(q.outcome)\nif mode == "a":\n    flag = 1\nelse:\n    flag = 0\nother = 5',
-        }
-        _, flag = self._judged(q, {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "flag == 1"}]})
-        _, other = self._judged(q, {"id": "g", "input": self._radio(1, 2), "precondition": [{"predicate": "other == 5"}]})
-
-        assert "inexact_condition" in flag
-        assert "inexact_condition" not in other
-
-    def test_the_verdict_does_not_depend_on_the_hash_seed(self, tmp_path):
-        """The same file judged in processes started with different
-        ``PYTHONHASHSEED`` gets the same findings. Under seed 0 ``hash("a")``
-        falls inside the Editbox's domain and under seed 1 outside it."""
-        import json
-        import os
-        import subprocess
-        import sys
-
-        state = self._qml({"control": "Editbox", "min": 0, "max": 499999}, 'q.outcome == "a"')
-        items = [{k: v for k, v in item.items() if k != "blockId"} for item in state["items"]]
-        block = {**state["blocks"][0], "items": items}
-        path = tmp_path / "seeded.qml"
-        path.write_text(_dump_yaml({"questionnaire": {"title": state["title"], "blocks": [block]}}))
-        findings = {
-            subprocess.run(
-                [sys.executable, "-c", _ORDER_PROBE, str(path)],
-                capture_output=True,
-                text=True,
-                check=True,
-                env={**os.environ, "PYTHONHASHSEED": seed},
-            ).stdout
-            for seed in ("0", "1")
-        }
-
-        assert len(findings) == 1, findings
-        assert [(t, item) for t, item, _ in json.loads(findings.pop())] == [("unreachable_item", "g")]
 
 
 @pytest.mark.integration
@@ -2899,7 +2263,7 @@ class TestCodeWrittenAnswerVersions:
     def _judge(self, *specs: dict[str, Any], walk: bool = True) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Every item's classification entry and the issues, after checking
         the questionnaire against every walk of the runtime when ``walk``."""
-        doc = TestStringLiteralComparison._doc(*specs)
+        doc = TestTextCodeWrites._doc(*specs)
         if walk:
             assert unsound(copy.deepcopy(doc)) == []
         processor = ValidationProcessor(QMLState(doc))
@@ -2970,8 +2334,10 @@ class TestCodeWrittenAnswerVersions:
         assert classes["t"]["precondition"]["status"] == "CONDITIONAL"
 
     def test_a_range_write_is_a_version_of_its_own(self):
-        """``q.outcome = [1, 2]`` on a Range: its own ``q.outcome.low == 5``
-        reads the submitted pair (not INFEASIBLE), a later gate the written one."""
+        """``q.outcome = [1, 2]`` on a Range is outside the code grammar: its
+        own ``q.outcome.low == 5`` reads the submitted pair (not INFEASIBLE),
+        and a later gate on the answer is left out and reported, whatever it
+        compares the end with."""
         range_input = {"control": "Range", "min": 0, "max": 10}
         classes, issues = self._judge(
             {
@@ -2987,8 +2353,9 @@ class TestCodeWrittenAnswerVersions:
 
         assert classes["q"]["postcondition"]["invariant"] == "CONSTRAINING"
         assert self._errors(issues, "q") == []
-        assert classes["r"]["precondition"]["status"] != "NEVER"
-        assert classes["s"]["precondition"]["status"] == "NEVER"
+        for reader in ("r", "s"):
+            assert classes[reader]["precondition"]["status"] == "CONDITIONAL"
+            assert [i["type"] for i in issues if i["item_id"] == reader] == ["inexact_condition"]
 
     def test_a_chained_assignment_gives_every_target_the_one_value(self):
         """``a.outcome = b.outcome = a.outcome + 1``: Python evaluates the
@@ -3023,7 +2390,7 @@ class TestCodeWrittenAnswerVersions:
             },
             {"id": "g", "input": self._RADIO, "precondition": [{"predicate": "a.outcome == 1"}]},
         )
-        state = QMLState(TestStringLiteralComparison._doc(*specs))
+        state = QMLState(TestTextCodeWrites._doc(*specs))
         FlowProcessor(state)
         for item_id, answer in (("a", 1), ("m", None)):
             assert FlowProcessor.from_cached_state(state).process_item(
@@ -3041,7 +2408,7 @@ class TestCodeWrittenAnswerVersions:
         from askalot_qml.core.flow_processor import FlowProcessor
         from askalot_qml.models.qml_state import SOURCE_RESPONDENT
 
-        state = QMLState(TestStringLiteralComparison._doc(*specs))
+        state = QMLState(TestTextCodeWrites._doc(*specs))
         FlowProcessor(state)
         for item_id, answer in answers:
             assert FlowProcessor.from_cached_state(state).process_item(
@@ -3103,7 +2470,7 @@ class TestCodeWrittenAnswerVersions:
         same branch, leaves that store trusted: ``c`` stays NEVER."""
         classes, _ = self._judge(
             self._matrix(),
-            {"id": "a", "input": self._RADIO, "codeBlock": "if True:\n    c.outcome = 1\n    x = m.outcome[1][0]"},
+            {"id": "a", "input": self._RADIO, "codeBlock": "if 1 == 1:\n    c.outcome = 1\n    x = m.outcome[1][0]"},
             {"id": "c", "input": self._RADIO},
         )
 
@@ -3217,7 +2584,7 @@ class TestCodeWrittenAnswerVersions:
             ("m.outcome[0][0] = 1\n[m][0].outcome[1][0] = 2", set()),
             ("m.outcome[0][0] = 1\n(m if True else m).outcome = [[1], [2]]", set()),
         ):
-            doc = TestStringLiteralComparison._doc(
+            doc = TestTextCodeWrites._doc(
                 {
                     "id": "m",
                     "kind": "MatrixQuestion",
@@ -3245,7 +2612,7 @@ class TestTheWalkIsTheSpecification:
     def _judge(self, *specs: dict[str, Any], init: str | None = None) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         """Every item's classification entry and the issues, after checking
         the questionnaire against every walk of the runtime."""
-        doc = TestStringLiteralComparison._doc(*specs, init=init)
+        doc = TestTextCodeWrites._doc(*specs, init=init)
         assert unsound(copy.deepcopy(doc)) == []
         processor = ValidationProcessor(QMLState(doc))
         return processor.get_item_classifications(), processor.to_issues()
@@ -3301,7 +2668,7 @@ class TestTheWalkIsTheSpecification:
         from askalot_qml.models.qml_state import SOURCE_RESPONDENT
 
         specs = ({"id": "a", "input": self._RADIO, "codeBlock": "b.outcome = 1"}, {"id": "b", "input": self._RADIO})
-        state = QMLState(TestStringLiteralComparison._doc(*specs))
+        state = QMLState(TestTextCodeWrites._doc(*specs))
         FlowProcessor(state)
         assert FlowProcessor.from_cached_state(state).process_item(state, "a", 2, source=SOURCE_RESPONDENT)["success"]
         after = FlowProcessor.from_cached_state(state).get_current_item(state, backward=False)
@@ -3337,14 +2704,18 @@ class TestTheWalkIsTheSpecification:
         assert classes["b"]["precondition"]["status"] == "CONDITIONAL"
         assert [i["type"] for i in issues if i["item_id"] == "b"] == []
 
-    def test_a_store_of_none_answers_nothing(self):
+    def test_a_store_of_none_is_never_taken_for_an_answer(self):
         """#2259: ``b.outcome = None`` changes nothing, so ``b`` is not marked
-        visited and the walk still asks it: ALWAYS."""
-        classes, _ = self._judge(
-            {"id": "a", "input": self._RADIO, "codeBlock": "b.outcome = None"}, {"id": "b", "input": self._RADIO}
-        )
+        visited and the walk still asks it. The store is outside the code
+        grammar, so when it answers ``b`` is not known: never NEVER, and no
+        code-answered finding."""
+        specs = ({"id": "a", "input": self._RADIO, "codeBlock": "b.outcome = None"}, {"id": "b", "input": self._RADIO})
+        TestCodeWrittenAnswerVersions()._walk_to(specs, (("a", 1),), "b")
 
-        assert classes["b"]["precondition"]["status"] == "ALWAYS"
+        classes, issues = self._judge(*specs)
+
+        assert classes["b"]["precondition"]["status"] == "CONDITIONAL"
+        assert [i["type"] for i in issues if i["item_id"] == "b"] == []
 
     def test_a_store_undone_in_the_same_block_answers_nothing(self):
         """#2259 (Codex on #2303): ``b.outcome = 1`` then ``b.outcome = None``
@@ -3388,30 +2759,10 @@ class TestTheWalkIsTheSpecification:
         assert classes["b"]["precondition"]["status"] == "NEVER"
         assert self._errors(issues, "b") == ["unreachable_item"]
 
-    def test_a_verdict_only_the_later_state_withholds_is_reported(self):
-        """#1815 through #2260: ``b``'s ``mode == "a"`` is decided where the
-        walk first reaches ``b``, but ``c``'s later write leaves ``mode`` free
-        if ``b`` is asked after it, which withholds TAUTOLOGICAL; that is an
-        ``inexact_condition`` on ``b``, never silent."""
-        _, issues = self._judge(
-            {"id": "a", "input": self._RADIO},
-            {
-                "id": "b",
-                "input": self._RADIO,
-                "precondition": [{"predicate": "a.outcome == 1 or v > 2"}],
-                "postcondition": [{"predicate": 'mode == "a"'}],
-            },
-            {"id": "c", "input": self._RADIO, "precondition": [{"predicate": "b.outcome != 5"}],
-             "codeBlock": 'mode = "b"\nv = 3'},
-            init='mode = "a"\nv = 0',
-        )
-
-        assert "inexact_condition" in [i["type"] for i in issues if i["item_id"] == "b"]
-
     def test_a_code_answered_item_is_drawn_as_a_warning(self):
         """#2259: the diagram IR names a code-answered item ``code_answered``,
         not ``never`` (QML Explorer draws that as the warning mustard rim)."""
-        doc = TestStringLiteralComparison._doc(
+        doc = TestTextCodeWrites._doc(
             {"id": "a", "input": self._RADIO, "codeBlock": "b.outcome = 1"}, {"id": "b", "input": self._RADIO}
         )
         graph = ValidationProcessor(QMLState(doc)).generate_validation_graph()
@@ -3775,114 +3126,17 @@ class TestReservedSentinelItemIds:
 
 
 @pytest.mark.integration
-class TestDistinctOverSkippableIsExplained:
-    """#1799: a ``len(set([...])) == k`` the Z3 model refuses because its
-    Questions may be unanswered (#1785) names those items and the guard that
-    keeps it proven, instead of a generic could-not-lower message."""
-
-    _SET = "len(set([q1.outcome, q2.outcome, q3.outcome])) == 3"
-    _GUARDED = (
-        "q1.outcome is not None and q2.outcome is not None and q3.outcome is not None and " + _SET
-    )
-
-    def _state(self, predicate: str) -> QMLState:
-        radio = {"control": "Radio", "labels": {1: "A", 2: "B", 3: "C"}}
-        items = [
-            {"id": "g", "blockId": "b", "kind": "Question", "title": "g",
-             "input": {"control": "Radio", "labels": {1: "y", 2: "n"}}},
-            *(
-                {"id": f"q{i}", "blockId": "b", "kind": "Question", "title": f"q{i}",
-                 "input": radio, "precondition": [{"predicate": "g.outcome == 1"}]}
-                for i in (1, 2, 3)
-            ),
-            {"id": "r", "blockId": "b", "kind": "Question", "title": "r", "input": radio,
-             "precondition": [{"predicate": predicate}]},
-        ]
-        return QMLState({"title": "t", "blocks": [{"id": "b", "title": "B"}], "items": items})
-
-    def _skipped(self, predicate: str) -> list[dict]:
-        return [
-            i for i in ValidationProcessor(self._state(predicate)).to_issues()
-            if i["type"] == "skipped_condition" and i["item_id"] == "r"
-        ]
-
-    def test_the_warning_names_the_items_and_the_guard(self):
-        issues = self._skipped(self._SET)
-
-        assert len(issues) == 1, issues
-        assert "'q1', 'q2', 'q3'" in issues[0]["message"]
-        assert "q1.outcome is not None and q2.outcome is not None" in issues[0]["suggestion"]
-
-    def test_the_suggested_guard_is_proven(self):
-        assert self._skipped(self._GUARDED) == []
-
-    def test_a_set_check_the_pattern_never_lowers_names_no_item(self):
-        """``>=`` is no distinct-values pattern, so a guard would not prove it."""
-        issues = self._skipped("len(set([q1.outcome, q2.outcome, q3.outcome])) >= 2")
-
-        assert issues and "distinct-values" not in issues[0]["message"], issues
-
-    @pytest.mark.parametrize("comparator", ["2", "x"])
-    def test_a_set_check_a_guard_would_not_prove_names_no_item(self, comparator):
-        """``== 2`` over three items is no all-distinct check and ``== x`` no
-        build-time count, so the guarded form fails too: no guard suggested."""
-        issues = self._skipped(f"len(set([q1.outcome, q2.outcome, q3.outcome])) == {comparator}")
-
-        assert issues and "distinct-values" not in issues[0]["message"], issues
-
-    @staticmethod
-    def _capped(state: QMLState, *item_ids: str) -> QMLState:
-        """Move *item_ids* into a ``count: 1`` Group block."""
-        state["blocks"].append({"id": "cg", "title": "CG", "kind": "Group", "count": 1})
-        for item in state["items"]:
-            if item["id"] in item_ids:
-                item.update(blockId="cg", _group_block_id="cg", _group_count=1)
-        return state
-
-    def test_a_code_block_refusal_is_not_blamed_on_a_condition(self):
-        """Codex on PR #1803: the capped-Group pass rebuilds a member's
-        conditions after its codeBlock was lowered, so the codeBlock's refused
-        distinct check must not be reported against a condition holding none."""
-        state = self._capped(self._state("r.outcome is not None"), "r")
-        state["items"][-1]["codeBlock"] = (
-            "x = 1 if len(set([q1.outcome, q2.outcome, q3.outcome])) == 3 else 0"
-        )
-
-        gaps = StaticBuilder(state).coverage_gaps.get("r", [])
-
-        assert not any(g.get("skippable_items") for g in gaps), gaps
-
-    def test_no_guard_is_suggested_for_capped_group_members(self):
-        """A None test on a Roster or capped-Group member never lowers, so a
-        guard on it would not prove the check: the items are not named."""
-        state = self._capped(self._state(self._SET), "q1", "q2", "q3")
-
-        gaps = StaticBuilder(state).coverage_gaps.get("r", [])
-
-        assert gaps and not any(g.get("skippable_items") for g in gaps), gaps
-
-    def test_a_guarded_set_is_not_blamed_when_something_else_fails(self):
-        """A guarded distinct check beside a division (which never lowers)
-        is a gap for the division; its guarded items are not named."""
-        issues = self._skipped(self._GUARDED + " and g.outcome / 2 > 0")
-
-        assert issues and "distinct-values" not in issues[0]["message"], issues
-
-
-@pytest.mark.integration
 class TestEveryInexactConditionIsVisible:
-    """#1815: a condition that lowers wider than it is (a raise on a skipped
-    item's None the model cannot place, #1775) makes the classifier withhold
-    ALWAYS / TAUTOLOGICAL, and the author is told so: an ``inexact_condition``
-    warning naming the item it reads. Over every fixture, each item whose
-    pre- or postcondition is inexact carries an ``inexact_condition`` or
-    ``skipped_condition`` warning, or an error.
+    """#1815: a condition left out of the model makes the classifier withhold
+    ALWAYS / TAUTOLOGICAL, and the author is told so. Over every fixture, each
+    item whose pre- or postcondition is inexact carries an
+    ``inexact_condition`` or ``skipped_condition`` warning, or an error.
 
-    Since #1779 a raise is placed exactly wherever a condition leaf certainly
-    evaluates it (under ``not``, in any ``or`` operand, in a postcondition);
-    a read through a call is not placed, so ``_WIDE`` is the wide example
-    (``abs(None)`` raises, so the wide formula is sound). A read through a
-    ternary branch is refused instead (#1867, a ``skipped_condition``)."""
+    A raise is placed exactly wherever a condition leaf evaluates it (#1779:
+    under ``not``, in any ``or`` operand, in a postcondition), and every
+    raise of a condition inside the verified grammar sits on such a leaf; a
+    condition holding a call or a ternary is outside that grammar, left out
+    whole with a ``skipped_condition``. ``_WIDE`` is such a condition."""
 
     _WIDE = "abs(q.outcome) >= 0"
 
@@ -3905,34 +3159,6 @@ class TestEveryInexactConditionIsVisible:
             if i["type"] == "inexact_condition" and i["item_id"] == "r"
         ]
 
-    def test_a_raise_through_a_call_is_a_warning_naming_the_item(self):
-        issues = self._inexact(self._WIDE)
-
-        assert len(issues) == 1, issues
-        assert issues[0]["severity"] == "warning"
-        assert "'q'" in issues[0]["message"] and "ALWAYS" in issues[0]["message"]
-        assert "q.outcome is not None and" in issues[0]["suggestion"]
-
-    def test_a_raising_postcondition_through_a_call_is_a_warning(self):
-        issues = self._inexact("abs(q.outcome) + r.outcome < 20", kind="postcondition")
-
-        assert len(issues) == 1 and "'q'" in issues[0]["message"], issues
-
-    def test_a_group_slot_raise_names_the_group(self):
-        """The group is answered, but a slot may be blank: the raise sits in a
-        comprehension under ``not``, so the warning names the group."""
-        state = self._state("qg.outcome is not None and not all(qg.outcome[i] > 1 for i in range(2))")
-        state["items"].insert(2, {
-            "id": "qg", "blockId": "b", "kind": "QuestionGroup", "title": "qg",
-            "questions": ["A", "B"], "input": {"control": "Radio", "labels": {1: "y", 2: "n"}},
-        })
-        issues = [
-            i for i in ValidationProcessor(QMLState(dict(state))).to_issues()
-            if i["type"] == "inexact_condition" and i["item_id"] == "r"
-        ]
-
-        assert len(issues) == 1 and "'qg'" in issues[0]["message"], issues
-
     def test_a_textarea_owner_is_warned_too(self):
         """The build pass skips Textarea owners, so the gap
         is recorded where exactness is decided, not where the model is built."""
@@ -3940,76 +3166,18 @@ class TestEveryInexactConditionIsVisible:
         state["items"][-1]["input"] = {"control": "Textarea"}
         issues = [
             i for i in ValidationProcessor(state).to_issues()
-            if i["type"] == "inexact_condition" and i["item_id"] == "r"
+            if i["type"] == "skipped_condition" and i["item_id"] == "r"
         ]
 
         assert len(issues) == 1, issues
-
-    def test_an_empty_group_fold_is_exact(self):
-        """A fold over a group with no questions reads no
-        slot, so nothing is waived and the postcondition stays TAUTOLOGICAL."""
-        state = self._state(
-            "qg.outcome is None or sum(qg.outcome[i] for i in range(len(qg.questions))) == 0",
-            kind="postcondition",
-        )
-        state["items"].insert(2, {
-            "id": "qg", "blockId": "b", "kind": "QuestionGroup", "title": "qg",
-            "questions": [], "input": {"control": "Radio", "labels": {1: "y", 2: "n"}},
-        })
-        processor = ValidationProcessor(QMLState(dict(state)))
-
-        assert processor.get_item_classifications()["r"]["postcondition"]["invariant"] == "TAUTOLOGICAL"
-        assert not any(i["type"] == "inexact_condition" for i in processor.to_issues())
+        assert "uses a call (abs)" in issues[0]["message"]
 
     def test_the_suggested_postcondition_guard_is_exact(self):
         assert self._inexact("q.outcome is None or (q.outcome + r.outcome < 20)", kind="postcondition") == []
 
-    def test_a_proven_never_withholds_nothing(self):
-        """A wider formula still proves NEVER: the error speaks, no warning."""
-        processor = ValidationProcessor(self._state(f"{self._WIDE} and g.outcome == 3"))
-        issues = [i for i in processor.to_issues() if i["item_id"] == "r"]
-
-        assert [i["type"] for i in issues] == ["unreachable_item"], issues
-
-    def test_an_unreachable_items_postcondition_withholds_nothing(self):
-        """A dead item's postcondition is vacuous: ``unreachable_item`` speaks."""
-        state = self._state("abs(q.outcome) + r.outcome < 20", kind="postcondition")
-        state["items"][-1]["precondition"] = [{"predicate": "g.outcome == 3"}]
-        issues = [i for i in ValidationProcessor(state).to_issues() if i["item_id"] == "r"]
-
-        assert [i["type"] for i in issues] == ["unreachable_item"], issues
-
-    def test_the_postcondition_suggestion_is_the_waiving_guard(self):
-        """A postcondition that fails on None blocks the respondent, so the
-        guard suggested for one is ``is None or``, never ``is not None and``."""
-        issues = self._inexact("abs(q.outcome) + r.outcome < 20", kind="postcondition")
-
-        assert "q.outcome is None or (…)" in issues[0]["suggestion"], issues
-        assert "is not None and" not in issues[0]["suggestion"], issues
-
-    def test_a_skippable_read_through_a_ternary_is_a_warning_naming_the_item(self):
-        """#1867: the ternary passes q's None on to ``in``, which reads it
-        without raising, so the condition is refused (not proven NEVER) and
-        the ``skipped_condition`` warning names q and its guard."""
-        processor = ValidationProcessor(self._state("not ((q.outcome if g.outcome == 1 else 0) in [0, 1, 2])"))
-        issues = [i for i in processor.to_issues() if i["item_id"] == "r"]
-
-        assert [i["type"] for i in issues] == ["skipped_condition"], issues
-        assert "'q'" in issues[0]["message"] and "ternary" in issues[0]["message"]
-        assert "q.outcome is not None and (…)" in issues[0]["suggestion"]
-
-    def test_a_ternary_postcondition_is_guarded_the_way_it_fails(self):
-        """A postcondition is waived on None, so its guard is ``is None or``."""
-        processor = ValidationProcessor(
-            self._state("(q.outcome if g.outcome == 1 else 0) == r.outcome", kind="postcondition")
-        )
-        issues = [i for i in processor.to_issues() if i["item_id"] == "r" and i["type"] == "skipped_condition"]
-
-        assert issues and "q.outcome is None or (…)" in issues[0]["suggestion"], issues
-
     def test_a_codeblock_guard_is_no_gap_on_its_item(self):
         """The ``uninitialized_read`` lint compiles a codeBlock ``if`` guard under
-        its item's id; a wide guard is not the item's precondition #0."""
+        its item's id; a guard left out is not the item's precondition #0."""
         state = self._state("g.outcome == 1")
         state["items"][-1]["codeBlock"] = f"if {self._WIDE}:\n    v = 1\n"
         state["items"].append({
@@ -4065,7 +3233,7 @@ class TestEveryInexactConditionIsVisible:
             for item_id, details in builder.item_details.items()
             for kind, key in (("precondition", "preconditions"), ("postcondition", "postconditions"))
             for idx, condition in enumerate(details.get(key) or [])
-            if not builder._compile_conditions(item_id, [condition], kind, record_wide=False)[1]
+            if not builder._compile_conditions(item_id, [condition], kind, record_gaps=False)[1]
             and builder.condition_owner(item_id, kind, idx)[0] not in flagged
         ]
 
@@ -4095,14 +3263,9 @@ class TestABlockConditionIsReportedOnce:
                   {"id": "b2", "title": "B2", "precondition": [{"predicate": block_pre}]}]
         return QMLState({"title": "t", "blocks": blocks, "items": items})
 
-    _WIDE = TestEveryInexactConditionIsVisible._WIDE
-
-    @pytest.mark.parametrize(("block_pre", "issue_type"), [
-        (TestEveryInexactConditionIsVisible._WIDE, "inexact_condition"),
-        ("len(set([g.outcome, q.outcome])) >= 1", "skipped_condition"),
-    ])
-    def test_one_finding_against_the_block(self, block_pre, issue_type):
-        issues = [i for i in ValidationProcessor(self._state(block_pre)).to_issues() if i["type"] == issue_type]
+    def test_one_finding_against_the_block(self):
+        block_pre = "len(set([g.outcome, q.outcome])) >= 1"
+        issues = [i for i in ValidationProcessor(self._state(block_pre)).to_issues() if i["type"] == "skipped_condition"]
 
         assert [i["item_id"] for i in issues] == ["b2"], issues
         assert issues[0]["message"].startswith("Block 'b2' has a precondition")
@@ -4131,43 +3294,16 @@ class TestABlockConditionIsReportedOnce:
 
         assert found == [("b", "skipped_condition")], found
 
-    def test_the_block_finding_guards_every_read_any_item_finds_wide(self):
-        """Each member answers its own read, so q's gap names r and r's names
-        q; the block's one finding names and guards both."""
-        editbox = {"control": "Editbox", "min": 0, "max": 9}
-        state = QMLState({
-            "title": "t",
-            "blocks": [{"id": "b0", "title": "B0"},
-                       {"id": "b", "title": "B",
-                        "postcondition": [{"predicate": (
-                            "abs(q.outcome) + abs(r.outcome) > 6"
-                        )}]}],
-            "items": [
-                {"id": "g", "blockId": "b0", "kind": "Question", "title": "g",
-                 "input": {"control": "Radio", "labels": {1: "y", 2: "n"}}},
-                {"id": "q", "blockId": "b", "kind": "Question", "title": "q", "input": editbox,
-                 "precondition": [{"predicate": "g.outcome == 1"}]},
-                {"id": "r", "blockId": "b", "kind": "Question", "title": "r", "input": editbox,
-                 "precondition": [{"predicate": "g.outcome == 2"}]},
-            ],
-        })
-        issues = [i for i in ValidationProcessor(state).to_issues() if i["type"] == "inexact_condition"]
-
-        assert [i["item_id"] for i in issues] == ["b"], issues
-        assert "it reads 'r', 'q'" in issues[0]["message"] or "it reads 'q', 'r'" in issues[0]["message"]
-        assert "q.outcome is None" in issues[0]["suggestion"]
-        assert "r.outcome is None" in issues[0]["suggestion"]
-
     def test_an_item_condition_beside_it_stays_the_items(self):
         issues = [
-            i for i in ValidationProcessor(self._state("g.outcome == 1", self._WIDE)).to_issues()
-            if i["type"] == "inexact_condition"
+            i for i in ValidationProcessor(self._state("g.outcome == 1", "abs(q.outcome) >= 0")).to_issues()
+            if i["type"] == "skipped_condition"
         ]
 
         assert sorted(i["item_id"] for i in issues) == ["x0", "x1", "x2"], issues
 
     def test_verification_coverage_counts_it_once(self):
-        report = ValidationProcessor(self._state(self._WIDE)).get_quality_report()
+        report = ValidationProcessor(self._state("abs(q.outcome) >= 0")).get_quality_report()
         d4 = report["dimensions"]["verification_coverage"]
 
         assert d4["metrics"]["degraded_predicates"] == 1, d4
@@ -4679,20 +3815,20 @@ class TestSkippedConditionLint:
         assert issue["severity"] == "warning"
         assert issue["item_id"] == "q_followup"
         assert "precondition" in issue["message"]
-        assert "Call" in issue["message"]
+        assert "a call (min)" in issue["message"]
         assert set(issue.keys()) == {"item_id", "severity", "type", "message", "suggestion"}
         assert [i for i in issues if i["severity"] == "error"] == []
 
     def test_a_division_z3_reads_differently_says_how_to_rewrite_it(self):
         """#1767: ``//`` by a negative divisor floors differently in Z3, so it
-        is not lowered; the warning names the operator and suggests
-        multiplying out instead."""
+        is outside the verified grammar; the warning names the operator and
+        the suggestion states the divisor the grammar verifies."""
         state = self._state({"precondition": [{"predicate": "qg_conditions.outcome[0] // -2 >= 1"}]})
         (issue,) = [
             i for i in ValidationProcessor(state).to_issues() if i["type"] == "skipped_condition"
         ]
-        assert "FloorDiv" in issue["message"]
-        assert "multiply out" in issue["suggestion"]
+        assert "'//' by something other than a positive whole-number literal" in issue["message"]
+        assert "'//' and '%' by a positive whole-number literal" in issue["suggestion"]
 
     def test_lowerable_condition_yields_no_skipped_warning(self):
         """A fully-supported precondition (one QuestionGroup answer, #184) is

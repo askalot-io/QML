@@ -2,7 +2,8 @@
 # Runtime: Shown at runtime: with q_a = Yes and q_b skipped (or its gate run before q_a was
 # answered through the API), None in [0, 1, 2] is False, so r's gate is True.
 # Why: The ternary passes q_b's None on untouched; the model held q_b as one of its labels and
-# proved r unreachable. The condition is now refused as a coverage gap naming q_b.
+# proved r unreachable. A ternary is outside the verified condition grammar, so the condition
+# is left out whole, a skipped condition naming the ternary.
 qmlVersion: "2.6.2"
 questionnaire:
   title: ternary skip into in

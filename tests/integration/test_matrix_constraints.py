@@ -234,9 +234,9 @@ def _declared_lists_state() -> QMLState:
 @pytest.mark.flow
 class TestDeclaredListLengthsRuntime:
     """``len(m.rows)``, ``len(m.columns)`` and ``len(qg.questions)`` evaluate
-    at runtime to what the Z3 builder unrolled (#1782): ItemProxy exposes the
-    declared lists, so a gate the validator proves is not a raise for every
-    respondent."""
+    at runtime to the declared lists (#1782): ItemProxy exposes them, so such
+    a gate is not a raise for every respondent. A call is outside the verified
+    condition grammar, so the validator leaves such a condition out whole."""
 
     def test_a_postcondition_over_the_declared_lengths_is_enforced(self):
         state = _declared_lists_state()
@@ -258,16 +258,6 @@ class TestDeclaredListLengthsRuntime:
 
         assert processor.get_current_item(state)["id"] == "q_after"
         assert not state.get("warnings")
-
-    def test_the_validator_proves_what_the_runtime_runs(self):
-        from askalot_qml.core.qml_engine import QMLEngine
-        from askalot_qml.z3 import ItemClassifier
-
-        builder = QMLEngine(_declared_lists_state()).static_builder
-        classified = ItemClassifier(builder).classify_all_items()
-
-        assert classified["m"]["postcondition"]["invariant"] == "CONSTRAINING"
-        assert not [g for gaps in builder.coverage_gaps.values() for g in gaps if "wide_items" not in g]
 
     def test_a_comprehension_variable_shadowing_an_item_has_no_declared_list(self):
         """``for qg in range(1)`` rebinds ``qg`` to an int, so

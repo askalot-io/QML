@@ -46,6 +46,33 @@ def _ordinals(positions: list[Any]) -> str:
     return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
 
 
+#: The closed condition grammar (``askalot_qml/z3/grammar.py``) as a skipped
+#: condition's suggestion states it to an author.
+_VERIFIED_CONDITION_FORMS = (
+    "The static validator verifies a condition built only from answer reads "
+    "('q.outcome', a QuestionGroup or matrix cell by literal indices such as "
+    "'m.outcome[0][1]', a Range answer's end '.low' / '.high'), variables, whole-number "
+    "literals, comparisons ('==', '!=', '<', '<=', '>', '>=', chained too), 'in' / "
+    "'not in' a literal list or tuple of whole numbers, 'and' / 'or' / 'not', a None "
+    "test on an answer that comes before, and guards, every other read of that answer "
+    "and every variable read ('X.outcome is not None and …', 'X.outcome is None or "
+    "…'), '+', '-', '*', '//' and '%' by a positive whole-number literal, and '&' by "
+    "a non-negative literal mask or between two Checkbox answers. A comparison "
+    "of any kind, a None test and 'and' / 'or' / 'not' stand as a condition, never "
+    "as a number (an operand of arithmetic or of another comparison), and 'in' and "
+    "a None test stand alone, outside a chain. Count the ticks of a Checkbox with "
+    "arithmetic: '(q.outcome & 1) + (q.outcome & 2) // 2 + (q.outcome & 4) // 4 <= 2'. "
+    "A Textarea answer is verified only in a None "
+    "test, a truth test or a comparison with a whole-number literal. Text "
+    "comparisons, calls, ternaries, comprehensions, True / False, a None test on "
+    "a variable and an item named without '.outcome' are not verified."
+)
+_REWRITE_SUGGESTION = _VERIFIED_CONDITION_FORMS + (
+    " Rewrite the condition in those forms, or accept that the "
+    "interview checks it and the static validator does not."
+)
+
+
 #: YAML spellings of literals that are NOT Python names, mapped to the fix
 #: (#201). A QML `predicate:` is a YAML *string* holding a **Python** expression,
 #: so `q_eligible.outcome == false` parses `false` as an identifier that resolves
@@ -59,17 +86,24 @@ def _ordinals(positions: list[Any]) -> str:
 #: unhelpful here: nobody meant to introduce a variable named `false`. A corpus
 #: sweep found this shape fielded in two live campaigns, and the AI designer
 #: reproduces the YAML spelling, so the generic message was being read past.
-#: Same family as #186 (Switch on/off YAML-boolean coercion).
+#: Same family as #186 (Switch on/off YAML-boolean coercion). The fix named is
+#: the answer's code, not `True` / `False`: a boolean literal lies outside the
+#: verified condition grammar (``askalot_qml/z3/grammar.py``), so it would run
+#: but leave the condition unverified.
 _YAML_LITERAL_SUGGESTIONS: dict[str, str] = {
     "true": (
-        "QML predicates are Python expressions, not YAML — did you mean 'True'? "
-        "Lowercase 'true' is an undefined name, so the condition cannot be "
-        "evaluated and the branch does not branch."
+        "QML predicates are Python expressions, not YAML, and an answer is a "
+        "number: compare it with its code, '== 1' for on or yes. Lowercase "
+        "'true' is an undefined name, so the condition cannot be evaluated and "
+        "the branch does not branch; 'True' would run, but the static validator "
+        "does not verify it."
     ),
     "false": (
-        "QML predicates are Python expressions, not YAML — did you mean 'False'? "
-        "Lowercase 'false' is an undefined name, so the condition cannot be "
-        "evaluated and the branch does not branch."
+        "QML predicates are Python expressions, not YAML, and an answer is a "
+        "number: compare it with its code, '== 0' for off or no. Lowercase "
+        "'false' is an undefined name, so the condition cannot be evaluated and "
+        "the branch does not branch; 'False' would run, but the static validator "
+        "does not verify it."
     ),
     "null": (
         "QML predicates are Python expressions, not YAML — did you mean 'None'? "
@@ -285,6 +319,22 @@ def _outcome_owner(node: ast.AST) -> str | None:
     return outcome_ref_name(node)
 
 
+def _answer_read_name(node: ast.AST) -> str:
+    """How a read of an answer (``X.outcome``, a slot or a cell of it) is named
+    in a finding: with its literal whole-number indices, a negative one
+    included (each answer read keeps a name of its own), and ``[…]`` for any
+    other index, so no finding quotes text the author wrote."""
+    indices: list[str] = []
+    while isinstance(node, ast.Subscript):
+        index = node.slice
+        negative = isinstance(index, ast.UnaryOp) and isinstance(index.op, ast.USub)
+        digits = index.operand if negative else index
+        literal = isinstance(digits, ast.Constant) and type(digits.value) is int
+        indices.append(f"[{'-' if negative else ''}{digits.value}]" if literal else "[…]")
+        node = node.value
+    return f"{outcome_ref_name(node)}.outcome" + "".join(reversed(indices))
+
+
 def _int_literal(node: ast.AST) -> int | None:
     try:
         value = ast.literal_eval(node)
@@ -320,7 +370,7 @@ def _out_of_scale_excluded(leaf: ast.AST, out_of_scale: dict[str, tuple[int, ...
                 if bound is not None and not any(
                     compare(bound, code) if flipped else compare(code, bound) for code in codes
                 ):
-                    excluded.add(ast.unparse(target))
+                    excluded.add(_answer_read_name(target))
             elif isinstance(op, (ast.In, ast.NotIn)) and not flipped:
                 try:
                     members = ast.literal_eval(other)
@@ -332,7 +382,7 @@ def _out_of_scale_excluded(leaf: ast.AST, out_of_scale: dict[str, tuple[int, ...
                 if (isinstance(op, ast.In) and not any(listed)) or (
                     isinstance(op, ast.NotIn) and all(listed)
                 ):
-                    excluded.add(ast.unparse(target))
+                    excluded.add(_answer_read_name(target))
     return excluded
 
 
@@ -379,7 +429,7 @@ def _orderings_admitting_out_of_scale(
             return
         if isinstance(node, ast.Compare):
             reads = {
-                ast.unparse(n)
+                _answer_read_name(n)
                 for n in [node.left, *node.comparators]
                 if _outcome_owner(n) in out_of_scale
             }
@@ -396,8 +446,10 @@ def _orderings_admitting_out_of_scale(
                 # satisfies it.
                 for target, as_read in ((left, symbol), (right, _FLIPPED_SYMBOLS[symbol])):
                     owner = _outcome_owner(target)
-                    read = ast.unparse(target)
-                    if owner in out_of_scale and read not in excluded and read not in found:
+                    if owner not in out_of_scale:
+                        continue
+                    read = _answer_read_name(target)
+                    if read not in excluded and read not in found:
                         found[read] = (owner, as_read)
         for child in ast.iter_child_nodes(node):
             visit(child, excluded if not isinstance(node, ast.Compare) else frozenset(), negated)
@@ -784,8 +836,6 @@ class ValidationProcessor:
         # Each item's gap names only the reads skippable in ITS context; the
         # block's one finding names (and guards) the union.
         block_reads = builder.block_condition_reads()
-        # Imported here as ``compute_quality_report`` is (``get_quality_report``).
-        from askalot_qml.core.quality_metrics import inexact_gap_withholds_nothing
 
         def gap_owner(item_id: str, gap: dict[str, Any]) -> tuple[str, str, tuple[str, str, int] | None]:
             """``(owner, "Item" | "Block", the block condition's key or None)``."""
@@ -993,12 +1043,14 @@ class ValidationProcessor:
 
                 # Textarea-in-predicate lint (WARNING). A predicate/codeBlock
                 # references a Textarea item's ``.outcome`` — a free-text answer
-                # with no Z3 model. A comparison of the text with a literal is
-                # judged only where no text satisfies it (the builder's
-                # ``_text_leaf``, #2241) and any other read leaves the condition
-                # unverified, so this warning says the logic is outside the
-                # verified envelope. WARNING (not error) so
-                # stored files that already do this still save. ``item_id`` is
+                # with no Z3 model. A comparison of it with whole numbers is
+                # decided (no text equals a number, the builder's ``_text_leaf``,
+                # #2241) and any other read leaves the condition unverified, so
+                # this warning says the logic is outside the verified envelope.
+                # A comparison of the text with text is outside the verified
+                # grammar and reported as a skipped condition instead, never
+                # also here. It is a WARNING, not an error, so stored files
+                # that already do this still save. ``item_id`` is
                 # the referencing location's classification key; ``gap["item"]``
                 # is the Textarea item.
                 elif gap_kind == "textarea_in_predicate":
@@ -1047,105 +1099,48 @@ class ValidationProcessor:
                 # Group, more than one index; or a codeBlock wrote one. A gap
                 # carrying ``matrix_items`` read a MatrixQuestion's whole answer
                 # or a whole row (#1781): the model holds one variable per cell.
-                # A gap carrying ``skippable_items`` is a refused distinct-values
-                # check over Questions that may be unanswered (#1785, #1799).
-                # A gap carrying ``ternary_items`` read a skippable Question
-                # through a ternary branch (#1867): its None flows on untouched.
+                # A gap carrying ``outside_grammar`` is a condition outside the
+                # verified grammar, left out whole and named by its construct.
                 # A ``codeBlock`` gap is a Range outcome WRITE the model cannot
                 # hold (anything but a ``[a, b]`` literal on a Range Question):
                 # the runtime writes the pair, but conditions read later are
                 # proven without it.
-                # A condition that lowered WIDER than it is (#1815): a read that
-                # raises on a skipped item's None sits where the model cannot
-                # place the raise (#1775). Only NEVER / INFEASIBLE stand on it,
-                # so ALWAYS / TAUTOLOGICAL are withheld; the owner rule is that
-                # a withheld verdict is never silent.
-                # A comparison with text that lowered to a free Bool
-                # (``undecided_reads``): what it decides about those values is
-                # not proven, and an undecided verdict is never silent. Named
-                # by the variables and items it reads, never by a literal.
-                # A condition reading a variable a codeBlock computed with a
-                # construct the model does not lower (``unverified_reads``,
-                # #2492: a loop, an unpacking, ``bool()``, ``len()``, a
-                # comprehension it cannot unroll): the variable is a free Int,
-                # so no contradiction through it is found. Same type, since
-                # the verdict is not exact, with its own message naming the
-                # variable and the construct.
-                elif gap.get("wide_items") or gap.get("undecided_reads") or gap.get("unverified_reads"):
-                    # NEVER / INFEASIBLE are what a wider formula still proves:
-                    # nothing was withheld, and the error already speaks; D4
-                    # applies the same rule (``inexact_gap_withholds_nothing``).
-                    if inexact_gap_withholds_nothing(classification, gap):
-                        continue
+                # A condition reading a variable or an answer that code leaves
+                # in a form the model does not verify as a whole number
+                # (``unverified_reads``, #2492: a loop, an unpacking,
+                # ``bool()``, ``len()``, a comprehension it cannot unroll, text,
+                # ``None``): the condition is left out of every formula whole,
+                # so nothing is claimed through it. Its own type, with a
+                # message naming what was read and the construct. Reported
+                # whatever the item's other conditions prove: a NEVER or an
+                # INFEASIBLE found without this condition says nothing of it.
+                elif gap.get("unverified_reads"):
                     owner, scope, block_key = gap_owner(item_id, gap)
                     # A block condition names the union of its members' reads,
                     # so one member's gap cannot hide another's.
                     reads = block_reads[block_key] if block_key else gap
-                    messages: list[str] = []
-                    suggestions: list[str] = []
-                    if reads.get("wide_items"):
-                        wide_items = reads["wide_items"]
-                        named = ", ".join(f"'{w}'" for w in wide_items)
-                        if gap_kind == "precondition":
-                            withheld = "ALWAYS reachable"
-                            guard = " and ".join(f"{w}.outcome is not None" for w in wide_items)
-                            guarded = f"'{guard} and (…)'"
-                        else:
-                            withheld = "always satisfied"
-                            guard = " or ".join(f"{w}.outcome is None" for w in wide_items)
-                            guarded = f"'{guard} or (…)'"
-                        messages.append(
-                            f"{scope} '{owner}' has a {gap_kind} that is only partly "
-                            f"verified: it reads {named}, which may be unanswered, and "
-                            f"the static validator cannot tell where reading None raises "
-                            f"in this condition. A contradiction it finds still stands, "
-                            f"but it cannot prove the {gap_kind} is {withheld}."
-                        )
-                        suggestions.append(
-                            f"Test for an answer first ({guarded}), and compare the "
-                            f"answer directly rather than through a call, a list, a "
-                            f"ternary ('x if c else y') or a comprehension."
-                        )
-                    if reads.get("undecided_reads"):
-                        named = ", ".join(f"'{r}'" for r in reads["undecided_reads"])
-                        messages.append(
-                            f"{scope} '{owner}' has a {gap_kind} that reads {named}, and the "
-                            f"static validator does not know what {named} may hold there "
-                            f"(text a codeBlock stores into an answer, a value from a call, a "
-                            f"loop or an unpacking, a name no code assigns, or a variable also "
-                            f"computed by arithmetic), so it leaves what the {gap_kind} "
-                            f"decides about {named} undecided. A contradiction elsewhere in it "
-                            f"still stands, but nothing is proven from those reads."
-                        )
-                        suggestions.append(
-                            "Assign the value from literals or coded answers only, or "
-                            "compare the coded answer it comes from."
-                        )
-                    if reads.get("unverified_reads"):
-                        named = ", ".join(
-                            f"'{v}' (computed with {' and '.join(builder.unverified_constructs(v))})"
-                            for v in reads["unverified_reads"]
-                        )
-                        messages.append(
-                            f"{scope} '{owner}' has a {gap_kind} that reads {named}, a form the "
-                            f"static validator does not verify, so it takes the value as any "
-                            f"number: a {gap_kind} no answer can satisfy through it is not "
-                            f"found. The interview still checks it."
-                        )
-                        suggestions.append(
-                            "Compute the value in a verified form: plain assignments and "
-                            "arithmetic, if / elif / else, a ternary, abs(), int(<comparison>) "
-                            "(for bool(x), int(x != 0)), sum([...]) over listed values, or a "
-                            "comprehension over range() with literal bounds; or state the "
-                            "check on the answers the value comes from."
-                        )
+                    named = ", ".join(
+                        f"'{v}' (computed with {' and '.join(builder.unverified_constructs(v))})"
+                        for v in reads["unverified_reads"]
+                    )
                     emit(
                         {
                             "item_id": owner,
                             "severity": "warning",
                             "type": "inexact_condition",
-                            "message": " ".join(messages),
-                            "suggestion": " ".join(suggestions),
+                            "message": (
+                                f"{scope} '{owner}' has a {gap_kind} that reads {named}, a form the "
+                                f"static validator does not verify, so it leaves the {gap_kind} out "
+                                f"of its checks: a {gap_kind} no answer can satisfy through it is not "
+                                f"found. The interview still checks it."
+                            ),
+                            "suggestion": (
+                                "Compute the value in a verified form: plain assignments and "
+                                "arithmetic, if / elif / else, a ternary, abs(), int(<comparison>) "
+                                "(for bool(x), int(x != 0)), sum([...]) over listed values, or a "
+                                "comprehension over range() with literal bounds; or state the "
+                                "check on the answers the value comes from."
+                            ),
                         },
                         block_key,
                     )
@@ -1155,13 +1150,14 @@ class ValidationProcessor:
                     range_items = gap.get("range_items") or []
                     group_items = gap.get("group_items") or []
                     matrix_items = gap.get("matrix_items") or []
-                    skippable_items = gap.get("skippable_items") or []
-                    if skippable_items and block_key:
-                        skippable_items = block_reads[block_key]["skippable_items"]
-                    ternary_items = gap.get("ternary_items") or []
-                    if ternary_items and block_key:
-                        ternary_items = block_reads[block_key]["ternary_items"]
-                    if group_items and not range_items:
+                    construct = gap.get("outside_grammar")
+                    if construct:
+                        cause = (
+                            f"it uses {construct}, which is outside the forms the static "
+                            f"validator verifies"
+                        )
+                        suggestion = _REWRITE_SUGGESTION
+                    elif group_items and not range_items:
                         named = ", ".join(f"'{g}'" for g in group_items)
                         verb = "writes" if gap_kind == "codeBlock" else "reads"
                         cause = (
@@ -1172,7 +1168,7 @@ class ValidationProcessor:
                             "A QuestionGroup answer is proven when a precondition or "
                             "postcondition reads one answer, 'qg.outcome[i]' (or "
                             "'qg.outcome[i].low' / '.high' on a Range group) with a literal "
-                            "index or a comprehension variable, or tests the group with "
+                            "index, or tests the group with "
                             "'qg.outcome is not None'. The whole list read as a value, a "
                             "set of answers, a group inside a Roster or capped Group, and "
                             "a codeBlock write to a group are runtime-only and unverified."
@@ -1196,26 +1192,6 @@ class ValidationProcessor:
                             "codeBlock write are runtime-only and unverified. A Range "
                             "QuestionGroup answer reads as 'qg.outcome[i].low' / '.high'."
                         )
-                    elif matrix_items and set(matrix_items) <= set(gap.get("matrix_set_items") or []):
-                        # #2449: cells, not the whole answer or a row, put into a
-                        # set while a cell may be unanswered. The suggestion
-                        # names only forms that are verified, never the set
-                        # form it has just refused.
-                        named = ", ".join(f"'{m}'" for m in matrix_items)
-                        cause = (
-                            f"it puts cells of the MatrixQuestion {named} into a set, and a "
-                            f"cell may be unanswered: an unanswered cell is an empty member "
-                            f"of the set, which the static model cannot hold"
-                        )
-                        suggestion = (
-                            "Compare the cells pairwise instead, which is verified: "
-                            "'all([m.outcome[j][k] != m.outcome[j][l] for j in range(R) "
-                            "for k in range(C) for l in range(C) if k < l])' refuses a repeated "
-                            "answer within a row. An unanswered cell differs from every "
-                            "answered one, so to require every cell, add a completeness check "
-                            "of its own ('m.outcome[j][k] is not None' per cell); the "
-                            "interview enforces it, though it is not statically verified."
-                        )
                     elif matrix_items:
                         named = ", ".join(f"'{m}'" for m in matrix_items)
                         cause = (
@@ -1224,43 +1200,10 @@ class ValidationProcessor:
                         )
                         suggestion = (
                             "A matrix answer is proven cell by cell: read "
-                            "'m.outcome[j][k]' with literal indices or comprehension "
-                            "variables, alone or in the supported folds ('sum', 'all', "
-                            "'any', pairwise '!=' between cells). The whole answer or a "
+                            "'m.outcome[j][k]' with literal indices, and compare cells "
+                            "with each other ('m.outcome[0][1] != m.outcome[1][0]') or "
+                            "with whole numbers. The whole answer or a "
                             "whole row read as a value is runtime-only and unverified."
-                        )
-                    elif skippable_items:
-                        named = ", ".join(f"'{q}'" for q in skippable_items)
-                        guards = " and ".join(f"{q}.outcome is not None" for q in skippable_items)
-                        cause = (
-                            f"its distinct-values check reads {named}, which may be skipped "
-                            f"or left blank; an unanswered item is an empty member of the set, "
-                            f"which the distinct-values proof cannot hold"
-                        )
-                        suggestion = (
-                            f"Guard each item first ('{guards} and len(set([...])) == k') "
-                            "and the distinct-values check is proven; the guarded "
-                            "condition is False whenever one of them is unanswered, "
-                            "so use it only if that is the intended rule. Otherwise "
-                            "it is runtime-only and unverified."
-                        )
-                    elif ternary_items:
-                        named = ", ".join(f"'{q}'" for q in ternary_items)
-                        # The guard points the way the runtime fails (#658).
-                        if gap_kind == "postcondition":
-                            guarded = " or ".join(f"{q}.outcome is None" for q in ternary_items) + " or (…)"
-                        else:
-                            guarded = " and ".join(f"{q}.outcome is not None" for q in ternary_items) + " and (…)"
-                        cause = (
-                            f"it reads {named}, which may be skipped, through a ternary "
-                            f"('x if c else y'), which passes an unanswered item's None on "
-                            f"to what encloses it; the static validator cannot follow it"
-                        )
-                        suggestion = (
-                            f"Test for an answer first ('{guarded}') or compare "
-                            "the answer directly ('q.outcome in [...]' rather than "
-                            "'(q.outcome if c else 0) in [...]'), and the condition is "
-                            "proven. Otherwise it is runtime-only and unverified."
                         )
                     else:
                         nodes = (
@@ -1268,34 +1211,7 @@ class ValidationProcessor:
                             or "an unsupported construct"
                         )
                         cause = f"the static validator could not lower it to Z3 ({nodes})"
-                        suggestion = (
-                            "Rewrite the condition into the statically-verified subset "
-                            "(item outcomes, bound variables, and the supported folds "
-                            "over matrix cells and QuestionGroup answers), or accept "
-                            "that this rule is runtime-only and unverified."
-                        )
-                        if "Is" in (gap.get("unsupported_nodes") or []):
-                            suggestion += (
-                                " A None test ('X.outcome is None' / 'is not None') is "
-                                "proven when it comes before every other read of "
-                                "X.outcome, and of any variable, in the condition "
-                                "('X.outcome is not None and …', 'X.outcome is None or …'): "
-                                "move the test first."
-                            )
-                        if "Str" in (gap.get("unsupported_nodes") or []):
-                            suggestion += (
-                                " A string literal is proven only in an equality "
-                                "('==', '!=', 'in [...]'): arithmetic on one, or "
-                                "ordering it ('<', '>='), is left to the runtime, "
-                                "where Python raises or compares the text."
-                            )
-                        if {"FloorDiv", "Mod"} & set(gap.get("unsupported_nodes") or []):
-                            suggestion += (
-                                " A '//' or '%' is proven only by a positive whole-number "
-                                "literal, where Python and the static model agree; "
-                                "multiply out instead ('q.outcome > 2 * k', not "
-                                "'q.outcome // 2 > k')."
-                            )
+                        suggestion = _REWRITE_SUGGESTION
                     covers = f"'{owner}'" if scope == "Item" else f"every item of block '{owner}'"
                     emit(
                         {
@@ -2643,7 +2559,9 @@ class ValidationProcessor:
         ``q_h1_building.outcome = q_h1_building.outcome`` changes nothing, yet
         reads like a derivation — a reader looks for the transformation that was
         meant to be there. Compared on the unparsed text so ``x = x`` and
-        ``q.outcome = q.outcome`` both match and ``x = x + 0`` does not. A
+        ``q.outcome = q.outcome`` both match and ``x = x + 0`` does not; the
+        finding names a name or a dotted name only, and anything else (a
+        subscript, which may hold the author's text) as what it is. A
         codeBlock that does not parse is ``unsafe_code``'s finding. Nested
         statements (inside an ``if`` or a loop) are walked too.
         """
@@ -2659,22 +2577,26 @@ class ValidationProcessor:
         for statement in ast.walk(tree):
             if not (isinstance(statement, ast.Assign) and len(statement.targets) == 1):
                 continue
-            target = ast.unparse(statement.targets[0])
-            if target != ast.unparse(statement.value):
+            stored = statement.targets[0]
+            if ast.unparse(stored) != ast.unparse(statement.value):
                 continue
+            base: ast.AST = stored
+            while isinstance(base, ast.Attribute):
+                base = base.value
+            target = f"'{ast.unparse(stored)}'" if isinstance(base, ast.Name) else "a subscripted value"
             issues.append(
                 {
                     "item_id": item_id,
                     "severity": "warning",
                     "type": "self_assignment",
                     "message": (
-                        f"The codeBlock of '{item_id}' assigns '{target}' to itself "
+                        f"The codeBlock of '{item_id}' assigns {target} to itself "
                         f"(line {statement.lineno}). The statement changes nothing, "
                         f"but reads as if it derived a value."
                     ),
                     "suggestion": (
                         f"Delete the statement, or write the transformation it was "
-                        f"meant to apply to '{target}'."
+                        f"meant to apply to {target}."
                     ),
                 }
             )

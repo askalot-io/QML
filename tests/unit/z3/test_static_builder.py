@@ -119,8 +119,7 @@ This test suite verifies the StaticBuilder class which provides:
 - #1779: each node lowers two-sided (holds, raises), combined as Python
   short-circuits: a raise under ``not`` or in an earlier ``or`` operand fails
   a gate, a postcondition raise is exact, a raise after a settling operand or
-  an unknown one is never fatal, a raise the model cannot place is unknown (not
-  False) after an unknown operand, and a chain raises only on the clause it reaches
+  an unknown one is never fatal, and a chain raises only on the clause it reaches
 - #1776: a codeBlock reads a skipped item's ``None`` too: a ``!=`` test on
   it can set the variable a later check needs, and a read that raises stops
   the block, so that variable and every later one keep their old values
@@ -128,8 +127,11 @@ This test suite verifies the StaticBuilder class which provides:
   still ``None`` when compared, so it never forces an equality
 - An annotation (``x: <expr> = v``) is never evaluated, so its read raises nothing
 - #1867: a skippable read that is itself a ternary branch passes its ``None``
-  on untouched, so the condition is refused (a gap naming the item), never
-  proven NEVER; arithmetic inside the branch raises first and stays wide
+  on untouched; a ternary is outside the verified grammar, so the condition is
+  left out whole, never proven NEVER
+- Every raise of an in-grammar condition sits on a condition leaf: one the
+  lowering could not place is a reported fault, never a wide lowering, and a
+  codeBlock ``if`` guard holding one is left out whole
 
 ### codeBlock control flow (#1843)
 - An assignment holds only on its ``if`` / ``elif`` / ``else`` path, the taken
@@ -268,7 +270,6 @@ This test suite verifies the StaticBuilder class which provides:
   keeps nothing
 - Two compiles of one key share exactly the symbols two uncached compiles
   share, and conjoined (``P ∧ ¬P'``) stay as independent as they are
-- A cache hit still records the wide gap a ``record_wide`` compile asks for
 """
 
 import ast
@@ -601,19 +602,14 @@ class TestStaticBuilderASTToZ3(unittest.TestCase):
         model = solver.model()
         self.assertEqual(model.eval(builder.z3_vars["x_0"], model_completion=True).as_long(), 42)
 
-    def test_boolean_constant_conversion(self):
-        """Test boolean constant conversion to Z3 (as integer)."""
+    def test_a_boolean_literal_is_outside_the_code_grammar(self):
+        """``x = True`` gets no formula: the code grammar holds whole-number
+        literals only, so ``x`` is unverified, named by the construct."""
         state = create_questionnaire([{"id": "q1"}], code_init="x = True")
         builder = StaticBuilder(state)
 
-        # CodeBlock constraints are now stored in codeblock_constraints
-        solver = Solver(ctx=builder.ctx)
-        solver.add(builder.codeblock_constraints)
-        self.assertEqual(solver.check(), sat)
-
-        model = solver.model()
-        # Boolean True is converted to IntVal(1)
-        self.assertEqual(model.eval(builder.z3_vars["x_0"], model_completion=True).as_long(), 1)
+        self.assertEqual(builder.codeblock_constraints, [])
+        self.assertEqual(builder.unverified_constructs("x"), ["a boolean literal"])
 
     def test_comparison_operators(self):
         """Test comparison operators in preconditions."""
@@ -1246,8 +1242,9 @@ class TestPresentPrimitiveCharacterization(unittest.TestCase):
     # ``present(item, K) == ((E / K) % 2 == 1)`` constraint per
     # label key. 2 inner items × 4 keys = 8 bit-guard constraints + 1
     # non-negativity constraint for the single Roster block's iterateOver
-    # expression = 9 constraints total. Codeblock count is still 0 (`**`
-    # unmodelled, U3 emits no codeblock constraints).
+    # expression = 9 constraints total. The one codeBlock statement uses
+    # `**`, outside the code grammar: no formula stands for it, neither a
+    # value nor a bound on when it raises.
     EXPECTED_ROSTER_NUMERIC_CONSTRAINTS = 9
     EXPECTED_ROSTER_NUMERIC_CODEBLOCK = 0
 
@@ -1973,14 +1970,14 @@ class TestUnsupportedOperandIsNotDropped(unittest.TestCase):
         ):
             with self.subTest(predicate=predicate):
                 builder = _gated_on(predicate)
-                self.assertIsNone(builder._compile_predicate(predicate, "q_c", "precondition")[0])
+                self.assertIsNone(builder._compile_predicate(predicate, "q_c", "precondition"))
 
     def test_the_dropped_operand_is_recorded_as_a_coverage_gap(self):
         builder = _gated_on("str(q_b.outcome) == '9' and risk == 1")
 
         gaps = builder.coverage_gaps.get("q_c") or []
         self.assertEqual(
-            [(g["kind"], g["unsupported_nodes"]) for g in gaps], [("precondition", ["Call"])]
+            [(g["kind"], g["unsupported_nodes"]) for g in gaps], [("precondition", ["a text comparison"])]
         )
 
     def test_an_or_gated_item_is_not_classified_never(self):
@@ -2059,7 +2056,7 @@ class TestUnsupportedOperandIsNotDropped(unittest.TestCase):
         builder = _gated_on("q_b.outcome == 1 and risk == 1")
         for predicate in ("q_b.outcome == 1 and risk == 1", "q_b.outcome == 1 or q_b.outcome == 2"):
             with self.subTest(predicate=predicate):
-                self.assertIsNotNone(builder._compile_predicate(predicate, "q_c", "precondition")[0])
+                self.assertIsNotNone(builder._compile_predicate(predicate, "q_c", "precondition"))
         self.assertEqual(builder.coverage_gaps.get("q_c"), None)
 
     def test_an_inexact_gate_is_not_assumed_where_it_is_false(self):
@@ -2285,8 +2282,9 @@ class TestNoneGuardLowers(unittest.TestCase):
         self.assertTrue(_exact(builder, predicate))
         self.assertEqual(_status(builder), "CONDITIONAL")
 
-    def test_a_none_test_nobody_can_make_provable_is_not_lowered_or_warned(self):
-        """A variable has no answeredness; no rewrite clears it, so no gap."""
+    def test_a_none_test_on_a_variable_is_skipped_naming_it(self):
+        """A variable has no answeredness the model holds, so the condition is
+        outside the verified grammar: left out whole and named, never silent."""
         predicate = "v is None or v > 2"
         builder = StaticBuilder(
             create_questionnaire(
@@ -2301,14 +2299,20 @@ class TestNoneGuardLowers(unittest.TestCase):
             )
         )
         self.assertFalse(_exact(builder, predicate))
-        self.assertEqual(builder.coverage_gaps.get("q_c") or [], [])
+        self.assertEqual(
+            [gap["outside_grammar"] for gap in builder.coverage_gaps.get("q_c") or []],
+            ["a None test on a variable"],
+        )
 
     def test_a_none_test_after_a_read_of_its_item_is_a_gap_the_author_can_clear(self):
         predicate = "q_a.outcome != 1 or q_a.outcome is None"
         builder = _answer_gated(predicate)
 
         gaps = builder.coverage_gaps.get("q_c") or []
-        self.assertEqual([(g["kind"], g["unsupported_nodes"]) for g in gaps], [("precondition", ["Is"])])
+        self.assertEqual(
+            [(g["kind"], g["outside_grammar"]) for g in gaps],
+            [("precondition", "a None test after another read of the same answer")],
+        )
         self.assertTrue(_exact(builder, "q_a.outcome is None or q_a.outcome != 1"))
 
     def test_a_variable_holding_the_items_value_is_a_read_of_it(self):
@@ -2613,9 +2617,10 @@ class TestSkippedItemReads(unittest.TestCase):
     def test_a_skippable_read_through_a_ternary_into_in_is_never_never(self):
         """#1867: the ternary passes a skipped q_b's None on to ``in``, which
         reads it without raising (``None in [0, 1, 2]`` is False), so with
-        q_a == 1 and q_b skipped the gate holds. The condition is refused, a
-        gap naming q_b, not lowered with q_b in-domain (which proved NEVER);
-        the no-ternary control stays CONDITIONAL and lowers exactly."""
+        q_a == 1 and q_b skipped the gate holds. A ternary is outside the
+        verified condition grammar, so the condition is left out whole, not
+        lowered with q_b in-domain (which proved NEVER); the no-ternary control
+        stays CONDITIONAL and lowers exactly."""
         radio = {"control": "Radio", "labels": {1: "A", 2: "B"}}
         for predicate, refused in (
             ("not ((q_b.outcome if q_a.outcome == 1 else 0) in [0, 1, 2])", True),
@@ -2626,31 +2631,50 @@ class TestSkippedItemReads(unittest.TestCase):
                 builder = _answer_gated(predicate, q_b_input=radio)
                 self.assertEqual(_status(builder), "CONDITIONAL")
                 self.assertEqual(_exact(builder, predicate), not refused)
-                gaps = [g.get("ternary_items") for g in builder.coverage_gaps.get("q_c", [])]
-                self.assertEqual(gaps, [["q_b"]] if refused else [])
+                gaps = [g.get("outside_grammar") for g in builder.coverage_gaps.get("q_c", [])]
+                self.assertEqual(gaps, ["a ternary"] if refused else [])
+    def test_an_ordering_on_a_skipped_item_raises_at_its_leaf(self):
+        """``q_b.outcome >= 0`` holds for every answer of a 0-99 Editbox, but a
+        skipped q_b's None raises there, so the gate is not ALWAYS; asked always
+        (and never blank) it is. So under ``not`` and through arithmetic. Fails
+        when the leaf's raise is dropped."""
+        for gated, status in ((True, "CONDITIONAL"), (False, "ALWAYS")):
+            for predicate in ("q_b.outcome >= 0", "not (q_b.outcome < 0)", "q_b.outcome + 1 > 0"):
+                with self.subTest(gated=gated, predicate=predicate):
+                    builder = _answer_gated(predicate, gated=gated, never_blank=True)
+                    self.assertEqual(_status(builder), status)
+                    self.assertTrue(_exact(builder, predicate))
 
-    def test_a_ternary_into_an_ordering_stays_a_provable_raise(self):
-        """PR #1986 review: ``None > 199`` raises, so a ternary landing in an
-        ordering is the wide raise (#1775), not a refusal: still NEVER."""
-        predicate = "(q_b.outcome if q_a.outcome == 1 else 0) > 199"
-        builder = _answer_gated(predicate)
-        self.assertEqual(_status(builder), "NEVER")
-        self.assertFalse(any(g.get("ternary_items") for g in builder.coverage_gaps.get("q_c", [])))
-
-    def test_a_refused_ternary_names_every_item_it_passes_on(self):
-        predicate = "(q_b.outcome if q_a.outcome == 1 else 0) == (q_d.outcome if q_a.outcome == 1 else 0)"
-        gated = {"precondition": [{"predicate": "q_a.outcome == 1"}], "input": {"control": "Radio", "labels": {1: "Y"}}}
-        builder = _answer_gated(predicate, extra=[{"id": "q_d", **gated}])
-        self.assertEqual([g.get("ternary_items") for g in builder.coverage_gaps.get("q_c", [])], [["q_b", "q_d"]])
-
-    def test_arithmetic_inside_a_ternary_branch_stays_a_wide_raise(self):
-        """``None + 1`` raises before the ternary passes anything on, so the
-        read keeps the wide lowering (an ``inexact`` formula, no refusal)."""
+    def test_an_unplaced_raise_in_a_condition_is_a_reported_fault(self):
+        """The grammar admits no condition whose raise cannot be placed. Were
+        one to reach the lowering (here a ternary, with the grammar check
+        stubbed out), it is left out and reported as a failed lowering, never
+        lowered wider or narrower than the runtime."""
         predicate = "(q_b.outcome + 1 if q_a.outcome == 1 else 0) > 0"
-        builder = _answer_gated(predicate)
-        self.assertFalse(_exact(builder, predicate))
-        self.assertNotEqual(_status(builder), "ALWAYS")
-        self.assertFalse(any(g.get("ternary_items") for g in builder.coverage_gaps.get("q_c", [])))
+        with (
+            unittest.mock.patch.object(StaticBuilder, "_outside_grammar", return_value=None),
+            self.assertLogs("askalot_qml.z3.static_builder", level="ERROR") as logs,
+        ):
+            builder = _answer_gated(predicate)
+            self.assertFalse(_exact(builder, predicate))
+            self.assertNotEqual(_status(builder), "ALWAYS")
+        self.assertEqual([g["unsupported_nodes"] for g in builder.coverage_gaps["q_c"]], [["Error"]])
+        self.assertTrue(any("_UnplacedRaise" in line for line in logs.output), logs.output)
+
+    def test_a_codeblock_guard_with_an_unplaced_raise_is_left_out(self):
+        """A codeBlock ``if`` test keeps the codeBlock grammar: a raise it
+        holds where no condition leaf evaluates it leaves the test out whole
+        (True in the conjunction), while a placed one lowers."""
+        builder = _answer_gated("q_b.outcome > 1")
+        for guard, left_out in (
+            ("(q_b.outcome + 1 if q_a.outcome == 1 else 0) > 0", True),
+            ("q_b.outcome + 1 > 0", False),
+        ):
+            with self.subTest(guard=guard):
+                lowered = builder.compile_conditions(
+                    "q_c", [{"predicate": guard}], kind="precondition", code_guard=True
+                )
+                self.assertEqual(is_true(simplify(lowered)), left_out)
 
     def test_an_unknown_condition_kind_is_refused_loudly(self):
         """The kind decides the raise's direction, so a misspelt one raises
@@ -2803,7 +2827,7 @@ class TestSkippedItemReads(unittest.TestCase):
                     {
                         "id": "q_y",
                         "postcondition": [{"predicate": "q_x.outcome != 1 and q_x.outcome != 2"}],
-                        "codeBlock": "if False:\n    q_x.outcome = 1",
+                        "codeBlock": "if 1 == 0:\n    q_x.outcome = 1",
                         "input": radio,
                     },
                 ]
@@ -2821,36 +2845,6 @@ class TestSkippedItemReads(unittest.TestCase):
         result = GlobalFormula(builder).check()
         self.assertTrue(result.satisfiable)
         self.assertIsNone(result.witness["q_b.outcome"])
-
-    def test_bool_and_any_of_a_skipped_item_read_none(self):
-        """``bool(None)`` and ``any([None])`` are False without raising."""
-        radio = {"control": "Radio", "labels": {1: "Y"}}
-        for predicate in (
-            "not bool(q_b.outcome)",
-            "not any([q_b.outcome])",
-            "not any(q_b.outcome for i in range(1))",
-        ):
-            with self.subTest(predicate=predicate):
-                builder = _answer_gated(predicate, q_b_input=radio)
-                self.assertEqual(_status(builder), "CONDITIONAL")
-                self.assertTrue(_exact(builder, predicate))
-
-    def test_a_skipped_item_in_a_literal_list_reads_none(self):
-        """``1 not in [None]`` is True, and ``None in [None]`` too: a list member
-        compares as ``==``, either side skipped (#1777)."""
-        radio = {"control": "Radio", "labels": {1: "Y"}}
-        for predicate, extra in (
-            ("1 not in [q_b.outcome]", []),
-            (
-                "q_b.outcome in [q_d.outcome] and q_b.outcome != 1",
-                [{"id": "q_d", "precondition": [{"predicate": "q_a.outcome == 2"}], "input": radio}],
-            ),
-        ):
-            with self.subTest(predicate=predicate):
-                builder = _answer_gated(predicate, q_b_input=radio, extra=extra)
-                self.assertEqual(_status(builder), "CONDITIONAL")
-                self.assertTrue(_exact(builder, predicate))
-
     def test_a_codeblock_test_on_a_skipped_item_can_set_its_variable(self):
         """#1776: q_b (Radio {1}) skipped reads ``None`` in q_c's codeBlock
         too, so ``flag = 1 if q_b.outcome != 1 else 0`` sets ``flag`` to 1 and
@@ -2872,7 +2866,7 @@ class TestSkippedItemReads(unittest.TestCase):
         post = "q_b.outcome != 1 and flag == 1"
         for code in (
             "x = q_b.outcome\nflag = 1 if x == q_b.outcome else 0",
-            "flag = 1 if (q_b.outcome if True else 1) == q_b.outcome else 0",
+            "flag = 1 if (q_b.outcome if 1 == 1 else 1) == q_b.outcome else 0",
         ):
             with self.subTest(code=code):
                 self.assertEqual(_invariant(_code_reader(code, post, never_blank=True), "r"), "CONSTRAINING")
@@ -2887,12 +2881,12 @@ class TestSkippedItemReads(unittest.TestCase):
         self.assertEqual(_invariant(_code_reader(code, "q_b.outcome != 1 and flag == 2", never_blank=True), "r"), "CONSTRAINING")
 
     def test_a_none_copied_on_a_branch_not_taken_marks_nothing(self):
-        """Codex round 2 on PR #1986: ``if False: x = q_b.outcome`` never runs,
-        so ``x`` keeps 1, ``x + 1`` cannot raise and ``flag`` is 2 for a
-        skipped q_b: CONSTRAINING. Taken (``if True:``), the copy makes
+        """Codex round 2 on PR #1986: ``if 1 == 0: x = q_b.outcome`` never
+        runs, so ``x`` keeps 1, ``x + 1`` cannot raise and ``flag`` is 2 for a
+        skipped q_b: CONSTRAINING. Taken (``if 1 == 1:``), the copy makes
         ``x + 1`` raise on the skip and ``flag`` stays 0: INFEASIBLE."""
         post = "q_b.outcome != 1 and flag == 2"
-        for test, invariant in (("False", "CONSTRAINING"), ("True", "INFEASIBLE")):
+        for test, invariant in (("1 == 0", "CONSTRAINING"), ("1 == 1", "INFEASIBLE")):
             with self.subTest(test=test):
                 code = f"if {test}:\n    x = q_b.outcome\nflag = x + 1"
                 builder = _code_reader(code, post, code_init="x = 1\nflag = 0", never_blank=True)
@@ -2907,15 +2901,16 @@ class TestSkippedItemReads(unittest.TestCase):
         self.assertEqual(_invariant(_code_reader(code, post, never_blank=True), "r"), "CONSTRAINING")
         self.assertEqual(_invariant(_code_reader(code, post, gated=False, never_blank=True), "r"), "INFEASIBLE")
 
-    def test_an_annotation_is_not_a_read(self):
-        """#1776: an ``x: <annotation> = value`` annotation is never evaluated
-        (deferred on Python 3.14, stripped by the runner), so a skipped q_b
-        in it raises nothing and ``flag = 1`` always runs: ``flag == 0`` is
-        INFEASIBLE."""
+    def test_an_annotated_assignment_is_outside_the_code_grammar(self):
+        """``x: <annotation> = value`` is no form of the code grammar: ``x``
+        is unverified by that name, and the statement may raise where the
+        model cannot tell, so ``flag = 1`` after it is not certain to run
+        and ``flag == 0`` is not INFEASIBLE."""
         code = "x: q_b.outcome + 1 = 0\nflag = 1"
         q_b_input = {"control": "Editbox", "min": 1, "max": 5}
         builder = _code_reader(code, "flag == 0", q_b_input=q_b_input, never_blank=True)
-        self.assertEqual(_invariant(builder, "r"), "INFEASIBLE")
+        self.assertEqual(builder.unverified_constructs("x"), ["an annotated assignment"])
+        self.assertEqual(_invariant(builder, "r"), "CONSTRAINING")
 
     def test_a_codeblock_read_that_raises_on_a_skip_leaves_its_variables(self):
         """#1776: ``None + 10`` raises, so the block stops there: ``flag`` and
@@ -2985,7 +2980,7 @@ class TestCodeBlockControlFlow(unittest.TestCase):
         self.assertEqual(_invariant(builder, "r"), "TAUTOLOGICAL")
 
     def test_a_dead_branch_changes_nothing(self):
-        builder = _branch_writer("if False:\n    flag = 1", "flag == 0")
+        builder = _branch_writer("if 1 == 0:\n    flag = 1", "flag == 0")
         self.assertEqual(_invariant(builder, "r"), "TAUTOLOGICAL")
 
     def test_a_loop_assignment_is_widened(self):
@@ -3021,10 +3016,6 @@ class TestCodeBlockControlFlow(unittest.TestCase):
             _invariant(_code_reader(code, "flag == 0", q_b_input=q_b_input, gated=False, never_blank=True), "r"),
             "INFEASIBLE",
         )
-
-    def test_an_annotated_assignment_binds_its_value(self):
-        builder = _branch_writer("flag: int = 2", "flag == 2")
-        self.assertEqual(_invariant(builder, "r"), "TAUTOLOGICAL")
 
     def test_every_name_a_statement_may_bind_is_widened(self):
         """A walrus, ``with … as``, ``except … as`` and a ``match`` capture
@@ -3231,73 +3222,10 @@ class TestGatedWriterMayNotRun(unittest.TestCase):
 
 @pytest.mark.unit
 @pytest.mark.z3
-class TestStringLiteralOperandsDoNotLower(unittest.TestCase):
-    """#2048: a string literal is an Int in the model only for equality (its
-    hash). As an arithmetic or bitwise operand Python raises (``"a" - 1``) or
-    builds a string (``"a" * 2``), never the hash's number, so the codeBlock
-    must not be modelled as assigning one and a later check on the old value
-    is not refused as INFEASIBLE; nor does a string order by its hash. A
-    predicate left unlowered that way is a ``Str`` coverage gap, not silent."""
-
-    @staticmethod
-    def _after(code: str) -> str:
-        state = create_questionnaire(
-            [
-                {"id": "q", "input": {"control": "Radio", "labels": {1: "A"}}, "codeBlock": code},
-                {"id": "r", "postcondition": [{"predicate": "x == 5"}],
-                 "input": {"control": "Radio", "labels": {1: "OK"}}},
-            ],
-            code_init="x = 5",
-        )
-        return _invariant(StaticBuilder(state), "r")
-
-    def test_arithmetic_and_bitwise_operands_are_not_lowered(self):
-        for code in ('x = "a" - 1', 'x = "a" & 0', 'x = "a" + 1', 'x = 1 - "a"', 'x = "a" * 2',
-                     'x = "a" // 2', 'x = "a" % 2', 'x = -"a"', 'x -= "a"', 'x &= "a"'):
-            with self.subTest(code=code):
-                self.assertNotEqual(self._after(code), "INFEASIBLE")
-
-    def test_an_int_assignment_is_still_decided(self):
-        self.assertEqual(self._after("x = 1"), "INFEASIBLE")
-        self.assertEqual(self._after("x = 2 + 3"), "TAUTOLOGICAL")
-
-    def test_a_string_literal_never_orders_by_its_hash(self):
-        builder = StaticBuilder(create_questionnaire(
-            [{"id": "q", "input": {"control": "Radio", "labels": {1: "A"}}},
-             {"id": "r", "input": {"control": "Radio", "labels": {1: "OK"}}}],
-        ))
-        for predicate in ('"a" < q.outcome', 'q.outcome >= "a"', '"a" < "b"'):
-            with self.subTest(predicate=predicate):
-                self.assertFalse(_exact(builder, predicate, owner="r"))
-
-    def test_a_predicate_left_unlowered_by_a_string_operand_is_a_gap(self):
-        state = create_questionnaire(
-            [{"id": "q", "input": {"control": "Radio", "labels": {1: "A"}}},
-             {"id": "r", "precondition": [{"predicate": 'q.outcome >= "a"'}],
-              "input": {"control": "Radio", "labels": {1: "OK"}}}],
-        )
-        gaps = StaticBuilder(state).coverage_gaps.get("r", [])
-        self.assertEqual([g["unsupported_nodes"] for g in gaps], [["Str"]])
-        issues = ValidationProcessor(state).to_issues()
-        skipped = [i for i in issues if i["type"] == "skipped_condition" and i["item_id"] == "r"]
-        self.assertEqual(len(skipped), 1)
-        self.assertIn("string literal", skipped[0]["suggestion"])
-
-    def test_string_equality_in_a_predicate_keeps_its_lowering(self):
-        builder = StaticBuilder(create_questionnaire(
-            [{"id": "q", "input": {"control": "Radio", "labels": {1: "A"}}},
-             {"id": "r", "precondition": [{"predicate": 'tag == "a"'}],
-              "input": {"control": "Radio", "labels": {1: "OK"}}}],
-            code_init='tag = "a"',
-        ))
-        self.assertTrue(_exact(builder, 'tag == "a"', owner="r"))
-
-
-@pytest.mark.unit
-@pytest.mark.z3
 class TestBitAndLowers(unittest.TestCase):
     """#2037: ``x & K`` for a non-negative literal ``K`` lowers exactly as the
-    sum of K's bits, so the Checkbox mask idiom is verified, not skipped."""
+    sum of K's bits, so the Checkbox mask idiom is verified, not skipped; so
+    does ``&`` between two Checkbox answers, over the bits both declare."""
 
     @staticmethod
     def _checkbox_gated(predicate: str) -> StaticBuilder:
@@ -3330,30 +3258,44 @@ class TestBitAndLowers(unittest.TestCase):
     def test_the_lowering_agrees_with_python_on_negative_values(self):
         """Python's ``&`` reads two's complement; Z3's div/mod by a positive
         literal floor the same way, so each term reads the same bit."""
-        ctx = self._checkbox_gated("q_a.outcome & 2 > 0").ctx
+        builder = self._checkbox_gated("q_a.outcome & 2 > 0")
+        ctx = builder.ctx
         for x in (-7, -1, 0, 5, 13):
             for k in (0, 1, 6, 13):
                 node = ast.parse(f"{x} & {k}", mode="eval").body
-                lowered = StaticBuilder._lower_bit_and(node, IntVal(x, ctx), IntVal(k, ctx))
+                lowered = builder._lower_bit_and(node, IntVal(x, ctx), IntVal(k, ctx))
                 with self.subTest(x=x, k=k):
                     self.assertEqual(simplify(lowered).as_long(), x & k)
 
-    def test_an_augmented_mask_assignment_lowers(self):
-        """``x &= K`` in a codeBlock lowers by the same rule, so a check on
-        what it leaves is decided."""
-        state = create_questionnaire(
-            [
-                {"id": "q", "input": {"control": "Radio", "labels": {1: "A"}}, "codeBlock": "x &= 4"},
-                {"id": "r", "postcondition": [{"predicate": "x == 4"}], "input": {"control": "Radio", "labels": {1: "OK"}}},
-            ],
-            code_init="x = 6",
-        )
-        self.assertEqual(_invariant(StaticBuilder(state), "r"), "TAUTOLOGICAL")
+    def test_a_mask_in_a_codeblock_is_outside_the_code_grammar(self):
+        """``&`` is a form of the condition grammar only: ``x &= K`` and
+        ``x = y & K`` in a codeBlock leave ``x`` unverified, so a check on
+        what they leave claims nothing."""
+        for code, construct in (("x &= 4", "the '&=' update"), ("x = x & 4", "the operator '&'")):
+            with self.subTest(code=code):
+                state = create_questionnaire(
+                    [
+                        {"id": "q", "input": {"control": "Radio", "labels": {1: "A"}}, "codeBlock": code},
+                        {
+                            "id": "r",
+                            "postcondition": [{"predicate": "x == 4"}],
+                            "input": {"control": "Radio", "labels": {1: "OK"}},
+                        },
+                    ],
+                    code_init="x = 6",
+                )
+                builder = StaticBuilder(state)
+                self.assertEqual(builder.unverified_constructs("x"), [construct])
+                self.assertEqual(_invariant(builder, "r"), "CONSTRAINING")
 
-    def test_an_and_of_two_variables_or_a_negative_mask_does_not_lower(self):
-        for predicate in ("q_a.outcome & q_a.outcome > 0", "q_a.outcome & -2 > 0"):
-            with self.subTest(predicate=predicate):
-                self.assertFalse(_exact(self._checkbox_gated(predicate), predicate))
+    def test_an_and_between_two_checkbox_answers_is_exact(self):
+        both = self._checkbox_gated("q_a.outcome & q_a.outcome == 3")
+        self.assertTrue(_exact(both, "q_a.outcome & q_a.outcome == 3"))
+        self.assertEqual(_status(both), "CONDITIONAL")
+        self.assertEqual(_status(self._checkbox_gated("q_a.outcome & q_a.outcome > 7")), "NEVER")
+
+    def test_a_negative_mask_does_not_lower(self):
+        self.assertFalse(_exact(self._checkbox_gated("q_a.outcome & -2 > 0"), "q_a.outcome & -2 > 0"))
 
 
 def _textarea_writer(code: str, post: str, *, gate: str | None = None) -> StaticBuilder:
@@ -3513,10 +3455,10 @@ class TestARaiseIsLoweredTwoSided(unittest.TestCase):
         ``None > 1`` on a skipped q_b is undecided, and the False third operand
         still settles ``and`` False, so the gate under ``not`` holds."""
         for predicate in (
-            "not (q_a.outcome == 1 and q_b.outcome > 1 and False)",
+            "not (q_a.outcome == 1 and q_b.outcome > 1 and 1 == 2)",
             # Nested: the inner ``and`` would raise on its own, but reached
             # after the unknown it is evaluated leniently and settles False.
-            "not (q_a.outcome == 1 and (q_b.outcome > 1 and False))",
+            "not (q_a.outcome == 1 and (q_b.outcome > 1 and 1 == 2))",
         ):
             with self.subTest(predicate=predicate):
                 builder = _answer_gated(predicate)
@@ -3553,46 +3495,18 @@ class TestARaiseIsLoweredTwoSided(unittest.TestCase):
         """A raise inside an operand ends its enclosing junction too, and only
         where Python reaches it: through ``not`` (``not None < 200`` raises
         before ``not q_b.outcome`` could hold), and not past a settled inner
-        ``and`` / ``or`` (``False and …``, ``True or …``), after which a
+        ``and`` / ``or`` (``1 == 2 and …``, ``1 == 1 or …``), after which a
         skipped q_b (1-99) holds ``not q_b.outcome``."""
         q_b = {"control": "Editbox", "min": 1, "max": 99}
         for predicate, status in (
             ("(not q_b.outcome < 200) or not q_b.outcome", "NEVER"),
-            ("(False and q_b.outcome > 1) or not q_b.outcome", "CONDITIONAL"),
-            ("(True or q_b.outcome > 1) and not q_b.outcome", "CONDITIONAL"),
+            ("(1 == 2 and q_b.outcome > 1) or not q_b.outcome", "CONDITIONAL"),
+            ("(1 == 1 or q_b.outcome > 1) and not q_b.outcome", "CONDITIONAL"),
         ):
             with self.subTest(predicate=predicate):
                 builder = _answer_gated(predicate, q_b_input=q_b)
                 self.assertEqual(_status(builder), status)
                 self.assertTrue(_exact(builder, predicate))
-
-    def test_a_raise_the_model_cannot_place_is_unknown_after_an_unknown_operand(self):
-        """A raise inside ``any([...])`` cannot be placed and lowers as False
-        on the skip, which holds only where a raise is fatal. Reached after an
-        unknown operand (q_a left blank) the runtime reads it as unknown, so
-        ``or`` goes on (``q_b.outcome > 1`` unknown too) to ``True``, and a
-        skipped q_b (1-99) holds ``not q_b.outcome``: the gate is reachable.
-        The leaf is the whole call or ternary even when an ``and`` / ``not``
-        sits inside it (the runtime splits only the top-level junctions)."""
-        for inner in (
-            "any([q_b.outcome > 1])",
-            "any([q_b.outcome > 1 and True])",
-            "any([True and q_b.outcome > 1])",
-            "any([not (q_b.outcome > 1)])",
-            "((q_b.outcome > 1 and True) if q_a.outcome == 2 else False)",
-        ):
-            predicate = f"((q_a.outcome == 1 and {inner}) or q_b.outcome > 1 or True) and not q_b.outcome"
-            with self.subTest(predicate=predicate):
-                builder = _answer_gated(predicate, q_b_input={"control": "Editbox", "min": 1, "max": 99})
-                self.assertEqual(_status(builder), "CONDITIONAL")
-                gate, exact = builder.compile_conditions_exactly(
-                    "q_c", [{"predicate": predicate}], kind="precondition"
-                )
-                self.assertFalse(exact)
-                solver = Solver(ctx=builder.ctx)
-                skipped_b = And(Bool("skipped@q_b", builder.ctx), Not(Bool("blank@q_b", builder.ctx)))
-                solver.add(builder.get_reachability_base(), gate, Bool("blank@q_a", builder.ctx), skipped_b)
-                self.assertEqual(solver.check(), sat)
 
     def test_a_chained_comparison_raises_only_on_the_clause_it_reaches(self):
         """``1 == None < 5`` stops at ``1 == None`` (False) and raises nothing,
@@ -3855,11 +3769,11 @@ class TestRangePairModel(unittest.TestCase):
         result = ItemClassifier(builder).classify_all_items()["r"]
         self.assertNotEqual(result["postcondition"]["invariant"], "TAUTOLOGICAL")
 
-    def test_a_code_block_pair_literal_binds_both_ends(self):
-        """A codeBlock writing ``q.outcome = [1, 1]`` fixes both ends, so a
-        later postcondition needing ``low != 1`` can never hold. It is
-        CONSTRAINING, not INFEASIBLE: ``q`` is a Question a codeBlock writes,
-        so each predicate may read it blank (#1784), which waives the check."""
+    def test_a_code_block_pair_store_is_outside_the_code_grammar(self):
+        """A codeBlock writing ``q.outcome = [1, 1]`` is no form of the code
+        grammar (the runtime refuses a pair that is no list or is out of
+        order, which no model follows): the Range answer is unverified by
+        that name, and a later check on it is left out, claiming nothing."""
         state = create_questionnaire(
             [
                 _RANGE_0_4,
@@ -3875,10 +3789,8 @@ class TestRangePairModel(unittest.TestCase):
 
         result = ItemClassifier(builder).classify_all_items()["r"]
         self.assertEqual(result["postcondition"]["invariant"], "CONSTRAINING")
-        holds = builder.compile_postcondition_truth("r", builder.item_details["r"]["postconditions"])
-        solver = Solver(ctx=builder.ctx)
-        solver.add(builder.get_full_base(), holds)
-        self.assertEqual(solver.check(), unsat)
+        self.assertEqual(builder.unverified_constructs("q.outcome"), ["a store into a Range answer"])
+        self.assertEqual([gap.get("unverified_reads") for gap in builder.coverage_gaps["r"]], [["q.outcome"]])
 
     def test_an_unlowerable_range_code_block_write_is_a_coverage_gap(self):
         """A Range write the model cannot lower (here a non-literal RHS) is a
@@ -4041,25 +3953,12 @@ class TestQuestionGroupAnswers(unittest.TestCase):
                 self.assertEqual(_status(builder), "NEVER")
                 self.assertTrue(_exact(builder, "qg.outcome[0] == 4"))
                 self.assertEqual(builder.coverage_gaps, {})
-
-    def test_a_fold_over_the_answers_is_proven(self):
-        builder = _group_gated("sum(qg.outcome[i] for i in range(3)) > 9")
-
-        self.assertEqual(_status(builder), "NEVER")
-        # A read inside a comprehension may not raise where the comparison
-        # does, so the fold lowers wide (#1815), which still proves NEVER.
-        self.assertEqual(
-            [g for gaps in builder.coverage_gaps.values() for g in gaps if "wide_items" not in g], []
-        )
-
     def test_reads_the_model_does_not_hold_are_gaps_naming_the_group(self):
-        """A whole group read as a value and a set of its answers."""
-        for predicate in ("qg.outcome == 1", "len(set([qg.outcome[0], qg.outcome[1]])) == 2"):
-            with self.subTest(predicate=predicate):
-                builder = _group_gated(predicate)
+        """A whole group read as a value."""
+        builder = _group_gated("qg.outcome == 1")
 
-                self.assertEqual(_group_gap_items(builder), [["qg"]])
-                self.assertNotEqual(_status(builder), "NEVER")
+        self.assertEqual(_group_gap_items(builder), [["qg"]])
+        self.assertNotEqual(_status(builder), "NEVER")
 
     def test_a_group_in_a_capped_group_is_a_gap(self):
         state = QMLState(
@@ -4108,7 +4007,9 @@ class TestQuestionGroupAnswers(unittest.TestCase):
         builder = _group_gated("qg.outcome[0] == 9", group_code="qg.outcome = [9, 9, 9]")
 
         self.assertNotEqual(_status(builder), "NEVER")
-        self.assertEqual(_group_gap_items(builder), [["qg"]])
+        self.assertEqual(
+            [gap.get("unverified_reads") for gap in builder.coverage_gaps["q_c"]], [["qg.outcome"]]
+        )
 
     def test_a_codeblock_read_of_a_group_binds_nothing(self):
         """A codeBlock adding answers raises at runtime on an unanswered
@@ -4173,17 +4074,6 @@ class TestQuestionGroupAnswers(unittest.TestCase):
         )
 
         self.assertNotEqual(_invariant(builder, "qg"), "INFEASIBLE")
-
-    def test_an_answer_read_through_a_ternary_branch_is_a_gap(self):
-        """``None`` passes through a ternary into ``!=`` without raising, so the
-        branch read is neither None-safe nor certainly raising."""
-        builder = _group_gated(
-            "(1 if q_a.outcome == 1 else qg.outcome[0]) != 1",
-            group_input={"control": "Radio", "labels": {1: "Y"}},
-        )
-
-        self.assertNotEqual(_status(builder), "NEVER")
-        self.assertEqual(_group_gap_items(builder), [["qg"]])
 
     def test_a_lowerable_range_end_in_a_dropped_condition_is_no_range_gap(self):
         builder = _group_gated(
@@ -4419,22 +4309,6 @@ class TestGatedMatrixSkip(unittest.TestCase):
         self.assertFalse(_sat(builder.get_reachability_base(), self._gate(builder, predicate), builder.slot_choice("m", 0, 0)))
         self.assertTrue(_exact(builder, predicate))
         self.assertEqual(_status(builder), "CONDITIONAL")
-
-    def test_comprehension_indices_resolve_their_own_cell(self):
-        """Each ``(r, c)`` the fold binds raises on its own cell's ``None``."""
-        predicate = "all(m.outcome[r][c] > 0 for r in range(2) for c in range(3))"
-        builder = _matrix_gated(predicate, rows=2, cols=3)
-        gate = self._gate(builder, predicate)
-        base = builder.get_reachability_base()
-
-        cells = [builder.slot_choice("m", r, c) for r in range(2) for c in range(3)]
-        self.assertTrue(_sat(base, gate, *[Not(cell) for cell in cells]))
-        for r in range(2):
-            for c in range(3):
-                with self.subTest(cell=(r, c)):
-                    others = [Not(builder.slot_choice("m", i, j)) for i in range(2) for j in range(3) if (i, j) != (r, c)]
-                    self.assertFalse(_sat(base, gate, builder.slot_choice("m", r, c), *others))
-
     def test_the_witness_shows_an_unanswered_cell_as_none(self):
         """A check only an empty cell passes shows that cell ``None`` and the
         rest of the matrix as answered (R5)."""
@@ -4501,32 +4375,6 @@ class TestGatedMatrixSkip(unittest.TestCase):
         self.assertIsNone(builder.skip_choice("m"))
         self.assertIsNone(builder.blank_choice("m"))
         self.assertIsNone(builder.slot_choice("m", 0, 0))
-
-
-    def test_a_cell_read_through_a_ternary_branch_is_a_gap(self):
-        """``None`` passes through a ternary into the comparison without
-        raising: an empty cell makes ``None != 1`` hold, ``None in [...]``
-        fail. The in-domain cell alone would call the first NEVER and the
-        second ALWAYS, so the condition is not lowered and the gap names ``m``."""
-        sole = {"control": "Radio", "labels": {1: "Y"}}
-        for predicate, matrix_input in (
-            ("m.outcome is not None and (m.outcome[0][0] if True else 1) != 1", sole),
-            ("(m.outcome[0][0] if True else 0) in [0, 1, 2]", {"control": "Editbox", "min": 0, "max": 2}),
-        ):
-            with self.subTest(predicate=predicate):
-                builder = _matrix_gated(predicate, matrix_input=matrix_input)
-
-                self.assertEqual(_status(builder), "CONDITIONAL")
-                self.assertEqual(_matrix_gap_items(builder), [["m"]])
-
-    def test_a_set_of_cells_is_no_distinct(self):
-        """An empty cell is a ``None`` member of the set: ``[[1, None]]`` has two
-        distinct members over the one label, so the gate is reachable."""
-        predicate = "m.outcome is not None and len(set([m.outcome[0][0], m.outcome[0][1]])) == 2"
-        builder = _matrix_gated(predicate, matrix_input={"control": "Radio", "labels": {1: "Y"}}, cols=2)
-
-        self.assertEqual(_status(builder), "CONDITIONAL")
-        self.assertEqual(_matrix_gap_items(builder), [["m"]])
 
 
 @pytest.mark.unit
@@ -4663,7 +4511,7 @@ class TestRangeNamedEnds(unittest.TestCase):
             [_RANGE_0_4, {"id": "r", "precondition": [{"predicate": "q.outcome.mid > 1"}]}]
         )
 
-        self.assertEqual([g["range_items"] for g in builder.coverage_gaps["r"]], [["q"]])
+        self.assertEqual([g.get("outside_grammar") for g in builder.coverage_gaps["r"]], ["an attribute (.mid)"])
 
 
 def _gate_status(predicate: str) -> tuple[str, dict]:
@@ -4687,7 +4535,9 @@ class TestLoweringCoversEveryExpressionNode(unittest.TestCase):
     constructs those files covered against the one lowering left: each gate
     below is false on every answer in the domain, so it classifies NEVER only
     if ``StaticBuilder`` lowered the construct exactly. A construct it dropped
-    would leave a coverage gap and an ALWAYS / CONDITIONAL gate instead."""
+    would leave a coverage gap and an ALWAYS / CONDITIONAL gate instead.
+    Calls, ternaries, unary plus and boolean literals are outside the verified
+    condition grammar (``z3/grammar.py``), so they are not listed."""
 
     NEVER_GATES = {
         "Add": "q.outcome + 1 > 11",
@@ -4696,8 +4546,6 @@ class TestLoweringCoversEveryExpressionNode(unittest.TestCase):
         "FloorDiv": "q.outcome // 2 > 5",
         "Mod": "q.outcome % 3 > 2",
         "USub": "-q.outcome > 0",
-        "UAdd": "+q.outcome > 10",
-        "IfExp": "(1 if q.outcome > 5 else 0) > 1",
         "Eq": "q.outcome == 11",
         "NotEq": "q.outcome != q.outcome",
         "Lt": "q.outcome < 0",
@@ -4710,14 +4558,7 @@ class TestLoweringCoversEveryExpressionNode(unittest.TestCase):
         "And": "q.outcome > 5 and q.outcome < 3",
         "Or": "q.outcome > 10 or q.outcome < 0",
         "Not": "not (q.outcome <= 10)",
-        "Constant": "False",
         "Name (codeInit constant)": "risk == 2",
-        "int()": "int(q.outcome > 5) > 1",
-        "bool()": "bool(q.outcome) and q.outcome == 0",
-        "abs()": "abs(q.outcome) > 10",
-        "sum()": "sum([q.outcome, q.outcome]) > 20",
-        "all()": "all([q.outcome > 5, q.outcome < 3])",
-        "any()": "any([q.outcome > 10, q.outcome < 0])",
     }
 
     def test_each_construct_lowers_exactly(self):
@@ -4736,20 +4577,39 @@ class TestLoweringCoversEveryExpressionNode(unittest.TestCase):
         """#1767: Python's ``/`` is true division and its ``//`` / ``%`` follow
         the divisor's sign, while Z3's Int ``/`` truncates and its div / mod are
         Euclidean. Each gate below holds for some answer at runtime; lowered,
-        it would be proven NEVER. It stays out, as a gap naming the operator."""
+        it would be proven NEVER. It stays out: a gap naming the operator, or for
+        ``/``, which the sandbox refuses, no gap (``unsafe_code`` reports it)."""
+        floor_division = "'//' by something other than a positive whole-number literal"
         for predicate, operator in (
-            ("q.outcome / 2 == 0.5", "Div"),
-            ("q.outcome > 0 and q.outcome / 2 < 1 and q.outcome / 2 > 0", "Div"),
-            ("q.outcome == 1 and q.outcome // -2 == -1", "FloorDiv"),
-            ("q.outcome == 1 and q.outcome % -2 == -1", "Mod"),
-            ("q.outcome == 1 and q.outcome // (q.outcome - 2) == -1", "FloorDiv"),
+            ("q.outcome / 2 == 0.5", None),
+            ("q.outcome > 0 and q.outcome / 2 < 1 and q.outcome / 2 > 0", None),
+            ("q.outcome == 1 and q.outcome // -2 == -1", floor_division),
+            ("q.outcome == 1 and q.outcome % -2 == -1", "'%' by something other than a positive whole-number literal"),
+            ("q.outcome == 1 and q.outcome // (q.outcome - 2) == -1", floor_division),
         ):
             with self.subTest(predicate=predicate):
                 status, gaps = _gate_status(predicate)
                 self.assertNotEqual(status, "NEVER")
                 self.assertEqual(
-                    [g["unsupported_nodes"] for g in gaps.get("r", [])], [[operator]]
+                    [g["unsupported_nodes"] for g in gaps.get("r", [])], [[operator]] if operator else []
                 )
+
+    def test_a_codeblock_guard_keeps_the_codeblock_grammar(self):
+        """A codeBlock ``if`` test is judged by the codeBlock grammar, where
+        ``abs()`` is verified: compiled as a guard it lowers (no answer meets
+        it), while the same text as a condition is outside the condition
+        grammar and left out (True)."""
+        builder = _range_builder(
+            [
+                {"id": "q", "input": {"control": "Editbox", "min": 0, "max": 10}},
+                {"id": "r", "precondition": [{"predicate": "q.outcome >= 0"}]},
+            ]
+        )
+        guard = builder.compile_conditions("r", [{"predicate": "abs(q.outcome) > 100"}], kind="precondition", code_guard=True)
+        condition = builder.compile_conditions("r", [{"predicate": "abs(q.outcome) > 100"}], kind="precondition")
+
+        self.assertFalse(_sat(builder.get_domain_base(), guard))
+        self.assertTrue(_sat(builder.get_domain_base(), condition))
 
     def test_augmented_division_follows_the_same_rule(self):
         for code, gate in (("x = 1\nx //= -2", "x == -1"), ("x = 1\nx %= -2", "x == -1")):
@@ -4758,17 +4618,6 @@ class TestLoweringCoversEveryExpressionNode(unittest.TestCase):
                     [{"id": "r", "precondition": [{"predicate": gate}]}], code_init=code
                 )
                 self.assertNotEqual(_reachability(builder)["r"], "NEVER")
-
-    def test_int_counts_a_boolean_expression_but_never_reads_an_or_value_as_one(self):
-        """``int(a and b)`` over comparisons counts a condition; ``int(q or 1)``
-        is the value of an operand (2 when the answer is 2), so it is never
-        lowered as a truth value, which would wrongly prove ``== 2`` NEVER."""
-        status, gaps = _gate_status("int(q.outcome > 5 and q.outcome < 3) > 0")
-        self.assertEqual((status, gaps), ("NEVER", {}))
-        status, _gaps = _gate_status("int(q.outcome or 1) == 2")
-        self.assertNotEqual(status, "NEVER")
-
-
 _RADIO_1_5 = {"control": "Radio", "labels": {i: str(i) for i in range(1, 6)}}
 
 
@@ -5014,22 +4863,6 @@ class TestBlankAnswer(unittest.TestCase):
 
         self.assertEqual(_status(builder, "r"), "ALWAYS")
         self.assertIsNone(builder.blank_choice("q"))
-
-    def test_any_over_two_reads_is_one_leaf(self):
-        """AE10: ``any([...])`` is one runtime leaf, so a blank ``q`` makes it
-        unknown even where the other member is True."""
-        predicate = "any([q.outcome == 1, q2.outcome == 2])"
-        builder = _blank_gated(predicate)
-
-        self.assertFalse(
-            _sat(
-                builder.get_reachability_base(),
-                self._gate(builder, predicate),
-                builder.blank_choice("q"),
-                builder.item_vars["q2"] == 2,
-            )
-        )
-
     def test_a_code_written_item_gets_a_fresh_blank_per_predicate(self):
         """A codeBlock can answer ``q`` between two gates, so one may read it
         blank while the other reads it answered."""
@@ -5244,8 +5077,16 @@ class TestBlankAnswer(unittest.TestCase):
 
     def test_a_none_tested_read_marks_nothing(self):
         """``q_a.outcome if q_a.outcome is not None else 0`` handles the blank
-        itself: no mark, the gate stays ALWAYS."""
-        self.assertEqual(self._marked("flag = q_a.outcome if q_a.outcome is not None else 0"), "ALWAYS")
+        itself: no mark. The model does not lower a None test in a codeBlock
+        value, so a gate reading ``flag`` is left out and the mark is read off
+        the version; a value computed from the blank answer carries one."""
+
+        def mark(code: str):
+            q_a = {"id": "q_a", "codeBlock": code, "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}}
+            return StaticBuilder(create_questionnaire([q_a], code_init="flag = 0"))._version_mark("flag")
+
+        self.assertIsNone(mark("flag = q_a.outcome if q_a.outcome is not None else 0"))
+        self.assertIsNotNone(mark("flag = 1 if q_a.outcome == 1 else 2"))
 
     def test_a_clean_reassignment_that_changes_the_value_clears_the_mark(self):
         self.assertEqual(self._marked("flag = 1 if q_a.outcome == 1 else 2\nflag = 3"), "ALWAYS")
@@ -5287,38 +5128,6 @@ class TestBlankAnswer(unittest.TestCase):
         mark = builder._variable_mark("flag")
         self.assertTrue(_sat(builder.blank_choice("q_a"), mark))
         self.assertTrue(_sat(builder.blank_choice("q_a"), Not(mark)))
-
-
-@pytest.mark.unit
-@pytest.mark.z3
-class TestDistinctOverSkippable(unittest.TestCase):
-    """``len(set([...])) == k`` over gated Questions is no ``Distinct`` (#1785):
-    a skipped Question is a ``None`` member, so ``[None, 1, 2, 3]`` has four
-    distinct members over three labels."""
-
-    _GATE = "len(set([q1.outcome, q2.outcome, q3.outcome, q4.outcome])) == 4"
-
-    def _builder(self, *, gated: bool) -> StaticBuilder:
-        gate = {"precondition": [{"predicate": "g.outcome == 1"}]} if gated else {}
-        return StaticBuilder(
-            create_questionnaire(
-                [
-                    {"id": "g", "input": {"control": "Radio", "labels": {1: "y", 2: "n"}}},
-                    *({"id": f"q{i}", "input": _RADIO_1_3, **gate} for i in range(1, 5)),
-                    {"id": "r", "input": _RADIO_1_3, "precondition": [{"predicate": self._GATE}]},
-                ]
-            )
-        )
-
-    def test_over_skippable_items_it_is_not_never(self):
-        builder = self._builder(gated=True)
-        self.assertEqual(_reachability(builder)["r"], "CONDITIONAL")
-        self.assertTrue(builder.coverage_gaps.get("r"))
-
-    def test_over_always_asked_items_it_stays_never(self):
-        builder = self._builder(gated=False)
-        self.assertEqual(_reachability(builder)["r"], "NEVER")
-        self.assertFalse(builder.coverage_gaps.get("r"))
 
 
 def _counter_statuses(state: QMLState) -> dict[str, str]:
@@ -5522,12 +5331,12 @@ class TestCompilesAfterTheBuildAreMemoised(unittest.TestCase):
     @staticmethod
     def _state(fixture: str) -> QMLState:
         if fixture == "code_written":
-            # Every per-compile mint: a code-written item's skip, blank and
-            # text choices, an answeredness test, a raise the lowering cannot
-            # place (``loose@``) and a blank acceptance read through them.
+            # Every per-compile mint: a code-written item's skip and blank
+            # choices, an answeredness test and a blank acceptance read
+            # through them.
             return create_questionnaire(
                 [
-                    {"id": "q_s", "input": NO_YES, "codeBlock": "q_w.outcome = 1\nq_t.outcome = 'x'\n"},
+                    {"id": "q_s", "input": NO_YES, "codeBlock": "q_w.outcome = 1\n"},
                     {"id": "q_w", "input": {"control": "Editbox", "min": 0, "max": 9},
                      "precondition": [{"predicate": "q_s.outcome == 1"}],
                      # Its blank acceptance, which a compile reading q_w's
@@ -5537,9 +5346,9 @@ class TestCompilesAfterTheBuildAreMemoised(unittest.TestCase):
                     {"id": "q_a", "input": {"control": "Editbox", "min": 0, "max": 9}},
                     {"id": "q_c", "input": NO_YES,
                      "precondition": [
-                         {"predicate": "q_w.outcome != 2 or abs(q_w.outcome) > 3"},
+                         {"predicate": "q_w.outcome != 2 or q_w.outcome > 3"},
                          {"predicate": "q_a.outcome is not None and q_a.outcome > 1"},
-                         {"predicate": "q_t.outcome == 'x' or q_w.outcome == 1"},
+                         {"predicate": "q_t.outcome is None or q_w.outcome == 1"},
                      ],
                      # No build-time acceptance reads q_w, so the first
                      # compile of q_c's gate computes q_w's acceptance.
@@ -5680,29 +5489,6 @@ class TestCompilesAfterTheBuildAreMemoised(unittest.TestCase):
                 solver = Solver(ctx=built.ctx)
                 solver.add(built.get_domain_base(), first, Not(second))
                 self.assertEqual(solver.check(), sat)
-
-    def test_a_cache_hit_still_records_the_wide_gap(self):
-        # compile_conditions (record_wide=False) fills the cache first; the
-        # exact compile after it must still surface the inexact condition.
-        builder = StaticBuilder(
-            create_questionnaire(
-                [
-                    {"id": "q_g", "input": NO_YES},
-                    {"id": "q_a", "input": {"control": "Editbox", "min": 0, "max": 9},
-                     "precondition": [{"predicate": "q_g.outcome == 1"}]},
-                    {"id": "q_c", "input": NO_YES, "precondition": [{"predicate": "abs(q_a.outcome) > 3"}]},
-                ]
-            )
-        )
-        conditions = builder.item_details["q_c"]["preconditions"]
-        builder.coverage_gaps.pop("q_c", None)
-        builder.compile_conditions("q_c", conditions, kind="precondition")
-        self.assertNotIn("q_c", builder.coverage_gaps)
-        _, exact = builder.compile_conditions_exactly("q_c", conditions, kind="precondition")
-        self.assertFalse(exact)
-        self.assertTrue(any(gap.get("wide_items") for gap in builder.coverage_gaps["q_c"]))
-
-
 @pytest.mark.unit
 @pytest.mark.z3
 class TestStaticBuilderImportOrder(unittest.TestCase):

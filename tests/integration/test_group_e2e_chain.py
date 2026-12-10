@@ -3,11 +3,9 @@
 Group/Roster latent-bug-flush regression pass.
 
 This is the deterministic, guaranteed-to-run in-process proof that ALWAYS runs
-under `make test`. The e2e-tests/ Playwright spec drives the live dev tenant
-when it is reachable and the monorepo+z3 are importable; this suite is the
-in-process counterpart (the e2e venv has neither askalot_qml nor z3, so the
-heavyweight chained proof cannot live there — see e2e-tests/CLAUDE.md
-graceful-skip precedent in test_research_brief_roundtrip.py).
+under `make test`, and the only one: e2e-tests/tests/test_group_questionnaire_e2e.py
+checks the deployed flow and validation API contract of the dev tenant and
+leaves the in-process chain to this file.
 
 Why this file is distinct from test_group_traversal.py
 ------------------------------------------------------

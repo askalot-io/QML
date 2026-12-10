@@ -56,6 +56,8 @@ would have rejected. These tests cover the collection contract end to end:
   error) while the Range item is unanswered (#1474). A positional read
   (`q.outcome[0]`) is an unevaluatable gate, and every Range value a codeBlock
   writes or a variable holds is stored as the plain `[low, high]` pair.
+- An item named as a runner parameter (`code`, `expr`) is an item like any
+  other: codeInit, a codeBlock and a condition reading it all run.
 
 These integration tests drive a real FlowProcessor over inline QML (no service
 layer, no repository) and assert on the resulting QMLState, because the point
@@ -1672,3 +1674,57 @@ class TestRangeEndsAtRuntime:
 
         assert state.tail_state()["vars"]["lo"] == 1
         assert _warnings_of_type(state, "codeblock") == []
+
+
+_QML_ITEM_NAMED_AS_A_RUNNER_PARAMETER = """
+questionnaire:
+  title: Runner parameter names
+  codeInit: "flag = 1"
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: {name}
+          kind: Question
+          title: First
+          codeBlock: "flag = flag + {name}.outcome"
+          input:
+            control: Radio
+            labels:
+              1: One
+              2: Two
+        - id: q_gated
+          kind: Question
+          title: Gated
+          precondition:
+            - predicate: "flag == 2 and {name}.outcome == 1"
+              hint: Only after a one
+          input:
+            control: Radio
+            labels:
+              1: Sure
+        - id: q_end
+          kind: Question
+          title: End
+          input:
+            control: Radio
+            labels:
+              1: Done
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestAnItemNamedAsARunnerParameter:
+    """The runner takes its source positionally, so the item proxies it gets
+    by keyword may carry any id, ``code`` and ``expr`` included."""
+
+    @pytest.mark.parametrize("name", ["code", "expr"])
+    def test_code_and_conditions_run_with_the_item_bound(self, name: str):
+        qml = _QML_ITEM_NAMED_AS_A_RUNNER_PARAMETER.replace("{name}", name)
+
+        state, seen = _walk(qml, {name: 1, "q_gated": 1, "q_end": 1})
+
+        assert seen == [name, "q_gated", "q_end"]
+        assert state.tail_state()["vars"]["flag"] == 2
+        assert state.get_warnings() == []

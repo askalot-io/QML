@@ -595,7 +595,7 @@ class FlowProcessor:
             ) | self._unknown_variables(parsed.variables, unknown)
         try:
             if not unanswered:
-                return self.python_runner.eval_expr(expr=condition_expr, **context_of())
+                return self.python_runner.eval_expr(condition_expr, **context_of())
             verdict = self._evaluate_three_valued(parsed.root, unanswered, context_of)
         except Exception as e:
             if isinstance(e, CodeRefused):
@@ -738,7 +738,7 @@ class FlowProcessor:
             if (node.operands | node.variables) & unanswered:
                 return _UNKNOWN
             try:
-                return bool(self.python_runner.eval_expr(expr=node.source, **context_of()))
+                return bool(self.python_runner.eval_expr(node.source, **context_of()))
             except Exception:
                 if after_unknown:
                     return _UNKNOWN
@@ -812,7 +812,7 @@ class FlowProcessor:
 
         try:
             # Execute code and get the updated context
-            result = self.python_runner.run_code(code=code_block, **context)
+            result = self.python_runner.run_code(code_block, **context)
             return result
         except CodeExecutionError as e:
             # The block ran part-way. `critical`, not `degraded`: every value
@@ -1093,7 +1093,7 @@ class FlowProcessor:
         try:
             # Use eval_value (raw) — eval_expr applies bool() coercion which would
             # turn a perfectly good int-bitmask like 7 into True.
-            mask = self.python_runner.eval_value(expr=iterate_over_expr, **eval_context)
+            mask = self.python_runner.eval_value(iterate_over_expr, **eval_context)
         except Exception as e:
             if isinstance(e, CodeRefused):
                 msgid, facts = _ITERATE_OVER_REFUSED_MESSAGE, {"reason": e.reason}

@@ -152,7 +152,7 @@ B390_VERDICTS: dict[str, tuple[str, str, str, set[str]]] = {
     "1775-ordering-on-skipped": ("r", "precondition", "CONDITIONAL", {"none_unsafe_reference"}),
     "1779-raise-under-not": ("r", "precondition", "NEVER", {"unreachable_item"}),
     "1781-bare-matrix-read": ("r", "precondition", "CONDITIONAL", {"skipped_condition"}),
-    "1782-len-rows": ("r", "precondition", "CONDITIONAL", set()),
+    "1782-len-rows": ("r", "precondition", "CONDITIONAL", {"skipped_condition"}),
     "1783-name-alias": ("m_0_0", "postcondition", "CONSTRAINING", set()),
     "1785-distinct-over-skippable": ("r", "precondition", "CONDITIONAL", {"skipped_condition"}),
     "1798-ssa-alias": ("z", "precondition", "CONDITIONAL", set()),

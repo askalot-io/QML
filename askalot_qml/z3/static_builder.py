@@ -10,11 +10,10 @@ Moved from processor/ to z3/ as it belongs with other Z3 constraint solving util
 
 import ast
 import copy
-import enum
 import functools
 import itertools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -47,6 +46,7 @@ from z3 import (
 
 from askalot_qml.models.qml_state import QMLState
 from askalot_qml.predicate_ast import (
+    NONE_TEST_OPS,
     is_none_literal,
     name_reads,
     none_guarded_outcomes,
@@ -57,6 +57,13 @@ from askalot_qml.predicate_ast import (
     outcome_reads,
     outcome_ref_name,
 )
+from askalot_qml.z3.grammar import (
+    NONE_VALUE,
+    TUPLE_UNPACKING,
+    WALRUS,
+    outside_code_grammar,
+    outside_grammar,
+)
 from askalot_qml.z3.solver_budget import SolverBudget
 
 #: The prefix of the Bool a None test mints per predicate (``_lower_none_test``):
@@ -64,422 +71,29 @@ from askalot_qml.z3.solver_budget import SolverBudget
 ANSWERED_PREFIX = "answered@"
 
 
-def _is_str_literal(node: ast.AST) -> bool:
-    """Whether ``node`` is a string constant."""
-    return isinstance(node, ast.Constant) and isinstance(node.value, str)
+#: How a condition inside the verified grammar that did not lower, and that no
+#: specific cause names, is reported (``StaticBuilder._record_unlowered``).
+UNMODELLED_FORM = "a form the static validator could not model"
 
-
-#: What a value may hold at runtime (``_StringModel``): a number, ``None``
-#: (the None model holds it), one of the questionnaire's string literals, or
-#: anything (a call, an unpacking, a loop target, a name no code assigns).
-_NUM, _NONE, _STR, _ANY = "num", "none", "str", "any"
-
-#: What a store or a read holds where nothing is known of it.
-_UNKNOWN = frozenset({_ANY})
-
-#: Builtins that answer a number or raise, whatever they are given.
+#: Builtins that answer a whole number or raise, whatever they are given
+#: (``StaticBuilder._value_kind``).
 _NUMERIC_CALLS = frozenset({"abs", "bool", "int", "len", "round", "sum"})
 
-#: Calls a codeBlock value lowers when their arguments do (``_lower_call_value``);
-#: any other call leaves the assigned variable free (#2492, ``_unlowered_construct``).
-_LOWERED_VALUE_CALLS = frozenset({"abs", "int", "sum"})
+#: How an ``inexact_condition`` warning names a value the model does not
+#: verify where no construct outside the code grammar names it
+#: (``grammar.outside_code_grammar``): a name no code assigns, a variable a
+#: store goes into, an answer codeInit stores, a value of the grammar the
+#: model could not lower.
+_UNASSIGNED_NAME = "a name no codeInit or codeBlock assigns"
+_CONTAINER_VALUE = "a container or an object"
+_INIT_STORE = "a value codeInit stores"
+_UNHELD_VALUE = "an expression the static model does not hold"
+_MAYBE_UNBOUND = "a name that may not be bound where it is read"
 
-#: Operators a codeBlock value never lowers through, as the warning names them (#2492).
-_UNLOWERED_OPERATORS: dict[type, str] = {
-    ast.Pow: "the '**' operator",
-    ast.LShift: "the '<<' operator",
-    ast.RShift: "the '>>' operator",
-    ast.BitOr: "the '|' operator",
-    ast.BitXor: "the '^' operator",
-}
-
-
-class _Operand(enum.Enum):
-    """How a comparison with a string literal lowers through its operand
-    (``_StringModel.operand``)."""
-
-    #: It holds no string: ``==`` a string is False, ``!=`` True.
-    DECIDED = "decided"
-    #: A variable that may hold text, its value encoded (``_StringModel``):
-    #: compared exactly.
-    ENCODED = "encoded"
-    #: Its value is not held exactly: the comparison is a free Bool.
-    UNDECIDED = "undecided"
-    #: A Textarea's text (``_text_leaf``).
-    TEXT = "text"
-
-
-class _CompareKind(enum.Enum):
-    """What ``StaticBuilder._string_comparison`` found."""
-
-    #: No text involved: the comparison lowers as numbers.
-    NONE = "none"
-    #: Text involved in a way the model does not lower; reported (``Str``).
-    REFUSED = "refused"
-    #: Two literals: ``truth`` is Python's answer.
-    FOLDED = "folded"
-    #: A comparison of ``operand`` with ``texts`` (and ``members``).
-    COMPARE = "compare"
-    #: A chain holding text: the conjunction of its ``parts``, one
-    #: comparison per pair of neighbouring operands, as Python reads it.
-    CHAIN = "chain"
-
-
-@dataclass(frozen=True)
-class _StringComparison:
-    """One reading of a comparison involving text, shared by the lowering and
-    the report (``StaticBuilder._string_comparison``)."""
-
-    kind: _CompareKind
-    truth: bool = False
-    negated: bool = False
-    operand: ast.AST | None = None
-    members: tuple[ast.expr, ...] = ()
-    texts: frozenset[str] = frozenset()
-    how: _Operand | None = None
-    parts: tuple[ast.Compare, ...] = ()
-
-
-_NO_STRING = _StringComparison(_CompareKind.NONE)
-_REFUSED_COMPARISON = _StringComparison(_CompareKind.REFUSED)
-
-
-class _StringModel:
-    """Text in the Z3 model, read once from the questionnaire's code.
-
-    No bound separates text from numbers. A variable that may hold text (its
-    profile holds ``_STR``) carries its value encoded in its Int: the number
-    ``n`` as ``2 * n`` and the questionnaire's ``k``-th string literal (in
-    sorted order) as ``2 * k + 1``. So a string never equals a number, two
-    strings are equal exactly when their text is, ``""`` is the one falsy
-    string, and nothing depends on ``hash()`` or on how large a number gets.
-    Arithmetic, a call or an ordering over such a value does not lower
-    (``StaticBuilder._carries_string``): Python raises there or computes text.
-    A value that may hold anything is never encoded: copied into such a
-    variable it leaves that version unconstrained (``StaticBuilder._encode``).
-
-    What each variable, and each answer a codeBlock or codeInit stores into,
-    may hold is read off the code, flow-insensitively: every store once, then
-    a fixed point over those stores while a name no code assigns adds nothing,
-    then another where it holds anything. ``None`` is a kind of its own: the
-    None model holds it, so storing it frees nothing. An answer, or one matrix
-    cell (by its literal subscript path), that a store may put text or
-    anything unknown into (``text_stored``) is no longer bound by its domain:
-    every read of it is one free Int (``StaticBuilder._unmodelled_read``). A
-    store through a path that is no literal reaches every cell of the item.
-
-    ``degraded`` is the model when reading the code failed. It reads nothing
-    but the item ids, so it cannot fail the same way again: no variable is
-    encoded and every answer is ``text_stored``, so every comparison with text
-    is undecided and every read of an answer free, each reported.
-    """
-
-    def __init__(self, builder: StaticBuilder, *, degraded: bool = False) -> None:
-        self.degraded = degraded
-        self._items = set(builder.item_details)
-        self._variables: dict[str, set[str]] = {}
-        self._outcomes: dict[str, set[str]] = {}
-        # item -> literal subscript path -> what stores put into that cell
-        self._cells: dict[str, dict[tuple[int, ...], set[str]]] = {}
-        if degraded:
-            self._texts: set[str] = set()
-            self._index = {"": 0}
-            self._outcomes = {item_id: set(_UNKNOWN) for item_id in self._items}
-            self._freeze()
-            self._bound: frozenset[str] = frozenset()
-            return
-        self._texts = {item_id for item_id in self._items if builder._is_textarea(item_id)}
-        trees = builder._code_trees()
-        strings = {""}
-        for tree in trees:
-            for node in ast.walk(tree):
-                if _is_str_literal(node):
-                    strings.add(node.value)  # type: ignore[attr-defined]
-        self._index = {text: i for i, text in enumerate(sorted(strings))}
-        self._profile(trees, builder)
-        self._freeze()
-        self._bound = self._bound_from_the_start(builder, trees)
-
-    def text_value(self, text: str) -> int:
-        """The encoded Int of string literal ``text`` (``2 * k + 1``)."""
-        if text not in self._index:
-            self._index[text] = len(self._index)
-        return 2 * self._index[text] + 1
-
-    def encoded(self, name: str) -> bool:
-        """Whether variable ``name`` carries its value encoded."""
-        return _STR in self._variables.get(name, ())
-
-    def text_stored(self, item_id: str, path: tuple[int, ...] | None = None) -> bool:
-        """Whether a store may put text, or anything not known to be a number
-        or ``None``, into ``item_id``'s answer: into the part at ``path`` (a
-        store at a prefix of it, a whole row, reaches it, and so does one
-        below it, for a read of a row), or, for ``None``, into any part of it.
-        Read from the sets ``_freeze`` computes once."""
-        if item_id in self._stored_items:
-            return True
-        return any(path is None or _overlaps(stored, path) for stored in self._stored_cells.get(item_id, ()))
-
-    def always_bound(self, name: str) -> bool:
-        """Whether variable ``name`` is bound wherever a condition reads it:
-        codeInit assigns it in its leading run of top-level assignments that
-        cannot raise, and no code deletes it."""
-        return name in self._bound
-
-    def assigned(self, name: str) -> bool:
-        """Whether some code assigns variable ``name``."""
-        return name in self._variables
-
-    def number_only(self, node: ast.AST, local: Any = frozenset()) -> bool:
-        """Whether ``node`` provably holds a number or ``None``, never text."""
-        return self._kinds(node, local, complete=True) <= {_NUM, _NONE}
-
-    @staticmethod
-    def _bound_from_the_start(builder: StaticBuilder, trees: list[ast.AST]) -> frozenset[str]:
-        """The names ``always_bound`` holds: codeInit's leading top-level
-        assignments of literals (or of a name already bound), which cannot
-        raise, less any name code deletes."""
-        bound: set[str] = set()
-        init = builder._parsed(builder.state.get_code_init() or "", "exec")
-
-        def safe(value: ast.AST) -> bool:
-            if isinstance(value, ast.Name):
-                return value.id in bound
-            if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
-                return all(safe(elt) for elt in value.elts)
-            try:
-                ast.literal_eval(value)
-            except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
-                return False
-            return True
-
-        for statement in getattr(init, "body", []):
-            targets = statement.targets if isinstance(statement, ast.Assign) else [getattr(statement, "target", None)]
-            value = getattr(statement, "value", None)
-            if (
-                not isinstance(statement, (ast.Assign, ast.AnnAssign))
-                or value is None
-                or not all(isinstance(t, ast.Name) for t in targets)
-                or not safe(value)
-            ):
-                break
-            bound.update(t.id for t in targets)  # type: ignore[union-attr]
-        deleted = {
-            node.id for tree in trees for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del)
-        }
-        return frozenset(bound - deleted)
-
-    def _held_at(self, item_id: str, path: tuple[int, ...] | None) -> set[str]:
-        """What the profiles so far put into ``item_id``'s answer at ``path``
-        (``text_stored``'s reading while the fixed point grows them)."""
-        held = set(self._outcomes.get(item_id, ()))
-        for stored, kinds in self._cells.get(item_id, {}).items():
-            if path is None or _overlaps(stored, path):
-                held |= kinds
-        return held
-
-    def _freeze(self) -> None:
-        """The items and cell paths text may be stored into, once the
-        profiles are complete."""
-        self._stored_items = frozenset(
-            item_id for item_id, kinds in self._outcomes.items() if kinds & {_STR, _ANY}
-        )
-        self._stored_cells = {
-            item_id: tuple(path for path, kinds in cells.items() if kinds & {_STR, _ANY})
-            for item_id, cells in self._cells.items()
-        }
-
-    def holds_any(self, node: ast.AST, local: Any = frozenset()) -> bool:
-        """Whether ``node`` may hold a value the model knows nothing of."""
-        return _ANY in self._kinds(node, local, complete=True)
-
-    @staticmethod
-    def read_path(node: ast.AST, local: Any = frozenset()) -> tuple[int, ...] | None:
-        """The literal subscript path of an answer read (a comprehension index
-        resolves through ``local`` when it holds values), or ``None`` for a
-        read of the whole answer or where an index is not known."""
-        while isinstance(node, ast.Attribute) and node.attr in _RANGE_ENDS:
-            node = node.value
-        path: list[int] = []
-        while isinstance(node, ast.Subscript):
-            index = node.slice
-            value = _int_literal(index)
-            if value is None and isinstance(index, ast.Name) and isinstance(local, dict):
-                bound = local.get(index.id)
-                value = bound if type(bound) is int else None
-            if value is None:
-                return None
-            path.append(value)
-            node = node.value
-        return tuple(reversed(path)) if path else None
-
-    def _profile(self, trees: list[ast.AST], builder: StaticBuilder) -> None:
-        """What each variable, answer and literal-path cell may hold."""
-        # (table, key, the stored value or None for anything): table "var"
-        # keys a name, "item" an item id (None for every item), "cell" an
-        # (item id, path) pair.
-        stores: list[tuple[str, Any, ast.AST | None]] = []
-
-        def target(node: ast.AST, value: ast.AST | None) -> None:
-            if isinstance(node, (ast.Tuple, ast.List)):
-                # ``a, b = 1, x`` pairs element by element; any other
-                # unpacking stores what the model cannot see.
-                paired = (
-                    isinstance(value, (ast.Tuple, ast.List))
-                    and len(value.elts) == len(node.elts)
-                    and not any(isinstance(e, ast.Starred) for e in [*node.elts, *value.elts])
-                )
-                for i, elt in enumerate(node.elts):
-                    target(elt, value.elts[i] if paired else None)  # type: ignore[union-attr]
-                return
-            if isinstance(node, ast.Starred):
-                target(node.value, None)
-                return
-            if isinstance(node, ast.Subscript):
-                item, indices = builder._outcome_subscript(node)
-                if item is not None and item in self._items:
-                    path = tuple(_int_literal(index) for index in indices)
-                    if None in path:
-                        stores.append(("item", item, value))
-                    else:
-                        stores.append(("cell", (item, path), value))
-                    return
-            items = builder._stored_outcomes(node)
-            if items:
-                # A store through anything but an item id may write any item.
-                stores.extend(("item", item if item in self._items else None, value) for item in items)
-                return
-            if isinstance(node, ast.Name):
-                stores.append(("var", node.id, value))
-                return
-            while isinstance(node, (ast.Subscript, ast.Attribute)):
-                node = node.value
-            if isinstance(node, ast.Name):
-                stores.append(("var", node.id, None))
-
-        for tree in trees:
-            for node in ast.walk(tree):
-                if isinstance(node, ast.Assign):
-                    for each in node.targets:
-                        target(each, node.value)
-                elif isinstance(node, ast.AnnAssign) and node.value is not None:
-                    target(node.target, node.value)
-                elif isinstance(node, ast.AugAssign):
-                    target(node.target, ast.BinOp(left=node.target, op=node.op, right=node.value))
-                elif isinstance(node, ast.NamedExpr):
-                    target(node.target, node.value)
-                elif isinstance(node, (ast.For, ast.AsyncFor)):
-                    target(node.target, None)
-                elif isinstance(node, ast.withitem) and node.optional_vars is not None:
-                    target(node.optional_vars, None)
-                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    stores.append(("var", node.name, None))
-                elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
-                    stores.append(("var", node.name, None))
-                elif isinstance(node, ast.MatchMapping) and node.rest:
-                    stores.append(("var", node.rest, None))
-
-        def holders(table: str, key: Any) -> list[set[str]]:
-            if table == "var":
-                return [self._variables.setdefault(key, set())]
-            if table == "cell":
-                item, path = key
-                return [self._cells.setdefault(item, {}).setdefault(path, set())]
-            return [self._outcomes.setdefault(each, set()) for each in ([key] if key is not None else sorted(self._items))]
-
-        for complete in (False, True):
-            changed = True
-            while changed:
-                changed = False
-                for table, key, value in stores:
-                    kinds = set(_UNKNOWN) if value is None else self._kinds(value, complete=complete)
-                    for held in holders(table, key):
-                        if not kinds <= held:
-                            held |= kinds
-                            changed = True
-
-    def _kinds(self, node: ast.AST, local: Any = frozenset(), *, complete: bool) -> set[str]:
-        """What ``node`` may hold at runtime, as the profiles know it so far. A
-        name no code assigns holds nothing while they grow (``complete``
-        False) and anything once they are complete."""
-        if isinstance(node, ast.Constant):
-            if isinstance(node.value, str):
-                return {_STR}
-            return {_NONE} if node.value is None else {_NUM}
-        if isinstance(node, ast.Name):
-            if node.id in local:
-                return {_NUM}
-            held = self._variables.get(node.id)
-            if not held:
-                return set(_UNKNOWN) if complete else set()
-            return set(held)
-        item = _answer_root(node)
-        if item is not None and item in self._items:
-            if item in self._texts:
-                return set(_UNKNOWN)
-            held = self._held_at(item, self.read_path(node, local))
-            return {_NUM} | (set(_UNKNOWN) if held & {_STR, _ANY} else set())
-        recurse = functools.partial(self._kinds, local=local, complete=complete)
-        if isinstance(node, ast.IfExp):
-            return recurse(node.body) | recurse(node.orelse)
-        if isinstance(node, ast.BoolOp):
-            return set().union(*(recurse(v) for v in node.values))
-        if isinstance(node, ast.Compare) or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)):
-            return {_NUM}
-        if isinstance(node, (ast.BinOp, ast.UnaryOp)):
-            parts = [node.left, node.right] if isinstance(node, ast.BinOp) else [node.operand]
-            held = set().union(*(recurse(p) for p in parts))
-            return set(_UNKNOWN) if held & {_STR, _ANY} else {_NUM}
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("min", "max"):
-            # One of its arguments (or of the one list it is given).
-            args = [e for a in node.args for e in (a.elts if isinstance(a, (ast.List, ast.Tuple)) else [a])]
-            return set().union(*(recurse(a) for a in args)) if args else set(_UNKNOWN)
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _NUMERIC_CALLS:
-            return {_NUM}
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "math"
-        ):
-            return {_NUM}
-        return set(_UNKNOWN)
-
-    def operand(self, node: ast.AST, local: Any = frozenset()) -> _Operand | None:
-        """How a comparison of ``node`` with a string literal lowers, or
-        ``None`` for an operand that is no name, answer read or arithmetic
-        over those, which does not lower."""
-        item = _answer_root(node)
-        if item is not None and item in self._texts:
-            return _Operand.TEXT
-        if item is not None and item in self._items:
-            return _Operand.UNDECIDED if self.text_stored(item, self.read_path(node, local)) else _Operand.DECIDED
-        if isinstance(node, ast.Name):
-            if node.id in local:
-                return _Operand.DECIDED
-            held = self._variables.get(node.id) or _UNKNOWN
-            if _STR in held:
-                return _Operand.ENCODED
-            return _Operand.UNDECIDED if _ANY in held else _Operand.DECIDED
-        if isinstance(node, (ast.BinOp, ast.UnaryOp)):
-            return None if self._kinds(node, local, complete=True) & {_STR, _ANY} else _Operand.DECIDED
-        return None
-
-
-def _overlaps(stored: tuple[int, ...], read: tuple[int, ...]) -> bool:
-    """Whether a store at subscript path ``stored`` reaches a read at
-    ``read``: one is a prefix of the other."""
-    n = min(len(stored), len(read))
-    return stored[:n] == read[:n]
-
-
-def _answer_root(node: ast.AST) -> str | None:
-    """The item whose answer ``node`` reads: X for ``X.outcome``, a subscript
-    of it (a matrix cell, a QuestionGroup answer) or a Range end of either;
-    else ``None``."""
-    while (isinstance(node, ast.Attribute) and node.attr in _RANGE_ENDS) or isinstance(node, ast.Subscript):
-        node = node.value
-    return outcome_ref_name(node)
+#: What a stored value may be (``StaticBuilder._value_kind``), widest last: a
+#: whole number, that or ``None``, or anything else (text, a list, an item, a
+#: function).
+_NUMBER, _MAYBE_NONE, _NO_NUMBER = 0, 1, 2
 
 
 def _int_literal(node: ast.AST) -> int | None:
@@ -487,6 +101,13 @@ def _int_literal(node: ast.AST) -> int | None:
     if isinstance(node, ast.Constant) and type(node.value) is int:
         return node.value
     return None
+
+
+def _whole_literal(node: ast.AST) -> bool:
+    """Whether ``node`` is a whole-number literal, a negated one included."""
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        node = node.operand
+    return _int_literal(node) is not None
 
 
 def _z3_division_agrees(op: ast.operator, divisor: ast.AST) -> bool:
@@ -564,35 +185,30 @@ def _scoped_name(item_id: str, *scope: object) -> str:
 _DECLARED_LIST_LENGTHS = {"rows": "rows_len", "columns": "cols_len", "questions": "questions_len"}
 
 
-#: One condition's gap from a lowering (``_lower_conditions``): its index, the
-#: items whose raise on None it could not place (wide), the names it read
-#: undecided, whether its lowering failed, and the variables it read whose
-#: value a codeBlock computed in a form the model does not lower (#2492).
-_ConditionGap = tuple[int, list[str] | None, list[str] | None, bool, list[str] | None]
+#: One condition's gap from a lowering (``_lower_conditions``): its index,
+#: whether its lowering failed, and the variables it read whose value a
+#: codeBlock computed in a form the model does not lower (#2492).
+_ConditionGap = tuple[int, bool, list[str] | None]
 
 
 def _merge_gaps(*gap_lists: tuple[_ConditionGap, ...]) -> tuple[_ConditionGap, ...]:
     """Conditions' gaps (``_lower_conditions``) from several lowerings of the
-    same conditions, one per condition: the union of its wide items,
-    undecided reads and unverified reads, failed if any lowering failed."""
-    merged: dict[int, tuple[list[str], list[str], bool, list[str]]] = {}
+    same conditions, one per condition: the union of its unverified reads,
+    failed if any lowering failed."""
+    merged: dict[int, tuple[bool, list[str]]] = {}
     for gaps in gap_lists:
-        for idx, wide, undecided, failed, unverified in gaps:
-            items, reads, fault, unlowered = merged.get(idx, ([], [], False, []))
-            items += [w for w in wide or [] if w not in items]
-            reads += [u for u in undecided or [] if u not in reads]
+        for idx, failed, unverified in gaps:
+            fault, unlowered = merged.get(idx, (False, []))
             unlowered += [v for v in unverified or [] if v not in unlowered]
-            merged[idx] = (items, reads, fault or failed, unlowered)
-    return tuple(
-        (idx, items or None, reads or None, fault, unlowered or None)
-        for idx, (items, reads, fault, unlowered) in sorted(merged.items())
-    )
+            merged[idx] = (fault or failed, unlowered)
+    return tuple((idx, fault, unlowered or None) for idx, (fault, unlowered) in sorted(merged.items()))
 
 
-def _bound_in_scope(node: ast.Name, parents: dict[ast.AST, ast.AST]) -> bool:
+def _bound_in_scope(node: ast.Name, parents: dict[ast.AST, ast.AST], *, functions: bool = True) -> bool:
     """Whether the name ``node`` reads is bound by a comprehension, lambda
     or function around it (#2258), so it is that scope's local, not a
-    variable. A comprehension binds its targets everywhere in it but its
+    variable; by a comprehension alone without ``functions``. A
+    comprehension binds the names its targets store everywhere in it but its
     first iterable, which Python evaluates in the enclosing scope."""
     child, parent = node, parents.get(node)
     through_iter: ast.comprehension | None = None
@@ -601,13 +217,18 @@ def _bound_in_scope(node: ast.Name, parents: dict[ast.AST, ast.AST]) -> bool:
             through_iter = parent if child is parent.iter else None
         elif isinstance(parent, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
             if through_iter is not parent.generators[0]:
+                # Only a name the target stores is bound: in ``for x.attr in …``
+                # ``x`` is read from the enclosing scope.
                 bound = {
-                    n.id for generator in parent.generators for n in ast.walk(generator.target) if isinstance(n, ast.Name)
+                    n.id
+                    for generator in parent.generators
+                    for n in ast.walk(generator.target)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
                 }
                 if node.id in bound:
                     return True
             through_iter = None
-        elif isinstance(parent, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
+        elif functions and isinstance(parent, (ast.Lambda, ast.FunctionDef, ast.AsyncFunctionDef)):
             arguments = parent.args
             if node.id in {a.arg for a in [*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs]}:
                 return True
@@ -623,6 +244,13 @@ def _sandbox_names() -> frozenset[str]:
     from askalot_qml.core.python_runner import sandbox_names
 
     return sandbox_names()
+
+
+#: The name the runner itself writes into the variables of every code unit
+#: (``PythonRunner.run_code``: the captured output) and the walk removes again
+#: (``FlowProcessor``): no value an author assigns to it survives the unit, so
+#: the code grammar holds it as a name the sandbox binds.
+_RUNNER_NAMES = frozenset({"__output__"})
 
 
 def _constant_names(expr: ExprRef) -> set[str]:
@@ -672,11 +300,15 @@ def _range_end_names(item_id: str, *scope: object) -> tuple[str, str]:
     return f"{base}@lo", f"{base}@hi"
 
 
-class _UnmodelledAnswerRead(Exception):
-    """A QuestionGroup answer (#184), matrix cell (#1780) or skippable scalar
-    Question (#1867) read the None model cannot place: the predicate is left
-    unlowered, a coverage gap (``_unlowered_group_reads`` /
-    ``_unlowered_matrix_reads`` / ``_ternary_refusals``)."""
+class _UnplacedRaise(RuntimeError):
+    """A condition inside the verified grammar holding a raise the lowering
+    cannot place on a condition leaf (``StaticBuilder._lower_predicate``).
+    The grammar rules this out, so it is a fault: the condition is left out
+    and reported as one that failed to lower, never lowered wider or narrower
+    than the runtime evaluates it."""
+
+    def __init__(self, context: str, kind: str) -> None:
+        super().__init__(f"a raise in the {kind} lowered for {context} is not placed on a condition leaf")
 
 
 class _CodeReads:
@@ -691,7 +323,9 @@ class _CodeReads:
     by ``_UnknownMarks`` (#1844). A world with both choices true is blank, as in
     conditions. A Textarea's text is opaque here (no Int holds it), but it is
     ``None`` when blank or skipped, so its reads are classed too, under a free
-    choice: ``len(t.outcome)`` may stop the block. An annotation
+    choice: ``len(t.outcome)`` may stop the block. A Range Question's pair is
+    read like a scalar: ``r.outcome.low`` raises on a skipped or blank one.
+    An annotation
     (``x: <expr> = v``) is never evaluated (deferred on Python 3.14, stripped
     by the runner), so it reads nothing.
 
@@ -703,7 +337,8 @@ class _CodeReads:
       (``choices``, read by ``_skip_aware_equality`` / ``_skipped_operand``);
     - ``copy``: the read is (a ternary branch of) the assigned value, so the
       target may hold ``None``;
-    - ``raise``: an ordering or arithmetic read, which raises
+    - ``raise``: an ordering or arithmetic read, an attribute or a
+      subscript of the value (``None.low``), which raises
       ``CodeExecutionError``; the block stops there and keeps what it
       assigned before (``FlowProcessor._execute_code_block``);
     - ``other``: the ``None`` flows into a call, a container, a subscript or
@@ -746,7 +381,9 @@ class _CodeReads:
     fresh Int there and a variable it fills may hold ``None``
     (``_none_vars``).
 
-    codeInit gets no model: no item is answered when it runs.
+    codeInit reads no answer (none is given when it runs), so it gets none of
+    the above: only a statement the model does not hold may stop it
+    (``note_unheld``).
     """
 
     _COMPOUND = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.Match)
@@ -769,6 +406,13 @@ class _CodeReads:
         self._reads: dict[int, list[tuple[ast.AST, str, bool, BoolRef]]] = {}
         # Variables this block assigned a value that may be ``None`` -> when.
         self._none_vars: dict[str, BoolRef] = {}
+        # The reads whose ``None`` the runtime does not mark unknown (a skipped
+        # item's, an unanswered cell's, an unverified answer's: any but a
+        # blank answer's, #1044), by node id, and the items and the variables
+        # of this block that carry one (``stores_none``).
+        self._unmarked: set[int] = set()
+        self._unmarked_items: set[str] = set()
+        self._unmarked_vars: set[str] = set()
         # id(nested marking statement) -> the Bool its branch path is tied to.
         self._mark_ran: dict[int, BoolRef] = {}
         self._top: dict[int, int] = {}
@@ -776,8 +420,18 @@ class _CodeReads:
         # id(compound statement) -> whether it raised (``_top_level_raise``).
         self._compound_raised: dict[int, BoolRef | None] = {}
         self._top_level = {id(statement) for statement in tree.body}
+        self._body = tree.body
+        # Statements that may raise where the model cannot tell (``note_unheld``),
+        # and those of them no formula stands for at all.
+        self._unheld: set[int] = set()
+        self._formula_free: set[int] = set()
+        # ``_halts[i]``: whether a top-level statement before the i-th stopped
+        # the block, filled as the lowering reaches them (``_halted_before``).
+        self._halts: list[BoolRef | None] = [None]
+        for index, statement in enumerate(tree.body):
+            for node in ast.walk(statement):
+                self._top[id(node)] = index
         if context_id == "__init__":
-            self._halted_before: list[BoolRef | None] = [None] * len(tree.body)
             return
         none_tested = {id(operand) for operand in none_test_operands(tree)}
         loads = [
@@ -785,7 +439,7 @@ class _CodeReads:
             for node in ast.walk(tree)
             if (item_id := outcome_ref_name(node)) is not None
             and isinstance(node.ctx, ast.Load)
-            and (item_id in builder.item_vars or builder._is_textarea(item_id))
+            and (item_id in builder.item_vars or item_id in builder.item_pairs or builder._is_textarea(item_id))
             and id(node) not in none_tested
             and not self._in_annotation(node)
         ]
@@ -793,9 +447,6 @@ class _CodeReads:
             choice = self._none_choice(item_id)
             if choice is not None:
                 self.choices[item_id] = choice
-        for index, statement in enumerate(tree.body):
-            for node in ast.walk(statement):
-                self._top[id(node)] = index
         for node, item_id in loads:
             if item_id not in self.choices:
                 continue
@@ -803,18 +454,35 @@ class _CodeReads:
             self._reads.setdefault(id(statement), []).append(
                 (node, self._effect(node), self._certainly_evaluated(node), self.choices[item_id])
             )
+            if item_id in self._unmarked_items:
+                self._unmarked.add(id(node))
         self._read_answer_lists(tree, none_tested)
         self._read_variables(tree)
         if self.choices or self.cell_reads:
             self._read_none_vars(tree, none_tested)
-        halted: list[BoolRef | None] = []
-        before: BoolRef | None = None
-        for statement in tree.body:
-            halted.append(before)
-            raised = self._top_level_raise(statement)
-            if raised is not None:
-                before = raised if before is None else Or(before, raised)
-        self._halted_before = halted
+
+    def note_unheld(self, statement: ast.stmt, *, formula_free: bool) -> None:
+        """``statement`` may raise where the model cannot tell
+        (``StaticBuilder._lower_code_statements``): the block may stop at it,
+        so nothing after it certainly ran. ``formula_free``: it is outside the
+        code grammar, so what it reads says nothing of when it raises either
+        (``"%s" % None`` does not). Told as the lowering reaches the
+        statement, before it asks for any raise at or after it."""
+        self._unheld.add(id(statement))
+        if formula_free:
+            self._formula_free.add(id(statement))
+
+    def _halted_before(self, statement: ast.stmt) -> BoolRef | None:
+        """Whether a top-level statement before the one holding
+        ``statement`` stopped the block. Read as the lowering walks the
+        block in order, so every earlier statement was already judged
+        (``note_unheld``)."""
+        index = self._top[id(statement)]
+        while len(self._halts) <= index:
+            before = self._halts[-1]
+            raised = self._top_level_raise(self._body[len(self._halts) - 1])
+            self._halts.append(before if raised is None else raised if before is None else Or(before, raised))
+        return self._halts[index]
 
     def _read_answer_lists(self, tree: ast.Module, none_tested: set[int]) -> None:
         """Record each subscript of a MatrixQuestion's or QuestionGroup's answer
@@ -849,6 +517,8 @@ class _CodeReads:
             if not slots:
                 continue
             self.cell_reads = True
+            # An unanswered cell is ``None`` with no mark on what reads it.
+            self._unmarked.add(id(node))
             # ``None.low`` raises however it is read; a cell's own ``None``
             # raises only under an ordering or arithmetic read.
             effect = "raise" if isinstance(node, ast.Attribute) else self._effect(node)
@@ -865,8 +535,9 @@ class _CodeReads:
         an item read that raises is: any read of one that may be unbound
         here (``StaticBuilder._may_be_unbound``, unless a top-level statement
         before it in this block assigns it), and an ordering or arithmetic
-        read of one some code may leave ``None`` (``_none_variables``). Each
-        variable takes one free choice per block (``_var_none``)."""
+        read of one some code may leave holding no whole number: ``None``,
+        text, a list (``_non_number_variables``). Each variable takes one
+        free choice per block (``_var_none``)."""
         builder = self._builder
         assigned_at: dict[str, int] = {}
         for index, statement in enumerate(tree.body):
@@ -876,7 +547,8 @@ class _CodeReads:
                     if isinstance(target, ast.Name):
                         assigned_at.setdefault(target.id, index)
         none_tested = {id(operand) for operand in none_test_operands(tree)}
-        none_vars = builder._none_variables()
+        none_names, other_names = builder._non_number_variables()
+        none_vars = none_names | other_names
         # ``v += 1`` reads ``v`` first (its target is a Store node): unbound
         # it raises ``NameError``, ``None`` it raises ``TypeError``.
         aug_targets = {
@@ -965,6 +637,8 @@ class _CodeReads:
                                 self._none_vars[node.id],
                             )
                         )
+                        if node.id in self._unmarked_vars:
+                            self._unmarked.add(id(node))
             if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or statement.value is None:
                 continue
             if isinstance(statement, ast.AugAssign):
@@ -978,7 +652,7 @@ class _CodeReads:
                     )
                 continue
             carried = [
-                choice
+                (node, choice)
                 for node, effect, _, choice in self._reads.get(id(statement), [])
                 if effect in ("copy", "other") and self._within(node, statement.value)
             ]
@@ -988,8 +662,11 @@ class _CodeReads:
                 if id(statement) in self._top_level:
                     for name in names:
                         self._none_vars.pop(name, None)
+                        self._unmarked_vars.discard(name)
                 continue
-            mark = self._builder._disjoin(carried)
+            mark = self._builder._disjoin([choice for _, choice in carried])
+            if any(id(node) in self._unmarked for node, _ in carried):
+                self._unmarked_vars.update(names)
             if id(statement) not in self._top_level:
                 # Nested: the mark holds only where the assignment ran, its
                 # branch path, which the lowering ties to ``ran`` once it is
@@ -1014,14 +691,18 @@ class _CodeReads:
         """When ``item_id`` reads ``None`` in this block: skipped or blank. A
         Textarea's text is opaque (no Int stands for it, ``_ast_to_z3``), so only
         its raises need the choice: a free Bool, the block's own Textarea
-        included (it may be submitted blank)."""
+        included (it may be submitted blank). An answer code leaves unverified
+        (``StaticBuilder._unverified_answers``) may hold text too, and reads
+        the same way."""
         builder = self._builder
-        if builder._is_textarea(item_id):
+        if builder._is_textarea(item_id) or item_id in builder._unverified_answers:
+            self._unmarked_items.add(item_id)
             builder._code_raise_count += 1
             # ``@`` cannot occur in an item id, so no item or variable shares the name.
             return Bool(f"none@{item_id}#{builder._code_raise_count}", builder.ctx)
         parts = []
         if builder._may_be_skipped(item_id, self._context):
+            self._unmarked_items.add(item_id)
             parts.append(builder._skipped_choice(item_id))
         if builder._blank_candidate(item_id):
             self._blank[item_id] = builder._blank_choice(item_id)
@@ -1047,6 +728,9 @@ class _CodeReads:
         ``node``'s ``None`` (see the class docstring)."""
         parent = self._parents.get(node)
         if isinstance(parent, ast.BinOp) or (isinstance(parent, ast.UnaryOp) and not isinstance(parent.op, ast.Not)):
+            return "raise"
+        if isinstance(parent, (ast.Attribute, ast.Subscript)) and parent.value is node:
+            # ``None.low`` and ``None[0]`` raise as arithmetic on ``None`` does.
             return "raise"
         if isinstance(parent, ast.AugAssign):
             return "raise" if parent.value is node else "other"
@@ -1102,19 +786,24 @@ class _CodeReads:
             child, parent = parent, self._parents.get(parent)
         return True
 
-    def _bounded_raise(self, certain: list[BoolRef], possible: list[BoolRef]) -> BoolRef | None:
+    def _bounded_raise(
+        self, certain: list[BoolRef], possible: list[BoolRef], *, unheld: bool = False
+    ) -> BoolRef | None:
         """A raise that holds whenever ``certain`` does and only when one of
         ``certain + possible`` does: their disjunction when ``possible`` is
-        empty (exact), else a fresh Bool between the two."""
+        empty (exact), else a fresh Bool between the two. ``unheld``: the
+        model cannot tell when it raises (``note_unheld``), so the Bool has
+        no upper bound."""
         builder = self._builder
-        if not possible:
+        if not possible and not unheld:
             return builder._disjoin(certain) if certain else None
         builder._code_raise_count += 1
         # ``@`` cannot occur in an item id, so no item or variable shares the name.
         raised = Bool(f"raised@{self._context}#{builder._code_raise_count}", builder.ctx)
         if certain:
             builder.codeblock_constraints.append(Implies(builder._disjoin(certain), raised))
-        builder.codeblock_constraints.append(Implies(raised, builder._disjoin(certain + possible)))
+        if not unheld:
+            builder.codeblock_constraints.append(Implies(raised, builder._disjoin(certain + possible)))
         return raised
 
     def _statement_raise(self, statement: ast.stmt) -> BoolRef | None:
@@ -1122,12 +811,15 @@ class _CodeReads:
         if id(statement) not in self._raised:
             certain_ok = id(statement) in self._top_level
             certain, possible = [], []
-            for _, effect, evaluated, choice in self._reads.get(id(statement), []):
+            own = [] if id(statement) in self._formula_free else self._reads.get(id(statement), [])
+            for _, effect, evaluated, choice in own:
                 if effect == "raise" and evaluated and certain_ok:
                     certain.append(choice)
                 elif effect in ("raise", "other"):
                     possible.append(choice)
-            self._raised[id(statement)] = self._bounded_raise(certain, possible)
+            self._raised[id(statement)] = self._bounded_raise(
+                certain, possible, unheld=id(statement) in self._unheld
+            )
         return self._raised[id(statement)]
 
     def _top_level_raise(self, statement: ast.stmt) -> BoolRef | None:
@@ -1145,7 +837,9 @@ class _CodeReads:
                 for _, effect, _, choice in self._reads.get(id(node_statement), [])
                 if effect in ("raise", "other")
             ]
-            self._compound_raised[id(statement)] = self._bounded_raise([], possible)
+            self._compound_raised[id(statement)] = self._bounded_raise(
+                [], possible, unheld=any(id(inner) in self._unheld for inner in ast.walk(statement))
+            )
         return self._compound_raised[id(statement)]
 
     def _halted_within(self, statement: ast.stmt) -> list[BoolRef]:
@@ -1178,7 +872,7 @@ class _CodeReads:
         unbound name; no version is created, so the numbering stays).
         ``None`` when the block reads no item that may be ``None``."""
         builder = self._builder
-        if not (self.choices or self._list_none or self._var_none):
+        if not (self.choices or self._list_none or self._var_none or self._unheld):
             return None
         if var_name in builder.version_map:
             return builder._get_current_z3_var(var_name)
@@ -1190,15 +884,15 @@ class _CodeReads:
         return Int(f"unknown@{self._context}#{builder._code_raise_count}", builder.ctx)
 
     def stop(self, statement: ast.stmt) -> BoolRef | None:
-        """When the block stops at or before ``statement`` (a modelled raise
-        in it or before it, ``guarded``); ``None`` when it never does here.
-        codeInit models none."""
-        if self._context == "__init__":
-            return None
+        """When the block stops at or before ``statement`` (a raise in it
+        or before it, ``guarded``); ``None`` when it never does here.
+        codeInit, which reads no answer, stops only at a statement the model
+        does not hold (``note_unheld``) and keeps what it bound before, as a
+        codeBlock does."""
         stops = [
             part
             for part in (
-                self._halted_before[self._top[id(statement)]],
+                self._halted_before(statement),
                 *self._halted_within(statement),
                 self._statement_raise(statement),
             )
@@ -1214,12 +908,14 @@ class _CodeReads:
         its value reads a ``None`` no Int holds or, for a ``variable`` target
         (an outcome write carries no #1044 mark), where it is computed from a
         blank item; ``value`` itself when none can happen."""
-        if value is None or old is None or not (self.choices or self._list_none or self._var_none):
+        if value is None or old is None or not (
+            self.choices or self._list_none or self._var_none or self._unheld
+        ):
             return value
         stops = [
             part
             for part in (
-                self._halted_before[self._top[id(statement)]],
+                self._halted_before(statement),
                 *self._halted_within(statement),
                 self._statement_raise(statement),
             )
@@ -1242,6 +938,20 @@ class _CodeReads:
         if tainted:
             value = If(self._builder._disjoin(tainted), self._unknown(), value)
         return value
+
+    def stores_none(self, statement: ast.stmt) -> bool:
+        """Whether the value ``statement`` assigns may be a ``None`` the
+        runtime does not mark unknown: a copy of a skipped item's answer, of
+        an unanswered cell, or of a variable of this block that carries one.
+        No Int stands for it (``None`` is falsy and equals no number), so
+        the version it fills is unverified. A blank answer's ``None`` is
+        marked (#1044), and every leaf reading the variable is then unknown
+        whatever it holds."""
+        value = getattr(statement, "value", None)
+        return value is not None and any(
+            effect in ("copy", "other") and id(node) in self._unmarked and self._within(node, value)
+            for node, effect, _, _ in self._reads.get(id(statement), [])
+        )
 
     def _tainting_blanks(self, statement: ast.stmt) -> list[BoolRef]:
         """The blank choices that make ``statement``'s target unknown at
@@ -1552,18 +1262,34 @@ class StaticBuilder:
         """Initialize StaticBuilder with questionnaire state and build constraints."""
         self.logger = logging.getLogger(__name__)
         self.state = questionnaire_state
-        # Both depend on the questionnaire alone, so they outlive a rebuild
-        # (``_reset_build_state``): author code parsed once (``_parsed``), and
-        # the string model, read once the first build pass knows the items
-        # (``_read_string_model``).
+        # Author code parsed once (``_parsed``): it depends on the
+        # questionnaire alone, so it outlives a rebuild (``_reset_build_state``).
         self._parse_cache: dict[tuple[str, str], ast.AST | None] = {}
-        # Per-node readings (``_memoised``), kept for the builder's lifetime.
-        self._node_memo: dict[tuple[str, int, frozenset[Any] | None], tuple[ast.AST, Any]] = {}
+        # Each condition's judgement against the verified grammar
+        # (``_outside_grammar``), by its text, and the item ids (all, then the
+        # Textarea, Checkbox and Range ones) the judgement needs, and each Checkbox's declared bits
+        # (``_checkbox_masks``); all depend on the questionnaire alone.
+        self._grammar_verdicts: dict[str, str | None] = {}
+        self._grammar_kinds: tuple[Any, ...] | None = None
+        # Each code statement's judgement against the code grammar
+        # (``_code_outside``), by node, kept with the parse cache that pins it.
+        self._code_verdicts: dict[int, tuple[ast.AST, str | None]] = {}
+        self._rebound: frozenset[str] | None = None
+        self._checkbox_mask_cache: dict[str, int] | None = None
         # A chained assignment's read of its first target, per target node
         # (``_read_back``), kept with the parse cache that pins the target.
         self._read_backs: dict[int, tuple[ast.expr, ast.expr]] = {}
         self._runner: Any = None
-        self._string_model: _StringModel | None = None
+        # The items whose answer some code may leave outside the verified
+        # whole-number forms, each with the construct that did
+        # (``_unfollowed_answer_stores``, ``_judge_answer_store``). It only
+        # grows, and a build that adds to it runs again (``_build``), so the
+        # build that stands read every such answer as unverified from its
+        # first statement. ``_outside_stores``: per codeBlock, the items it
+        # may store into where the lowering does not follow.
+        self._outside_stores: dict[str, frozenset[str]] = {}
+        self._aliased_items: frozenset[str] = frozenset()
+        self._unverified_answers: dict[str, str] = self._unfollowed_answer_stores()
         self._reset_build_state()
         self._build()
 
@@ -1605,12 +1331,6 @@ class StaticBuilder:
         self.question_groups: set[str] = set()
         # MatrixQuestion ids, so ``_unlowered_matrix_reads`` walks only when one exists.
         self.matrices: set[str] = set()
-        # Questions a refused ``len(set([...])) == k`` held that may read
-        # ``None`` (#1785), per condition owner, for the coverage gap (#1799).
-        self._distinct_refusals: dict[str, list[str]] = {}
-        # Skippable Questions a refused condition read through a ternary branch
-        # (#1867, ``_skippable_reads``), per condition owner, for the coverage gap.
-        self._ternary_refusals: dict[str, list[str]] = {}
 
         # Range Question ends (#1474). A Range answer is a ``[low, high]``
         # pair, so a Range Question holds two Ints, ``item_{id}@lo`` and
@@ -1640,11 +1360,6 @@ class StaticBuilder:
         # unasked ``None`` the predicate being lowered can see, with their skip
         # choice, and the one choice per item (``_skipped_choice``).
         self._predicate_skipped: dict[str, BoolRef] = {}
-        # #1775: the skip choices each comparison of the precondition being
-        # lowered raises on, and (#184, #1780) the answer-list reads whose
-        # unanswered slot it raises on, for the raises the two-sided lowering
-        # cannot place (``_wrap_unplaced``).
-        self._predicate_raising: dict[int, tuple[list[BoolRef], list[ast.AST]]] = {}
         # #184 / #1780: whether a predicate is being lowered (a QuestionGroup
         # answer lowers only there, ``_group_cells``); the answer-list reads
         # of the predicate that are None-safe on an unanswered slot; the
@@ -1658,12 +1373,15 @@ class StaticBuilder:
         self._skip_choices: dict[str, BoolRef] = {}
         self._skipped_count = 0
         # #2258: the variable versions an assignment that certainly runs made
-        # (``_binds_for_certain``), the variables some code may leave ``None``
-        # (``_none_variables``, computed once), and the per-predicate choices
-        # of a variable read raising (``_variable_raising_reads``).
+        # (``_binds_for_certain``), the variables some code may leave holding
+        # no whole number (``_non_number_variables``, computed once), the
+        # names any code assigns (``_assigned_names``, computed once), and the
+        # per-predicate choices of a variable read raising (``_unbound_reads``).
         self._binding_versions: set[tuple[str, int]] = set()
-        self._none_vars: frozenset[str] | None = None
+        self._non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
+        self._assigned: frozenset[str] | None = None
         self._deleted: frozenset[str] | None = None
+        self._init_bound: frozenset[str] | None = None
         self._variable_raise_count = 0
         self._fresh_skip_choices: dict[str, list[BoolRef]] = {}
         self._code_written: set[str] | None = None
@@ -1722,6 +1440,8 @@ class StaticBuilder:
         # being lowered may have raised where the model cannot tell.
         self._pre_stores: dict[str, dict[int, BoolRef]] = {}
         self._block_unheld = False
+        # Whether the statement being lowered gets no formula (``_lower_code_statements``).
+        self._formula_free = False
         self._place_gates: dict[
             str, tuple[BoolRef, bool, tuple[_ConditionGap, ...]]
         ] = {}
@@ -1731,20 +1451,21 @@ class StaticBuilder:
         self._uncoded_gates: dict[str, BoolRef] = {}
         # Whether the predicate being lowered reads the later state (#2260).
         self._lowering_late = False
+        # Whether the conditions being compiled are an item's own
+        # postconditions read for their truth (``compile_postcondition_truth``).
+        self._lowering_truth = False
         # Per item, what its later state's accumulators may be (``_late_versions``).
         self._late_candidates: dict[str, BoolRef] = {}
         self._late_version_cache: dict[
             str, tuple[dict[str, int], dict[str, ExprRef], dict[_AnswerKey, ExprRef | tuple[ExprRef, ExprRef]]]
         ] = {}
         # Each compile after the build (``_compile_conditions``), keyed by what
-        # it reads: ``(item_id, predicates in order, kind, blank)`` -> ``(formula,
-        # exact, the (index, wide items) of each wide condition, what the
-        # lowering minted fresh with its makers)``.
+        # it reads: ``(item_id, predicates in order, kind, blank, whether a
+        # postcondition's truth)`` -> ``(formula, exact, each condition's gap,
+        # what the lowering minted fresh with its makers)``.
         self._compiled_conditions: dict[
-            tuple[str, tuple[str, ...], str, bool],
-            tuple[
-                BoolRef, bool, tuple[tuple[int, list[str]], ...], tuple[tuple[Any, Callable[[], Any]], ...]
-            ],
+            tuple[str, tuple[str, ...], str, bool, bool],
+            tuple[BoolRef, bool, tuple[_ConditionGap, ...], tuple[tuple[Any, Callable[[], Any]], ...]],
         ] = {}
         # The fresh symbols a cached compile's lowering mints (``_mint``), while
         # one is recording; ``None`` otherwise.
@@ -1757,52 +1478,27 @@ class StaticBuilder:
         self._marks: dict[str, BoolRef] = {}
         # Fresh raise Bools and unknown Ints of codeBlock reads (#1776, ``_CodeReads``).
         self._code_raise_count = 0
-        # Fresh lenient outcomes of condition leaves holding a raise the
-        # two-sided lowering cannot place (#1779, ``_lower_kleene``).
-        self._loose_count = 0
-        # Truths of condition leaves comparing a Textarea's text (#2241,
-        # ``_text_leaf``): one per (item, literal set), and the fresh ones of
-        # a Textarea code writes.
-        self._text_choices: dict[str, dict[frozenset[str | None], BoolRef]] = {}
-        self._text_count = 0
-        # Truths of comparisons of a value the model may not know to be a
-        # number with string literals (#2243, ``_string_choice``): one per
-        # (variable version, literal set), and fresh ones for any other value.
-        self._string_choices: dict[str, dict[frozenset[str], BoolRef]] = {}
-        self._string_count = 0
-        # The names a condition being compiled leaves undecided
-        # (``_note_undecided``, ``_compile_conditions``); the variables some
-        # version of which is unconstrained (``_register_variable_assignment``);
-        # one reading per node (``_memoised``).
-        self._undecided_reads: list[str] | None = None
-        self._free_variables: set[str] = set()
-        # Variables a codeBlock assigned after minting a free value
-        # (``_process_code_block``), and what they are copied into
-        # (``_register_variable_assignment``): a condition reading one is
-        # undecided. ``_code_mints`` counts the free values minted in code.
-        self._undecided_variables: set[str] = set()
-        self._code_mints = 0
-        # #2492: per SSA version (``_ssa_key``), the constructs a codeBlock or
-        # codeInit computed it with that the model does not lower (a loop, an
-        # unpacking, a call such as ``bool()`` or ``len()``, a comprehension
-        # it cannot unroll), or that a version it was computed from carries
-        # (``_register_variable_assignment``). Such a version is a free Int,
-        # sound but unconstrained, so a condition reading it is checked
-        # against no value; ``_unverified_reads`` collects, for the condition
-        # being compiled, the variables it read at such a version
-        # (``_note_unverified``), and the condition's gap names them
-        # (``inexact_condition``). Exactness is untouched: the condition is
-        # exact in every world the model admits, and the free Int only admits
-        # more of them, so every verdict over it stands.
+        # #2492: per SSA version (``_ssa_key``), why it is no verified whole
+        # number: the construct a codeBlock or codeInit computed it with that
+        # the model does not lower (a loop, an unpacking, a call such as
+        # ``bool()`` or ``len()``, text, ``None``), or that a version, an
+        # answer or an ``if`` test it was computed from or under carries
+        # (``_register_variable_assignment``). A version is trusted to be the
+        # whole number the model gives it only when it was written in a form
+        # the lowering holds, over verified versions and answers. No Int
+        # stands for anything else: text is falsy and equals no number, an
+        # ordering on it raises, and ``None`` likewise. So a condition reading
+        # an unverified version or answer is left out of every formula whole
+        # (``_unverified_condition_reads``); ``_unverified_reads`` collects
+        # what the condition being compiled read that way, and its gap names
+        # them (``inexact_condition``).
         self._unverified_versions: dict[str, tuple[str, ...]] = {}
         self._unverified_reads: list[str] | None = None
-        # The one free Int of each answer or matrix cell a store may put text into
-        # (``_unmodelled_read``).
-        self._stored_reads: dict[str, ExprRef] = {}
         # Whether the predicate being compiled failed (``_compile_predicate``).
         self._compile_failed = False
-        # What the last ``_compile_predicate`` left undecided and whether it failed.
-        self._last_compile: tuple[list[str], bool, list[str]] = ([], False, [])
+        # Whether the last ``_compile_predicate`` failed, and the variables it
+        # read at a version the model does not lower.
+        self._last_compile: tuple[bool, list[str]] = (False, [])
 
         # Domain constraints D_i(S_i) - only min/max and enumeration constraints
         # These define the valid value space for each item variable
@@ -2264,8 +1960,7 @@ class StaticBuilder:
             return None
         # A variable may hold the text or a value computed from it, which the
         # model does not tie to the Textarea's answeredness (#1250), so a
-        # predicate reading a variable keeps the None test unlowered. The
-        # text's own reads lower leaf by leaf (``_text_leaf``).
+        # predicate reading a variable keeps the None test unlowered.
         if self._is_textarea(item_id) and self._predicate_reads_variables:
             return None
         answered = self._predicate_answered.get(item_id)
@@ -2506,14 +2201,12 @@ class StaticBuilder:
 
     def block_condition_reads(self) -> dict[tuple[str, str, int], dict[str, list[str]]]:
         """``{(block id, kind, condition_idx): {field: items}}``: for each block
-        condition with a coverage gap, the union over its items of the items
-        each gap names in ``wide_items``, ``skippable_items``,
-        ``ternary_items``, ``undecided_reads`` and ``unverified_reads`` (#1817).
+        condition with a coverage gap, the union over its items of the
+        variables each gap names in ``unverified_reads`` (#1817, #2492).
 
-        The block predicate lowers in each item's own context, where the item's
-        own outcome is answered and another member's may not be, so each item's
-        gap names a different subset. The one finding reported against the
-        block names them all, or the guard it suggests leaves a read unguarded.
+        The block predicate lowers in each item's own context, where the
+        versions it reads may differ, so each item's gap names a different
+        subset. The one finding reported against the block names them all.
         """
         merged: dict[tuple[str, str, int], dict[str, list[str]]] = {}
         for item_id, gaps in self.coverage_gaps.items():
@@ -2523,9 +2216,8 @@ class StaticBuilder:
                 if scope != "block":
                     continue
                 reads = merged.setdefault((owner, gap["kind"], idx), {})
-                for field in ("wide_items", "skippable_items", "ternary_items", "undecided_reads", "unverified_reads"):
-                    names = reads.setdefault(field, [])
-                    names.extend(n for n in gap.get(field) or [] if n not in names)
+                names = reads.setdefault("unverified_reads", [])
+                names.extend(n for n in gap.get("unverified_reads") or [] if n not in names)
         return merged
 
     def _build(self):
@@ -2548,13 +2240,23 @@ class StaticBuilder:
         and the second build can only add edges that order already satisfies
         (a reader now sees a variable its writer set before it). Removing an
         edge would need a cycle, and a graph with cycles keeps file order.
+
+        A build that finds an answer some code leaves unverified
+        (``_judge_answer_store``) read that answer as a number in everything
+        it lowered before the store. So it runs again, in the same order, with
+        the answer unverified from the start; the set only grows, so the
+        builds end, and the last one added nothing.
         """
         with profile_block("z3_static_builder_build"):
+            held = len(self._unverified_answers)
             self._build_internal(None)
             order = self._navigation_build_order()
-            if order is not None:
+            rebuild = order is not None or len(self._unverified_answers) != held
+            while rebuild:
+                held = len(self._unverified_answers)
                 self._reset_build_state()
                 self._build_internal(order)
+                rebuild = len(self._unverified_answers) != held
 
     def _navigation_build_order(self) -> list[str] | None:
         """The item order the second build lowers in, or ``None`` when the file
@@ -2709,11 +2411,6 @@ class StaticBuilder:
         # and before init/pass-2 so ``get_domain_base()`` already reflects the
         # gating when constraints are emitted.
         self._emit_present_gated_domain()
-
-        # The string model reads the code once, with the items pass 1 just
-        # registered (``_is_textarea``); a rebuild keeps it.
-        if self._string_model is None:
-            self._string_model = self._read_string_model()
 
         # Process initialization code
         init_code = self.state.get_code_init()
@@ -3311,6 +3008,7 @@ class StaticBuilder:
                 self._settle_marks(marks, entry)
         finally:
             self._predicate_skipped, self._predicate_blank = {}, outer_blank
+        self._note_outside_stores(context_id, tree)
 
         for item_id in self._stored_outcomes(tree):
             if item_id is not None and self._is_question_group(item_id):
@@ -3390,38 +3088,6 @@ class StaticBuilder:
         # ``@`` cannot occur in an item id, so no item or variable shares the name.
         return And(Bool(f"mark@{label}", self.ctx), upper)
 
-    # Statements whose control flow the codeBlock lowering does not follow: a
-    # variable they assign is widened to a fresh unconstrained version (#1843).
-    _UNFOLLOWED_STATEMENTS = (
-        ast.For,
-        ast.AsyncFor,
-        ast.While,
-        ast.With,
-        ast.AsyncWith,
-        ast.Try,
-        ast.TryStar,
-        ast.Match,
-        ast.FunctionDef,
-        ast.AsyncFunctionDef,
-        ast.ClassDef,
-    )
-
-    # How an author reads each unfollowed statement, for the ``inexact_condition``
-    # warning on a condition reading what it assigns (#2492).
-    _UNFOLLOWED_CONSTRUCTS: dict[type, str] = {
-        ast.For: "a for loop",
-        ast.AsyncFor: "a for loop",
-        ast.While: "a while loop",
-        ast.With: "a with block",
-        ast.AsyncWith: "a with block",
-        ast.Try: "a try block",
-        ast.TryStar: "a try block",
-        ast.Match: "a match statement",
-        ast.FunctionDef: "a function definition",
-        ast.AsyncFunctionDef: "a function definition",
-        ast.ClassDef: "a class definition",
-    }
-
     def _lower_code_assignments(
         self, tree: ast.Module, context_id: str, parent_map: dict, reads: _CodeReads
     ) -> None:
@@ -3430,7 +3096,7 @@ class StaticBuilder:
         (#1843), its value read through ``reads`` (#1776)."""
         outer, self._block_unheld = self._block_unheld, False
         try:
-            self._lower_code_statements(tree.body, None, context_id, parent_map, reads)
+            self._lower_code_statements(tree.body, None, context_id, parent_map, reads, ())
         finally:
             self._block_unheld = outer
 
@@ -3441,46 +3107,50 @@ class StaticBuilder:
         context_id: str,
         parent_map: dict,
         reads: _CodeReads,
+        guards: tuple[str, ...],
     ) -> None:
         """Lower ``statements`` in order under ``path`` (``None``: always run).
+        ``guards`` names why each enclosing ``if`` test that is no verified
+        form is none (``_unverified_test``): what is written under one is
+        unverified with it.
 
         An assignment under a path is ``new == If(path, value, old)``: where the
         path is not taken the variable keeps its version, so an ``if`` / ``else``
         pair needs no join (the ``else`` assignment's ``old`` is the ``if``
         one's, equal to the version before both off its path) and ``if False:``
         changes nothing. A branch test is lowered as the codeBlock reads it
-        (``_code_branch_test``). A loop, ``with``, ``try``, ``match`` or nested
-        definition is not followed: every variable assigned in it gets a fresh
-        unconstrained version (``_widen_code_statement``), wider than the
-        runtime, never a wrong constant."""
+        (``_code_branch_test``).
+
+        The code grammar is judged first (``_code_outside``). A statement
+        outside it gets no formula: every name it may bind takes a fresh
+        unconstrained version named by the construct
+        (``_widen_code_statement``, or the assignment's own target), the
+        items it reaches are unverified (``_unfollowed_answer_stores``),
+        and, unless it only binds a constant to a name, it may raise where
+        the model cannot tell, so nothing after it in the unit certainly ran
+        (``_CodeReads.note_unheld``). An ``if`` is judged by its test, and its
+        branches statement by statement. A statement inside the grammar that
+        reads what no number stands for (``_unheld_read``) gets no formula
+        either, binds unverified versions and may stop its unit."""
         for statement in statements:
             self._widen_walrus_targets(statement, context_id, parent_map)
-            if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.If, ast.Pass)) or (
-                not isinstance(statement, (ast.If, ast.Pass)) and not self._lowers_whole(statement, context_id)
-            ):
-                # A statement the model does not hold whole may raise where it
+            outside = self._code_outside(statement)
+            # No formula stands for a statement outside the grammar, nor for
+            # one inside it that reads what no number stands for.
+            unheld = outside or self._unheld_read(statement, context_id, reads)
+            if unheld is not None and not (outside is not None and self._binds_a_constant(statement)):
+                reads.note_unheld(statement, formula_free=outside is not None)
+                self._block_unheld = True
+            elif not isinstance(statement, (ast.If, ast.Pass)) and not self._lowers_whole(statement, context_id):
+                # A value the model does not hold whole may raise where it
                 # cannot tell (#2259, ``_note_pre_store``).
                 self._block_unheld = True
-            if isinstance(statement, ast.Assign) or (isinstance(statement, ast.AnnAssign) and statement.value is not None):
-                self._lower_code_assign(statement, path, context_id, parent_map, reads)
-            elif isinstance(statement, ast.AugAssign):
-                self._lower_code_aug_assign(statement, path, context_id, parent_map, reads)
-            elif isinstance(statement, ast.If):
-                mints = self._code_mints
-                test = self._code_branch_test(statement, context_id, reads)
+            if isinstance(statement, ast.If):
+                test, unverified = self._code_branch_test(statement, context_id, reads, unheld)
+                inner = guards if unverified is None or unverified in guards else (*guards, unverified)
                 if str(test).startswith("branch@"):
                     # A test that does not lower may raise where the model cannot tell.
                     self._block_unheld = True
-                if self._code_mints > mints:
-                    # A test the block cannot decide (text it does not hold
-                    # exactly): what either branch assigns is undecided
-                    # wherever a condition reads it.
-                    self._undecided_variables.update(
-                        n.id
-                        for branch in (*statement.body, *statement.orelse)
-                        for n in ast.walk(branch)
-                        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-                    )
                 # A test that raises runs neither branch (the block stops,
                 # ``CodeExecutionError``); later statements see it through
                 # ``_CodeReads`` (``_halted_within`` / ``_halted_before``).
@@ -3488,82 +3158,231 @@ class StaticBuilder:
                 ran = [p for p in (path, Not(raised) if raised is not None else None) if p is not None]
                 taken = And(*ran, test) if ran else test
                 skipped = And(*ran, Not(test)) if ran else Not(test)
-                self._lower_code_statements(statement.body, taken, context_id, parent_map, reads)
-                self._lower_code_statements(statement.orelse, skipped, context_id, parent_map, reads)
-            elif isinstance(statement, self._UNFOLLOWED_STATEMENTS):
-                self._widen_code_statement(statement, context_id, parent_map)
+                self._lower_code_statements(statement.body, taken, context_id, parent_map, reads, inner)
+                self._lower_code_statements(statement.orelse, skipped, context_id, parent_map, reads, inner)
+                continue
+            outer, self._formula_free = self._formula_free, unheld is not None
+            try:
+                if isinstance(statement, ast.Assign) or (
+                    isinstance(statement, ast.AnnAssign) and statement.value is not None
+                ):
+                    self._lower_code_assign(statement, path, context_id, parent_map, reads, guards, unheld)
+                elif isinstance(statement, ast.AugAssign):
+                    self._lower_code_aug_assign(statement, path, context_id, parent_map, reads, guards, unheld)
+                elif outside is not None:
+                    self._widen_code_statement(statement, context_id, parent_map, outside)
+            finally:
+                self._formula_free = outer
+
+    def _code_outside(self, statement: ast.stmt) -> str | None:
+        """The first construct of one codeInit or codeBlock statement outside
+        the verified code grammar (``grammar.outside_code_grammar``), named
+        for an author, or ``None``. An ``if`` is judged by its test alone:
+        its branches are statements of their own."""
+        held = self._code_verdicts.get(id(statement))
+        if held is None or held[0] is not statement:
+            items, textareas, checkboxes, ranges, cells = self._grammar_item_kinds()
+            verdict = outside_code_grammar(
+                statement.test if isinstance(statement, ast.If) else statement,
+                items=items,
+                textareas=textareas,
+                checkboxes=checkboxes,
+                ranges=ranges,
+                cells=cells,
+                reserved=_sandbox_names() | _RUNNER_NAMES,
+                rebound=self._rebound_builtins(),
+            )
+            held = self._code_verdicts[id(statement)] = (statement, verdict)
+        return held[1]
+
+    def _rebound_builtins(self) -> frozenset[str]:
+        """The names the sandbox binds that some codeInit or codeBlock binds
+        too, in any form and any scope (``_bound_identifiers``): a call of one
+        is then no call of the built-in. Read off the code once."""
+        if self._rebound is None:
+            bound: set[str] = set()
+            for code in [self.state.get_code_init(), *(item.get("codeBlock") for item in self.state.get_all_items())]:
+                tree = self._parsed(code, "exec") if code else None
+                if tree is not None:
+                    bound |= self._bound_identifiers(tree)
+            self._rebound = frozenset(bound & _sandbox_names())
+        return self._rebound
+
+    @staticmethod
+    def _bound_identifiers(node: ast.AST) -> set[str]:
+        """Every identifier ``node`` binds or declares, in any scope: a name
+        stored into or deleted (a comprehension's variable included), a
+        parameter, a ``match`` capture, an ``except … as`` name, a definition's
+        own name, a ``global`` / ``nonlocal`` name."""
+        names: set[str] = set()
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name) and not isinstance(child.ctx, ast.Load):
+                names.add(child.id)
+            names.update(StaticBuilder._declared_names(child))
+        return names
+
+    @staticmethod
+    def _declared_names(node: ast.AST) -> list[str]:
+        """The identifiers one node names other than as an ``ast.Name``: a
+        parameter, a ``match`` capture, an ``except … as`` name, a
+        definition's own name, a ``global`` / ``nonlocal`` name."""
+        if isinstance(node, ast.arg):
+            return [node.arg]
+        if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+            return [node.name] if node.name else []
+        if isinstance(node, ast.MatchMapping):
+            return [node.rest] if node.rest else []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return [node.name]
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            return list(node.names)
+        return []
+
+    def _outside_code(self, statements: list[ast.stmt]) -> Iterator[tuple[ast.AST, str]]:
+        """``(the part judged, construct)`` of each statement outside the code
+        grammar (``_code_outside``), in order: the statement, or the test of
+        an ``if``, whose branches are walked."""
+        for statement in statements:
+            construct = self._code_outside(statement)
+            if construct is not None:
+                yield (statement.test if isinstance(statement, ast.If) else statement), construct
+            if isinstance(statement, ast.If):
+                yield from self._outside_code(statement.body)
+                yield from self._outside_code(statement.orelse)
+
+    @staticmethod
+    def _binds_a_constant(statement: ast.stmt) -> bool:
+        """Whether ``statement`` only binds a literal to plain names
+        (``v = "a"``, ``v = None``): outside the code grammar or not, it
+        cannot raise."""
+        return (
+            isinstance(statement, ast.Assign)
+            and isinstance(statement.value, ast.Constant)
+            and all(isinstance(target, ast.Name) for target in statement.targets)
+        )
+
+    def _unheld_read(self, statement: ast.stmt, context_id: str, reads: _CodeReads) -> str | None:
+        """Why a statement inside the code grammar reads what no number
+        stands for (in its value, or in its ``if`` or ternary test), named
+        for an author, or ``None``: a variable at a version that is no
+        verified whole number (``_read_constructs``), an answer code leaves
+        unverified, and in codeInit any answer (none is given yet) and a name
+        no assignment that certainly ran has bound (one first bound under an
+        ``if``, or after a statement that may stop). Python may raise on such
+        a read where the model cannot tell, so the statement may stop its
+        unit, gets no formula and binds unverified versions.
+
+        One read is held instead: a ``None`` the block's own model accounts
+        for (``_CodeReads``), of a variable whose only construct is being
+        possibly ``None``. A codeBlock models a name that may be unbound
+        itself (#2258, ``_read_variables``)."""
+        own = statement.test if isinstance(statement, ast.If) else statement
+        init = context_id == "__init__"
+        held = {id(node) for node, _, _, _ in reads._reads.get(id(statement), [])}
+        parents = reads._parents
+        for part in ast.walk(own):
+            owner = outcome_ref_name(part)
+            if owner is not None and isinstance(part.ctx, ast.Load):
+                if init:
+                    return NONE_VALUE
+                if owner in self._unverified_answers:
+                    return self._unverified_answers[owner]
+                continue
+            if not isinstance(part, ast.Name) or part.id in self.item_details:
+                continue
+            parent = parents.get(part)
+            updated = isinstance(parent, ast.AugAssign) and parent.target is part
+            if not (isinstance(part.ctx, ast.Load) or updated):
+                continue
+            if (
+                (isinstance(parent, ast.Attribute) and parent.value is part)
+                or (isinstance(parent, ast.Call) and parent.func is part)
+                or _bound_in_scope(part, parents)
+            ):
+                continue
+            constructs = self._read_constructs(part.id)
+            if constructs and not (id(part) in held and set(constructs) <= {NONE_VALUE}):
+                return constructs[0]
+            if init and not any(
+                (part.id, version) in self._binding_versions for version, _ in self.version_history.get(part.id, [])
+            ):
+                return _MAYBE_UNBOUND
+        return None
 
     def _lowers_whole(self, statement: ast.stmt, context_id: str) -> bool:
         """Whether the model holds an assignment's value whole (#2259): it
-        lowers to a number and carries no text, so no raise it cannot tell
-        hides in it (``_note_pre_store``). A ``None`` literal stores nothing."""
+        lowers to a number, so no raise it cannot tell hides in it
+        (``_note_pre_store``). A ``None`` literal stores nothing."""
         value = getattr(statement, "value", None)
         if value is None or is_none_literal(value):
             return value is not None
-        if self._carries_string(value):
-            return False
-        mints = self._code_mints
         self._predicate_skipped = {}
         try:
             lowered = self._ast_to_z3(value, context_id)
         except Exception:
             lowered = None
-        finally:
-            self._code_mints = mints
         return lowered is not None
 
-    def _code_branch_test(self, statement: ast.If, context_id: str, reads: _CodeReads) -> BoolRef:
-        """An ``if`` test as the codeBlock reads it: lowered with the items'
-        None choices (``_skip_aware_equality``), so ``if q.outcome != 1:`` is
-        taken for everyone who skipped ``q``. A free Bool where it does not
-        lower, or where a read in it may raise or carries a ``None`` the
-        lowering does not hold (``_CodeReads``: ``raise`` / ``other`` /
-        ``flow``): either branch may then be taken, wider than the runtime."""
+    def _code_branch_test(
+        self, statement: ast.If, context_id: str, reads: _CodeReads, outside: str | None
+    ) -> tuple[BoolRef, str | None]:
+        """An ``if`` test as the codeBlock reads it, and why it is no verified
+        form (``outside``, the construct of it outside the code grammar, else
+        ``_unverified_test``; ``None`` when it is one): lowered with the
+        items' None choices (``_skip_aware_equality``), so ``if q.outcome !=
+        1:`` is taken for everyone who skipped ``q``. A free Bool where it is
+        no verified form, or where a read in it may raise or carries a
+        ``None`` the lowering does not hold (``_CodeReads``: ``raise`` /
+        ``other`` / ``flow``): either branch may then be taken, wider than
+        the runtime."""
         unheld = any(
             effect in ("raise", "other", "flow") and reads._within(node, statement.test)
             for node, effect, _, _ in reads._reads.get(id(statement), [])
         )
+        unverified = outside or self._unverified_test(statement.test, context_id, reads, held=not unheld)
         test = None
-        if not unheld:
+        if not unheld and unverified is None:
             self._predicate_skipped = reads.choices
             try:
                 test = self._ast_to_z3_bool(statement.test, context_id)
             finally:
                 self._predicate_skipped = {}
+            if test is None:
+                unverified = _UNHELD_VALUE
         if test is None:
-            if self._text_left_unlowered(statement.test, frozenset()):
-                # A test on text the block cannot decide leaves what it assigns
-                # undecided, and that is said where a condition reads it.
-                self._note_undecided(None)
             self._code_raise_count += 1
             # ``@`` cannot occur in an item id, so no item or variable shares the name.
             test = Bool(f"branch@{context_id}#{self._code_raise_count}", self.ctx)
-        return test
+        return test, unverified
 
-    def _text_left_unlowered(self, node: ast.AST, bound: frozenset[str]) -> bool:
-        """Whether a comparison with text in ``node`` is one the model cannot
-        decide (refused, a Textarea's text, or an operand it does not hold
-        exactly), each read with the names the comprehensions around it bind
-        (``bound``), so a test that does not lower for another reason (a
-        comparison it decides beside a call) mints nothing
-        (``_code_branch_test``)."""
-        if isinstance(node, ast.Compare):
-            found = self._string_comparison(node, bound)
-            if found.kind is _CompareKind.REFUSED or found.how in (_Operand.TEXT, _Operand.UNDECIDED):
-                return True
-            if any(self._text_left_unlowered(part, bound) for part in found.parts):
-                return True
-        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-            inner = set(bound)
-            for generator in node.generators:
-                if self._text_left_unlowered(generator.iter, frozenset(inner)):
-                    return True
-                inner.update(n.id for n in ast.walk(generator.target) if isinstance(n, ast.Name))
-                if any(self._text_left_unlowered(test, frozenset(inner)) for test in generator.ifs):
-                    return True
-            parts = [node.key, node.value] if isinstance(node, ast.DictComp) else [node.elt]
-            return any(self._text_left_unlowered(part, frozenset(inner)) for part in parts)
-        return any(self._text_left_unlowered(child, bound) for child in ast.iter_child_nodes(node))
+    def _unverified_test(self, test: ast.expr, context_id: str, reads: _CodeReads, *, held: bool) -> str | None:
+        """Why a codeBlock ``if`` test inside the code grammar is no verified
+        form, named for an author, or ``None``: it reads an answer or a
+        variable version that is unverified, or does not lower. Which branch ran is then not known, and
+        neither is what the test let through, so everything written under it
+        is unverified (``_lower_code_statements``). A test the caller lowers
+        itself (``held``) is judged on that lowering; one it leaves a free
+        Bool for a raise is lowered here on trial, leaving no version behind."""
+        answer = self._unverified_answer_in(test)
+        if answer is not None:
+            return answer
+        name = self._unverified_name_in(test, reads._parents)
+        if name is not None:
+            return name[1]
+        if held:
+            return None
+        versions, symbols = dict(self.version_map), set(self.z3_vars)
+        try:
+            lowered = self._ast_to_z3_bool(test, context_id)
+        except Exception:
+            lowered = None
+        finally:
+            # A trial lowering seeds no version (an unbound name's version 0).
+            for stale in set(self.version_map) - set(versions):
+                del self.version_map[stale]
+            for stale in set(self.z3_vars) - symbols:
+                del self.z3_vars[stale]
+        return None if lowered is not None else _UNHELD_VALUE
 
     @staticmethod
     def _on_path(path: BoolRef | None, value: ExprRef | None, old: ExprRef) -> ExprRef | None:
@@ -3591,18 +3410,26 @@ class StaticBuilder:
         context_id: str,
         parent_map: dict,
         reads: _CodeReads,
+        guards: tuple[str, ...] = (),
+        outside: str | None = None,
     ) -> None:
         """One ``=`` statement of a codeBlock under ``path`` (an annotated one,
         ``x: int = v``, binds like ``x = v``; its annotation is never
         evaluated): a variable target gets a new SSA version, an
         ``item.outcome`` target a write constraint, and each name an unpacking
-        target binds is widened.
+        target binds is widened. ``outside`` names why the statement
+        gets no formula (the construct of it outside the code grammar,
+        ``_code_outside``, or what it reads, ``_unheld_read``): no value of
+        it is lowered (``_lower_code_value``), and each variable and answer
+        it writes is unverified by that name.
 
         Python evaluates the value once and assigns it to each target left to
         right, so in a chained assignment (``a.outcome = b.outcome = v``) every
         target after the first takes what the first now holds
         (``_read_back``), not ``v`` lowered again over the first's new version."""
         enclosing_deps = self._get_enclosing_if_deps(node, parent_map)
+        if outside is not None:
+            guards = (outside, *(guard for guard in guards if guard != outside))
         reads.mark_ran(node, path)
         targets = node.targets if isinstance(node, ast.Assign) else [node.target]
         value_node = node.value
@@ -3614,16 +3441,14 @@ class StaticBuilder:
             if isinstance(target, ast.Name):
                 var_name = target.id
                 if var_name not in self.item_vars:
-                    rhs_deps = self._extract_dependencies_from_ast(node.value)
+                    # A later target of a chain reads the first one, and is
+                    # unverified with it.
+                    rhs_deps = self._extract_dependencies_from_ast(node.value) | self._extract_dependencies_from_ast(
+                        value_node
+                    )
                     rhs_deps.update(enclosing_deps)
                     old = reads.old_value(var_name)
-                    mints = self._code_mints
-                    value = self._lower_code_value(
-                        value_node, context_id, reads, encoded=self._string_model.encoded(var_name)
-                    )
-                    if self._code_mints > mints:
-                        # Computed from a value the block cannot decide.
-                        self._undecided_variables.add(var_name)
+                    value = self._lower_code_value(value_node, context_id, reads)
                     z3_value = reads.guarded(node, value, old)
                     if path is not None:
                         z3_value = self._on_path(path, z3_value, self._path_old_value(var_name, context_id))
@@ -3633,43 +3458,176 @@ class StaticBuilder:
                         rhs_deps,
                         context_id,
                         binds=self._binds_for_certain(node, path, context_id, reads),
-                        unverified=self._unlowered_value(value_node, value),
-                        keeps_old=path is not None or old is not None,
+                        unverified=outside
+                        or (_UNHELD_VALUE if value is None else None)
+                        or self._unverified_read(value_node, context_id, reads, node),
+                        guards=guards,
+                        none_from=self._none_flows(node, value_node, reads),
+                        # Off its path, or where the block stopped first
+                        # (``_CodeReads.guarded``), the old value stands.
+                        keeps_old=path is not None or reads.stop(node) is not None,
                     )
             elif isinstance(target, ast.Attribute) and target.attr == "outcome":
                 # Handle item.outcome = expr (e.g., q_total.outcome = q1.outcome + q2.outcome)
                 if isinstance(target.value, ast.Name):
+                    self._judge_answer_store(target.value.id, [], value_node, context_id, reads, guards)
                     self._register_outcome_assignment(
                         target.value.id, value_node, enclosing_deps, context_id, reads, node, path
                     )
+                self._note_container_store(target)
             elif isinstance(target, ast.Subscript):
                 # One cell or row of a matrix answer (``m.outcome[0][1] = v``):
                 # the writer depends on what the value and the indices read, as
                 # for a whole-answer store (#2301).
                 item_id, indices = self._outcome_subscript(target)
                 if item_id is not None:
+                    self._judge_answer_store(item_id, indices, value_node, context_id, reads, guards)
                     self._add_code_write_dependencies(
                         context_id, self._cell_store_dependencies(value_node, indices, enclosing_deps)
                     )
                     self._register_cell_assignment(item_id, indices, value_node, context_id, reads, node, path)
+                self._note_container_store(target)
+            elif isinstance(target, ast.Attribute):
+                self._note_container_store(target)
             elif isinstance(target, (ast.Tuple, ast.List)):
                 # Unpacking is not lowered: each name it binds is widened.
                 deps = self._extract_dependencies_from_ast(node.value) | enclosing_deps
                 for name in ast.walk(target):
                     if isinstance(name, ast.Name) and name.id not in self.item_vars:
                         self._register_variable_assignment(
-                            name.id, None, set(deps), context_id, unverified="tuple unpacking"
+                            name.id, None, set(deps), context_id, unverified=outside or TUPLE_UNPACKING
                         )
 
-    def _unlowered_value(self, value_node: ast.AST, value: ExprRef | None) -> str | None:
-        """The construct a codeBlock value did not lower for (#2492,
-        ``_unlowered_construct``), or ``None`` when it lowered, or when it is
-        ``None`` or text: a ``None`` store is read as raising
-        (``_none_variables``) and text is the string model's
-        (``undecided_reads``), each reported its own way."""
-        if value is not None or is_none_literal(value_node) or self._carries_string(value_node):
+    def _unverified_read(
+        self, value_node: ast.AST, context_id: str, reads: _CodeReads, statement: ast.stmt
+    ) -> str | None:
+        """Why a value that lowered is still no verified whole number, or
+        ``None``: it reads an answer code leaves unverified
+        (``_unverified_answers``) or a name no code assigns (a sandbox
+        builtin: ``len * 0``), or it may be a ``None`` the runtime does not
+        mark unknown (``_CodeReads.stores_none``). codeInit runs before any
+        answer, so a value reading one there is ``None``. What it reads of a
+        variable's unverified version the new version inherits by its
+        dependencies (``_register_variable_assignment``)."""
+        answer = self._unverified_answer_in(value_node)
+        if answer is not None:
+            return answer
+        name = self._unverified_name_in(value_node, reads._parents, unassigned_only=True)
+        if name is not None:
+            return name[1]
+        if context_id == "__init__":
+            return NONE_VALUE if outcome_reads(value_node) else None
+        return NONE_VALUE if reads.stores_none(statement) else None
+
+    @staticmethod
+    def _none_flows(statement: ast.stmt, value_node: ast.AST, reads: _CodeReads) -> frozenset[str]:
+        """The variables whose ``None`` leaves a stored value unverified:
+        those it reads as the value itself or a part of it (a copy, a ternary
+        branch, an ``or`` operand, a call argument; ``_CodeReads._effect``),
+        and those it compares for equality or tests for truth, where Python
+        reads the ``None`` (falsy, equal to no number) and the model an Int,
+        unless the block put the ``None`` there itself and the value is a
+        fresh Int under it (``_CodeReads``: ``flow``). An arithmetic or
+        ordering read raises on ``None``: the statement stores nothing
+        there, and a number elsewhere."""
+        held = {id(node) for node, effect, _, _ in reads._reads.get(id(statement), []) if effect == "flow"}
+        names = {
+            part.id
+            for part in ast.walk(value_node)
+            if isinstance(part, ast.Name)
+            and isinstance(part.ctx, ast.Load)
+            and id(part) not in held
+            and reads._effect(part) != "raise"
+        }
+        if isinstance(value_node, ast.Name):
+            # A chained assignment's read of its first target (``_read_back``).
+            names.add(value_node.id)
+        return frozenset(names)
+
+    def _unverified_answer_in(self, node: ast.AST, *, own: str | None = None) -> str | None:
+        """The construct of the first answer ``node`` reads that code leaves
+        unverified (``_unverified_answers``), or ``None``; never ``own``'s."""
+        if not self._unverified_answers:
             return None
-        return self._unlowered_construct(value_node)
+        for part in ast.walk(node):
+            owner = outcome_ref_name(part)
+            if owner is not None and owner != own and owner in self._unverified_answers:
+                return self._unverified_answers[owner]
+        return None
+
+    def _unverified_name_in(
+        self, node: ast.AST, parents: dict[ast.AST, ast.AST], *, unassigned_only: bool = False
+    ) -> tuple[str, str] | None:
+        """``(name, construct)`` of the first variable ``node`` reads at a
+        version that is no verified whole number (``_read_constructs``), or
+        ``None``; with ``unassigned_only``, only a name no code assigns. An
+        item id, the base of an attribute, a called name and a name the
+        expression binds itself (a comprehension's) are no variable reads."""
+        for part in ast.walk(node):
+            if not (isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load)) or part.id in self.item_details:
+                continue
+            parent = parents.get(part)
+            if (isinstance(parent, ast.Attribute) and parent.value is part) or (
+                isinstance(parent, ast.Call) and parent.func is part
+            ):
+                continue
+            if _bound_in_scope(part, parents):
+                continue
+            if unassigned_only:
+                if part.id not in self._assigned_names():
+                    return part.id, _UNASSIGNED_NAME
+                continue
+            constructs = self._read_constructs(part.id)
+            if constructs:
+                return part.id, constructs[0]
+        return None
+
+    def _note_container_store(self, target: ast.expr) -> None:
+        """A store into what a variable holds (``arr[0] = v``, an attribute
+        of an alias): the variable's current version is a container or an
+        object, no whole number."""
+        base: ast.AST = target
+        while isinstance(base, (ast.Subscript, ast.Attribute)):
+            base = base.value
+        if not isinstance(base, ast.Name) or base.id in self.item_details:
+            return
+        version = self.version_map.get(base.id)
+        if version is None:
+            return
+        key = _ssa_key(base.id, version)
+        held = self._unverified_versions.get(key, ())
+        if _CONTAINER_VALUE not in held:
+            self._unverified_versions[key] = (*held, _CONTAINER_VALUE)
+
+    def _judge_answer_store(
+        self,
+        item_id: str,
+        indices: list[ast.expr],
+        value_node: ast.AST,
+        context_id: str,
+        reads: _CodeReads,
+        guards: tuple[str, ...],
+    ) -> None:
+        """Record ``item_id``'s answer as unverified (``_unverified_answers``)
+        unless this store, of a statement inside the code grammar, is one the
+        model holds: by an item's codeBlock, of a value in a verified
+        whole-number form, under verified ``if`` tests only. An answer
+        left unverified by any store is unverified everywhere: the walk may
+        read it at any point after."""
+        if item_id in self._unverified_answers or not self._has_outcome_model(item_id):
+            return
+        construct = guards[0] if guards else None
+        if construct is None and context_id == "__init__":
+            construct = _INIT_STORE
+        if construct is None:
+            if self._lower_code_value(value_node, context_id, reads) is None:
+                construct = _UNHELD_VALUE
+            else:
+                construct = self._unverified_answer_in(value_node)
+            if construct is None and (name := self._unverified_name_in(value_node, reads._parents)) is not None:
+                construct = name[1]
+        if construct is not None:
+            self._unverified_answers[item_id] = construct
 
     def _read_back(self, target: ast.expr) -> ast.expr | None:
         """A read of what assignment target ``target`` holds (a name, an
@@ -3677,8 +3635,7 @@ class StaticBuilder:
         assignment (``_lower_code_assign``); ``None`` for an unpacking target,
         which changes only the names it widens, so the later targets lower the
         value itself (over those widened versions). One per target for
-        the builder's lifetime, so the node readings keyed on it stay valid
-        (``_memoised``)."""
+        the builder's lifetime, so every lowering of a target reads one node."""
         if not isinstance(target, (ast.Name, ast.Attribute, ast.Subscript)):
             return None
         held = self._read_backs.get(id(target))
@@ -3691,10 +3648,20 @@ class StaticBuilder:
         return held[1]
 
     def _lower_code_aug_assign(
-        self, node: ast.AugAssign, path: BoolRef | None, context_id: str, parent_map: dict, reads: _CodeReads
+        self,
+        node: ast.AugAssign,
+        path: BoolRef | None,
+        context_id: str,
+        parent_map: dict,
+        reads: _CodeReads,
+        guards: tuple[str, ...] = (),
+        outside: str | None = None,
     ) -> None:
-        """One augmented assignment (``score += q1.outcome``) under ``path``."""
+        """One augmented assignment (``score += q1.outcome``) under ``path``;
+        ``outside`` as for ``_lower_code_assign``."""
         enclosing_deps = self._get_enclosing_if_deps(node, parent_map)
+        if outside is not None:
+            guards = (outside, *(guard for guard in guards if guard != outside))
         target = node.target
         if isinstance(target, ast.Name):
             var_name = target.id
@@ -3705,28 +3672,32 @@ class StaticBuilder:
                 if var_name in self.version_map:
                     rhs_deps.add(f"var:{var_name}")
                 # Build Z3 value: old_value OP rhs
-                mints = self._code_mints
                 rhs_z3 = self._lower_code_value(node.value, context_id, reads)
-                if self._code_mints > mints:
-                    # Computed from a value the block cannot decide.
-                    self._undecided_variables.add(var_name)
-                if self._carries_string(target) or self._carries_string(node.value):
-                    # ``s += 1`` raises on a string, ``s += "a"`` makes one.
-                    rhs_z3 = None
                 old_z3 = self._get_current_z3_var(var_name)
                 applied = self._apply_aug_op(node.op, old_z3, rhs_z3, node.value)
                 z3_value = reads.guarded(node, applied, old_z3)
                 z3_value = self._on_path(path, z3_value, old_z3)
-                unverified = self._unlowered_value(node.value, rhs_z3)
-                if unverified is None and rhs_z3 is not None and applied is None:
-                    # The value lowered, the operator did not (``**=``, a
-                    # ``//=`` by a variable).
-                    unverified = _UNLOWERED_OPERATORS.get(type(node.op), f"the '{ast.unparse(node)}' update")
-                self._register_variable_assignment(var_name, z3_value, rhs_deps, context_id, unverified=unverified)
+                unverified = (
+                    outside
+                    or (_UNHELD_VALUE if applied is None else None)
+                    or self._unverified_read(node.value, context_id, reads, node)
+                )
+                # ``v += 1`` on a ``None`` raises and leaves it there.
+                self._register_variable_assignment(
+                    var_name,
+                    z3_value,
+                    rhs_deps,
+                    context_id,
+                    unverified=unverified,
+                    guards=guards,
+                    none_from=self._none_flows(node, node.value, reads) | {var_name},
+                )
         elif isinstance(target, ast.Subscript):
             # ``m.outcome[0][1] += v`` reads and writes one cell.
             item_id, indices = self._outcome_subscript(target)
+            self._note_container_store(target)
             if item_id is not None:
+                self._judge_answer_store(item_id, indices, node.value, context_id, reads, guards)
                 deps = self._cell_store_dependencies(node.value, indices, enclosing_deps)
                 deps.add(item_id)
                 self._add_code_write_dependencies(context_id, deps)
@@ -3735,8 +3706,10 @@ class StaticBuilder:
                 )
         elif isinstance(target, ast.Attribute) and target.attr == "outcome":
             # Handle item.outcome += expr
+            self._note_container_store(target)
             if isinstance(target.value, ast.Name):
                 item_id = target.value.id
+                self._judge_answer_store(item_id, [], node.value, context_id, reads, guards)
                 if self._has_outcome_model(item_id):
                     rhs_deps = self._extract_dependencies_from_ast(node.value)
                     rhs_deps.update(enclosing_deps)
@@ -3749,8 +3722,8 @@ class StaticBuilder:
     ) -> None:
         """``q.outcome += v`` as a version of the answer, as ``=`` makes one
         (#2257, ``_version_answer``): a scalar's is its current version with
-        the operator applied, free where it does not lower or may be text
-        (#2048); a Range answer's (list arithmetic on the pair) is free; a
+        the operator applied, free where it does not lower (text, #2048); a
+        Range answer's (list arithmetic on the pair) is free; a
         matrix's is its cells' (``_register_cell_assignment``)."""
         if item_id in self.matrices:
             self._register_cell_assignment(item_id, [], node.value, context_id, reads, node, path, aug_op=node.op)
@@ -3762,9 +3735,7 @@ class StaticBuilder:
         if not self._versions_answer(item_id, context_id):
             return
         value = None
-        if item_id in self.item_vars and not (
-            self._carries_string(node.target) or self._carries_string(node.value)
-        ):
+        if item_id in self.item_vars:
             before = self._answer_value(item_id)
             rhs = self._lower_code_value(node.value, context_id, reads)
             value = reads.guarded(node, self._apply_aug_op(node.op, before, rhs, node.value), before, variable=False)
@@ -3791,11 +3762,13 @@ class StaticBuilder:
                 d for d in deps if not d.startswith("var:") and d != context_id
             )
 
-    def _widen_code_statement(self, statement: ast.stmt, context_id: str, parent_map: dict) -> None:
-        """Every variable ``statement`` may assign (an assignment, augmented
-        assignment or loop target anywhere in it) gets one fresh unconstrained
-        version, in place of what it computes (#1843); an outcome it writes
-        keeps only its dependency edges."""
+    def _widen_code_statement(self, statement: ast.stmt, context_id: str, parent_map: dict, construct: str) -> None:
+        """Every variable ``statement``, one outside the code grammar by
+        ``construct``, may bind (an assignment, augmented assignment or loop
+        target anywhere in it, a ``match`` capture, an ``except ... as`` name)
+        gets one fresh unconstrained version named by the construct, in place
+        of what it computes (#1843); an outcome it writes keeps only its
+        dependency edges."""
         widened: dict[str, set[str]] = {}
         for node in ast.walk(statement):
             if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
@@ -3823,19 +3796,25 @@ class StaticBuilder:
                         widened.setdefault(name.id, set()).update(widened_deps)
         for name in self._bound_names(statement):
             widened.setdefault(name, set())
-        construct = self._UNFOLLOWED_CONSTRUCTS.get(type(statement), f"a {type(statement).__name__} statement")
         for var_name, deps in widened.items():
             if var_name not in self.item_vars:
                 self._register_variable_assignment(var_name, None, deps, context_id, unverified=construct)
 
     @staticmethod
     def _bound_names(node: ast.AST) -> set[str]:
-        """Every name ``node`` may bind: a store-context name (any target,
-        ``with … as``, a walrus, a comprehension target), an ``except … as``
-        name, a ``match`` capture, and a nested definition's own name."""
+        """Every name ``node`` may bind where it runs: a store-context name
+        (any target, ``with … as``, a walrus), an ``except … as`` name, a
+        ``match`` capture, and a nested definition's own name. A
+        comprehension's variable is its own scope's and binds nothing."""
+        local = {
+            id(name)
+            for child in ast.walk(node)
+            if isinstance(child, ast.comprehension)
+            for name in ast.walk(child.target)
+        }
         names: set[str] = set()
         for child in ast.walk(node):
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store) and id(child) not in local:
                 names.add(child.id)
             elif isinstance(child, ast.ExceptHandler) and child.name:
                 names.add(child.name)
@@ -3866,27 +3845,36 @@ class StaticBuilder:
             if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name)
         }
         for name in sorted(names - set(self.item_vars)):
-            self._register_variable_assignment(
-                name, None, set(), context_id, unverified="an assignment expression (:=)"
-            )
+            self._register_variable_assignment(name, None, set(), context_id, unverified=WALRUS)
 
-    def _lower_code_value(
-        self, node: ast.AST, context_id: str, reads: _CodeReads, *, encoded: bool = False
-    ) -> ExprRef | None:
+    def _lower_code_value(self, node: ast.AST, context_id: str, reads: _CodeReads) -> ExprRef | None:
         """Lower one codeBlock value with the None choices of the items it
         reads (#1776): ``==`` / ``!=`` / ``in`` / truth tests see ``None``
-        under them (``_skip_aware_equality``, ``_skipped_operand``). For a
-        variable that may hold text (``encoded``) the value is encoded
-        (``_encode``); any other target takes no value built from text."""
+        under them (``_skip_aware_equality``, ``_skipped_operand``). Text has
+        no Int, so a value holding a string literal does not lower, and nor
+        does one reading an item itself rather than its answer
+        (``_reads_a_bare_item``)."""
+        if self._formula_free or self._reads_a_bare_item(node):
+            return None
         self._predicate_skipped = reads.choices
         try:
-            if encoded:
-                return self._encode(node, context_id)
-            if self._carries_string(node):
-                return None
             return self._ast_to_z3(node, context_id)
         finally:
             self._predicate_skipped = {}
+
+    def _reads_a_bare_item(self, node: ast.AST) -> bool:
+        """Whether ``node`` reads an item id other than as the base of an
+        attribute (``x = q`` rather than ``x = q.outcome``): the runtime value
+        is the item's proxy object, no number, and Python raises on ordering
+        or arithmetic with it, so a codeBlock value reading one does not lower."""
+        bases = {id(sub.value) for sub in ast.walk(node) if isinstance(sub, ast.Attribute)}
+        return any(
+            isinstance(sub, ast.Name)
+            and isinstance(sub.ctx, ast.Load)
+            and sub.id in self.item_details
+            and id(sub) not in bases
+            for sub in ast.walk(node)
+        )
 
     def _binds_for_certain(
         self, statement: ast.stmt, path: BoolRef | None, context_id: str, reads: _CodeReads
@@ -3896,19 +3884,13 @@ class StaticBuilder:
         an ungated plain item's codeBlock, that no modelled raise stops and
         that, in a codeBlock, no statement the model does not hold whole
         precedes or is (``_block_unheld``: it may raise where the model cannot
-        tell). codeInit models no raise and runs before any answer, so there
-        it binds for certain only when every top-level statement up to it is
-        a plain assignment reading no answer, call, subscript or attribute."""
+        tell). In codeInit every statement that may stop it is told to the
+        raise model (``_CodeReads.note_unheld``), so a top-level statement
+        none stops binds for certain."""
         if path is not None or reads.stop(statement) is not None:
             return False
         if context_id == "__init__":
-            body = getattr(self._parsed(self.state.get_code_init() or "", "exec"), "body", [])
-            index = next((i for i, top in enumerate(body) if top is statement), None)
-            return index is not None and all(
-                isinstance(top, (ast.Assign, ast.AnnAssign, ast.AugAssign))
-                and not any(isinstance(n, (ast.Call, ast.Subscript, ast.Attribute)) for n in ast.walk(top))
-                for top in body[: index + 1]
-            )
+            return True
         return not self._block_unheld and self._plain_writer(context_id) and is_true(self._writer_ran(context_id))
 
     def _register_variable_assignment(
@@ -3920,12 +3902,16 @@ class StaticBuilder:
         *,
         binds: bool = False,
         unverified: str | None = None,
+        guards: tuple[str, ...] = (),
+        none_from: Collection[str] | None = None,
         keeps_old: bool = False,
     ):
         """Register an SSA variable assignment with dependencies and Z3
         constraint; ``binds`` when it certainly runs once its block is reached
-        (``_binds_for_certain``); ``unverified`` names the construct the model
-        did not lower when the value is left free for one (#2492).
+        (``_binds_for_certain``); ``unverified`` names why the value is no
+        verified whole number (the construct the model did not lower, #2492,
+        or what it read, ``_unverified_read``), and ``guards`` why an
+        enclosing ``if`` test is none (``_unverified_test``).
 
         The new version carries that construct, and every construct of the
         versions its value reads (its ``var:`` dependencies, the target's own
@@ -3935,10 +3921,18 @@ class StaticBuilder:
         version before this write where the write is not reached (under an
         ``if``, or where an earlier read raises), so it carries that
         version's constructs too: ``if k > 9: v = 0`` after ``v = bool(k)``
-        still leaves ``v`` free off the branch."""
+        still leaves ``v`` unverified off the branch. ``none_from`` names
+        the variables whose ``None`` the value may hand on (``_none_flows``;
+        every one when not given): being possibly ``None`` is inherited from
+        those alone, since any other read of a ``None`` raises or answers a
+        truth value, and the new version is a number either way."""
         before_version = self.version_map.get(var_name)
         constructs: list[str] = [unverified] if unverified else []
-        if keeps_old and before_version is not None:
+        constructs.extend(guard for guard in guards if guard not in constructs)
+        # A codeBlock that may not run at all (its item gated, drawn or
+        # answered by code first) leaves the old value too.
+        runs = context_id == "__init__" or (self._plain_writer(context_id) and is_true(self._writer_ran(context_id)))
+        if (keeps_old or not runs) and before_version is not None:
             constructs.extend(
                 c for c in self._unverified_versions.get(_ssa_key(var_name, before_version), ()) if c not in constructs
             )
@@ -3949,6 +3943,8 @@ class StaticBuilder:
             version = before_version if name == var_name else self.version_map.get(name)
             if version is not None:
                 inherited = self._unverified_versions.get(_ssa_key(name, version), ())
+                if none_from is not None and name not in none_from:
+                    inherited = tuple(c for c in inherited if c != NONE_VALUE)
                 constructs.extend(c for c in inherited if c not in constructs)
         new_version = self._get_next_version(var_name)
         if binds:
@@ -3973,13 +3969,6 @@ class StaticBuilder:
 
         # Track definition source
         self.variable_definitions[(var_name, new_version)] = context_id
-        # A version with no value, or one a Roster / capped-Group writer
-        # leaves free below, holds anything (``_lower_string_compare``).
-        if z3_value is None or (context_id != "__init__" and not self._plain_writer(context_id)):
-            self._free_variables.add(var_name)
-        # A value computed from an undecided variable is undecided too.
-        if any(dep.startswith("var:") and dep[4:] in self._undecided_variables for dep in deps):
-            self._undecided_variables.add(var_name)
 
         # Variable depends on the item that defines it
         # (if defined in an item's codeBlock, not in __init__)
@@ -4031,8 +4020,8 @@ class StaticBuilder:
         The dependency edges count for any modelled target. A write
         ``_versions_answer`` versions is a new version of the answer
         (``_version_answer``, #2257): a scalar's holds the value, a Range
-        Question's both ends when the RHS is a two-element list/tuple literal
-        whose elements lower, a non-Range matrix's each cell it reaches
+        Question's is free (``_register_range_outcome_assignment``), a non-Range
+        matrix's holds each cell it reaches
         (``_register_cell_assignment``). Any other write is equated with the
         submitted answer where an item's codeBlock makes it. Any other write
         to a Range item (another RHS shape, a Range matrix or QuestionGroup
@@ -4062,15 +4051,9 @@ class StaticBuilder:
         if item_id not in self.item_vars:
             return
         target = self._answer_value(item_id)
-        # A value that may be text does not lower (``_lower_code_value``):
-        # the answer is then ``text_stored``, and each read of it is its free
-        # Int (``_unmodelled_read``).
+        # A value that does not lower (text, a call) leaves the version free
+        # (``_version_answer``).
         lowered = self._lower_code_value(value_node, context_id, reads)
-        if is_none_literal(value_node):
-            # ``q.outcome = None`` is the None model's, not a value: the
-            # version keeps the Int it had, read through the item's skip and
-            # blank choices.
-            lowered = target
         z3_value = reads.guarded(statement, lowered, target, variable=False)
         if self._versions_answer(item_id, context_id):
             self._version_answer(item_id, z3_value, context_id, path, store=(statement, reads, value_node))
@@ -4176,7 +4159,10 @@ class StaticBuilder:
         where the block ran, on its branch path, past every raise before and
         in the statement (``_CodeReads.stop``), and the value is no ``None``
         (a ``None`` changes nothing). Exact for a plain writer and a value that
-        cannot be ``None``, when the block stores into the item once: the
+        cannot be ``None``, into an answer no code leaves unverified
+        (``_unverified_answers``: what it holds before the store is not
+        known, and a store of the same value answers nothing), when the block
+        stores into the item once: the
         runtime judges the outcome the block leaves, so a later store (``=
         None``, the baseline back) can undo an earlier one
         (``_stores_once``). Anywhere else a free Bool the run bounds. One per
@@ -4191,8 +4177,9 @@ class StaticBuilder:
         if (
             value_node is None
             or self._block_unheld
+            or item_id in self._unverified_answers
             or not self._plain_writer(context_id)
-            or self._may_be_none(value_node, set(self._none_variables()))
+            or self._value_kind(value_node, *self._non_number_variables()) != _NUMBER
             or self._init_stores_into(item_id)
             or not self._stores_once(context_id, item_id)
         ):
@@ -4311,9 +4298,7 @@ class StaticBuilder:
             # A ``None`` store empties the cell: a free version (see above).
             value = None if node is None or is_none_literal(node) else self._lower_code_value(node, context_id, reads)
             if aug_op is not None and isinstance(statement, ast.AugAssign):
-                # ``+=`` on a cell that may hold text raises or makes text (#2048).
-                carries = self._carries_string(statement.target)
-                value = None if value is None or carries else self._apply_aug_op(aug_op, before, value, node)
+                value = None if value is None else self._apply_aug_op(aug_op, before, value, node)
             value = reads.guarded(statement, value, before, variable=False)
             self._version_answer(
                 (item_id, cell), value, context_id, path, store=(statement, reads, None if aug_op else node)
@@ -4391,40 +4376,12 @@ class StaticBuilder:
         statement: ast.stmt,
         path: BoolRef | None = None,
     ) -> None:
-        """Equate a Range Question's ends with a ``[a, b]`` literal write, or
-        record the write as a coverage gap when the model cannot hold it.
-
-        Under the same gate as the scalar path: a codeBlock of an item with no
-        outcome model (codeInit included) contributes no constraint.
-        """
-        ends: list[ExprRef | None] = []
-        versioned = item_id in self.item_pairs and self._versions_answer(item_id, context_id)
-        if (
-            item_id in self.item_pairs
-            and isinstance(value_node, (ast.List, ast.Tuple))
-            and len(value_node.elts) == 2
-        ):
-            lo, hi = self._answer_value(item_id)
-            ends = [
-                reads.guarded(statement, self._lower_code_value(elt, context_id, reads), old, variable=False)
-                for elt, old in ((value_node.elts[0], lo), (value_node.elts[1], hi))
-            ]
-        if versioned:
-            # A write the model cannot hold still makes a version (free),
-            # besides its coverage gap below.
-            self._version_answer(
-                item_id, (ends[0], ends[1]) if len(ends) == 2 else None, context_id, path,
-                store=(statement, reads, value_node),
-            )
-            if len(ends) == 2 and all(end is not None for end in ends):
-                return
-        elif len(ends) == 2 and all(end is not None for end in ends):
-            if self._item_code(context_id):
-                lo, hi = self.item_pairs[item_id]
-                sentinel = self._code_ran(context_id, path)
-                self.codeblock_constraints.append(Implies(sentinel, lo == ends[0]))
-                self.codeblock_constraints.append(Implies(sentinel, hi == ends[1]))
-            return
+        """A store into a Range answer, which is outside the code grammar
+        (the runtime refuses a pair that is no list or is out of order): where
+        the answer is versioned the store makes a free version of the pair,
+        and it is recorded as a coverage gap naming the Range item."""
+        if item_id in self.item_pairs and self._versions_answer(item_id, context_id):
+            self._version_answer(item_id, None, context_id, path, store=(statement, reads, value_node))
         self._record_range_write(item_id, context_id)
 
     def _record_range_write(self, item_id: str, context_id: str) -> None:
@@ -4446,8 +4403,8 @@ class StaticBuilder:
     ) -> ExprRef | None:
         """Apply augmented assignment operator to Z3 expressions, under the
         same rule as ``_ast_to_z3``: ``//=`` and ``%=`` only by a positive
-        literal, ``/=`` never (#1767) and ``&=`` only by a literal (#2037); the
-        caller refuses text (``_carries_string``, #2048)."""
+        literal, ``/=`` never (#1767) and ``&=`` only by a literal (#2037); text
+        has no Int, so an operand holding it never lowers (#2048)."""
         if left is None or right is None:
             return None
         if isinstance(op, ast.Add):
@@ -4493,7 +4450,6 @@ class StaticBuilder:
         """Get current Z3 variable for a given variable name."""
         if var_name in self.item_vars:
             return self.item_vars[var_name]
-        self._note_unverified(var_name)
         if var_name in self._open_reads:
             return self._open_reads[var_name]
 
@@ -4509,9 +4465,14 @@ class StaticBuilder:
         return z3_var
 
     def _read_constructs(self, var_name: str) -> tuple[str, ...]:
-        """The unlowered constructs (#2492) of the version of ``var_name`` a
-        read sees now: any version's for an open read (``_runtime_versions``:
-        it may be any of them), else the current one's."""
+        """Why the version of variable ``var_name`` a read sees now is no
+        verified whole number (#2492, ``_unverified_versions``), empty when it
+        is one: any version's constructs for an open read
+        (``_runtime_versions``: it may be any of them), else the current
+        one's. A name no code assigns holds no number at all: a sandbox
+        builtin is a function (``len * 0`` is no 0), any other raises."""
+        if var_name not in self._assigned_names():
+            return (_UNASSIGNED_NAME,)
         if var_name in self._open_reads:
             found: list[str] = []
             for version, _ in self.version_history.get(var_name, []):
@@ -4520,93 +4481,237 @@ class StaticBuilder:
         version = self.version_map.get(var_name)
         return () if version is None else self._unverified_versions.get(_ssa_key(var_name, version), ())
 
-    def _note_unverified(self, var_name: str) -> None:
-        """Record ``var_name`` as read unverified by the condition being
-        compiled (``_compile_predicate``) when the version it reads was
-        computed in a form the model does not lower (#2492). A codeBlock
-        reads none here (``_unverified_reads`` is ``None`` then): what it
-        computes from such a version carries the construct on instead
-        (``_register_variable_assignment``)."""
-        if self._unverified_reads is None or var_name in self._unverified_reads:
-            return
-        if self._read_constructs(var_name):
-            self._unverified_reads.append(var_name)
+    def _assigned_names(self) -> frozenset[str]:
+        """Every name some codeInit or codeBlock binds
+        (``_all_bound_code_names``), read once."""
+        if self._assigned is None:
+            self._assigned = frozenset(self._all_bound_code_names())
+        return self._assigned
 
-    def unverified_constructs(self, var_name: str) -> list[str]:
-        """Every construct the model does not lower that computed some
-        version of ``var_name`` (#2492), in the order first met, for the
-        ``inexact_condition`` message: ``["bool()"]``, ``["a while loop"]``."""
+    def _unverified_condition_reads(self, tree: ast.AST, context: str, *, own_submitted: bool) -> list[str]:
+        """What a condition reads that is no verified whole number, named for
+        its ``inexact_condition`` warning: each variable at an unverified
+        version (``_read_constructs``) and each answer code leaves unverified
+        (``_unverified_answers``, as ``X.outcome``). Such a condition is left
+        out of every formula whole (``_lower_predicate``): text, ``None``, a
+        list or an item behaves like no integer, so no Int and no Bool stands
+        in for the read.
+
+        ``own_submitted``: the condition is one of ``context``'s own
+        postconditions, which the runtime checks on the answer as submitted,
+        a number of its domain, before any codeBlock stores into it. Its gate
+        runs before that and reads whatever code left there."""
+        parents = self._build_parent_map(tree)
+        own = context if own_submitted else None
         found: list[str] = []
-        for version, _ in self.version_history.get(var_name, []):
-            found.extend(c for c in self._unverified_versions.get(_ssa_key(var_name, version), ()) if c not in found)
-        return found
-
-    @staticmethod
-    def _unlowered_construct(node: ast.AST) -> str:
-        """The construct that keeps a codeBlock value from lowering, named for
-        an author (#2492): the outermost comprehension (``a comprehension``,
-        only one over ``range(...)`` of literals unrolls) or call the value
-        lowering does not hold (``bool()``, ``len()``, ``min()``,
-        ``math.floor()``), found
-        breadth first, or an operator it does not hold (``**``, a ``//`` by a
-        variable), else a generic phrase. ``sum`` / ``int`` /
-        ``abs`` lower when their arguments do, so the cause is inside them."""
-        for sub in ast.walk(node):
-            if isinstance(sub, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
-                return "a comprehension"
-            if isinstance(sub, ast.Call):
-                if not (isinstance(sub.func, ast.Name) and sub.func.id in _LOWERED_VALUE_CALLS):
-                    return f"{ast.unparse(sub.func)}()"
-            if isinstance(sub, ast.BinOp) and type(sub.op) in _UNLOWERED_OPERATORS:
-                return _UNLOWERED_OPERATORS[type(sub.op)]
-            if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.FloorDiv, ast.Mod)):
-                right = sub.right
-                if not (isinstance(right, ast.Constant) and type(right.value) is int and right.value > 0):
-                    return f"'{'//' if isinstance(sub.op, ast.FloorDiv) else '%'}' by a value other than a positive whole literal"
-        return "an expression the static model does not hold"
-
-    def _unsupported_node_kinds(self, tree: ast.AST) -> list[str]:
-        """Return AST node-type names of nodes the static translator can't lower.
-
-        Empty list means "the predicate body is fully within the supported
-        subset" — used as the silent-drop guard so we only WARN when the
-        predicate clearly intended a real constraint (some Call / ListComp /
-        GeneratorExp / Subscript was present, or a None test the author can
-        make provable by moving it first, #1250: ``Is``).
-
-        ``Is`` is reported only for a test on an item ``_answerable`` that
-        ``none_guarded_outcomes`` rejected, because that is the one a rewrite
-        clears; a None test on a variable or on a list or pair item was never
-        modelled, and a warning there could not be cleared.
-
-        A use of a string the lowering refuses is ``Str`` (``_string_refusal``).
-        A division Z3 reads differently from Python is reported by its operator
-        (``Div``, ``FloorDiv``, ``Mod``; ``_z3_division_agrees``). No variable
-        can hold a fraction: the loader refuses every construct that makes one
-        (#1813).
-        """
-        unsupported: list[str] = []
-        guarded = none_guarded_outcomes(tree)
-        # A comprehension's own names hold its iteration values, numbers.
-        local = self._collect_bound_names(tree)
-        for node in ast.walk(tree):
-            if isinstance(node, (ast.Call, ast.ListComp, ast.GeneratorExp, ast.Subscript)):
-                kind_name = type(node).__name__
-            elif self._string_refusal(node, local):
-                kind_name = "Str"
-            elif isinstance(node, ast.BinOp) and not _z3_division_agrees(node.op, node.right):
-                kind_name = type(node.op).__name__
-            elif (
-                (found := none_test_of(node)) is not None
-                and found[0] not in guarded
-                and self._answerable(found[0])
-            ):
-                kind_name = "Is"
+        for part in ast.walk(tree):
+            owner = outcome_ref_name(part)
+            if owner is not None:
+                name = f"{owner}.outcome" if owner != own and owner in self._unverified_answers else None
+            elif isinstance(part, ast.Name) and isinstance(part.ctx, ast.Load) and part.id not in self.item_details:
+                parent = parents.get(part)
+                if (
+                    (isinstance(parent, ast.Attribute) and parent.value is part)
+                    or (isinstance(parent, ast.Call) and parent.func is part)
+                    or _bound_in_scope(part, parents)
+                ):
+                    continue
+                name = part.id if self._read_constructs(part.id) else None
             else:
                 continue
-            if kind_name not in unsupported:
-                unsupported.append(kind_name)
-        return unsupported
+            if name is not None and name not in found:
+                found.append(name)
+        return found
+
+    def unverified_constructs(self, name: str) -> list[str]:
+        """Why ``name`` (a variable, or an answer as ``X.outcome``) is no
+        verified whole number, in the order first met, for the
+        ``inexact_condition`` message: every construct the model does not
+        lower that computed some version of the variable (#2492:
+        ``["bool()"]``, ``["a while loop"]``, ``["a text value"]``), or the
+        one that left the answer unverified."""
+        owner, _, attribute = name.partition(".")
+        if attribute == "outcome" and owner in self._unverified_answers:
+            return [self._unverified_answers[owner]]
+        found: list[str] = []
+        for version, _ in self.version_history.get(name, []):
+            found.extend(c for c in self._unverified_versions.get(_ssa_key(name, version), ()) if c not in found)
+        if not found and name not in self._assigned_names():
+            found.append(_UNASSIGNED_NAME)
+        return found
+
+    def _unfollowed_answer_stores(self) -> dict[str, str]:
+        """The items whose answer some code may change in a way no answer
+        version holds, each with the construct named, read off codeInit and
+        every codeBlock before the build:
+
+        - an item a statement outside the code grammar (``_outside_code``)
+          reaches other than by reading one whole number of its answer
+          (``_items_reached``): stored into, read bare (``a = q``, where
+          the value is the item itself, which a store through the alias
+          writes), a row or the whole list of its answer read (a mutable
+          object), a method called on it, its id rebound;
+        - any store into its answer by codeInit, whose value is the baseline
+          the walk reads until the item is asked, held by no version
+          (``_versions_answer``).
+
+        A statement outside the grammar may also answer an item before the
+        walk asks it, which no pre-store of the lowering records
+        (``_note_pre_store``): ``_outside_stores`` keeps, per codeBlock, the
+        items it may store into this way (``_note_outside_stores``): those
+        its own statements reach, and, where one of them calls anything or
+        stores through something other than an item id, every item some
+        statement reaches (``_aliased_items``: an alias made anywhere may be
+        written there, and only such a statement can make one)."""
+        items = self._grammar_item_kinds()[0]
+        found: dict[str, str] = {}
+        direct: dict[str, set[str]] = {}
+        through_alias: set[str] = set()
+        aliased: set[str] = set()
+        contexts = ["__init__"] + [item.get("id") or "" for item in self.state.get_all_items()]
+        codes = [self.state.get_code_init() or ""] + [item.get("codeBlock") or "" for item in self.state.get_all_items()]
+        for context, code in zip(contexts, codes, strict=True):
+            tree = self._parsed(code, "exec") if code else None
+            if tree is None:
+                continue
+            parents = self._build_parent_map(tree)
+            for part, construct in self._outside_code(tree.body):
+                reached = self._items_reached(part, parents)
+                for item_id in sorted(reached):
+                    found.setdefault(item_id, construct)
+                aliased |= reached
+                direct.setdefault(context, set()).update(reached)
+                if self._may_store_through_an_alias(part):
+                    through_alias.add(context)
+            if context == "__init__":
+                for item_id in self._stored_outcomes(tree):
+                    if item_id in items:
+                        found.setdefault(item_id, _INIT_STORE)
+        for context in through_alias:
+            direct.setdefault(context, set()).update(aliased)
+        self._aliased_items = frozenset(aliased)
+        # codeInit's value is the baseline: it answers nothing (``_init_stores_into``).
+        self._outside_stores = {
+            context: frozenset(stored) for context, stored in direct.items() if context != "__init__"
+        }
+        return found
+
+    def _items_reached(self, part: ast.AST, parents: dict[ast.AST, ast.AST]) -> set[str]:
+        """The items ``part`` (a statement outside the code grammar, or such
+        an ``if`` test) names in any form (a name in any context, a parameter
+        or its default value, a ``match`` capture, an ``except … as`` or
+        definition name, ``_declared_names``) other than to read one whole
+        number of their answer: ``X.outcome`` loaded, under as many literal indices as reach
+        one answer of X, then ``.low`` / ``.high`` for a Range. Any other
+        use may change the answer where no version holds it (a store, a
+        method, an alias of the item or of a list it holds). A
+        comprehension's own variable is no item, whatever its name."""
+        items, _, _, ranges, cells = self._grammar_item_kinds()
+        reached: set[str] = set()
+        for node in ast.walk(part):
+            reached.update(name for name in self._declared_names(node) if name in items)
+            if (
+                not isinstance(node, ast.Name)
+                or node.id not in items
+                or _bound_in_scope(node, parents, functions=False)
+            ):
+                continue
+            read = parents.get(node)
+            whole = (
+                isinstance(read, ast.Attribute)
+                and read.value is node
+                and read.attr == "outcome"
+                and isinstance(read.ctx, ast.Load)
+            )
+            for _ in range(cells.get(node.id, 0) if whole else 0):
+                holder = parents.get(read)
+                whole = (
+                    isinstance(holder, ast.Subscript)
+                    and holder.value is read
+                    and isinstance(holder.ctx, ast.Load)
+                    and _whole_literal(holder.slice)
+                )
+                if not whole:
+                    break
+                read = holder
+            if whole and node.id in ranges:
+                holder = parents.get(read)
+                whole = (
+                    isinstance(holder, ast.Attribute)
+                    and holder.value is read
+                    and holder.attr in _RANGE_ENDS
+                    and isinstance(holder.ctx, ast.Load)
+                )
+            if not whole:
+                reached.add(node.id)
+        return reached
+
+    def _may_store_through_an_alias(self, part: ast.AST) -> bool:
+        """Whether ``part`` (as for ``_items_reached``) calls anything, or
+        stores into an attribute or a subscript of something other than an
+        item id: either may write the answer of an item an alias holds."""
+        items = self._grammar_item_kinds()[0]
+        for node in ast.walk(part):
+            if isinstance(node, ast.Call):
+                return True
+            if isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load):
+                base: ast.AST = node
+                while isinstance(base, (ast.Attribute, ast.Subscript)):
+                    base = base.value
+                if not (isinstance(base, ast.Name) and base.id in items):
+                    return True
+        return False
+
+    def _note_outside_stores(self, context_id: str, tree: ast.Module) -> None:
+        """A store of ``context_id``'s codeBlock the lowering does not follow
+        (``_outside_stores``) may answer an item before the walk asks it, as
+        a store it lowers does (#2259, ``_note_pre_store``): when it happened
+        is not known, so each such item gets a free Bool the run bounds, and
+        is never claimed to be asked on every walk."""
+        for item_id in sorted(self._outside_stores.get(context_id, ())):
+            if item_id == context_id or item_id in self._submission_versions:
+                continue
+            self._code_raise_count += 1
+            # ``@`` cannot occur in an item id, so no item or variable shares the name.
+            stored = Bool(f"stored@{item_id}#{self._code_raise_count}", self.ctx)
+            if self._plain_writer(context_id):
+                self._answer_constraints.append(Implies(stored, self._code_ran(context_id, None)))
+            self._pre_stores.setdefault(item_id, {})[id(tree)] = stored
+
+    def _unsupported_node_kinds(self, tree: ast.AST) -> list[str]:
+        """The node kinds that explain why a condition inside the verified
+        grammar did not lower: ``Subscript`` when it reads a cell.
+
+        Empty means no kind explains it, and the caller records a gap only
+        when another reader names a cause (a Range, QuestionGroup or matrix
+        read). The grammar (``_outside_grammar``) has already left out
+        calls, comprehensions, a ``//`` / ``%`` Z3 reads differently from
+        Python and every None test on an answer the lowering cannot place, so
+        a cell read is the one form left whose lowering depends on the model
+        (a cell None test where the matrix or group holds no unanswered
+        choice, a scoped or code-written list).
+        """
+        return ["Subscript"] if any(isinstance(node, ast.Subscript) for node in ast.walk(tree)) else []
+
+    def _record_unlowered(self, item_id: str, kind: str, condition_idx: int, predicate: str) -> None:
+        """Record the coverage gap of a condition inside the verified grammar
+        that did not lower, named by its cause: a cell read
+        (``_unsupported_node_kinds``), or a Range, QuestionGroup or matrix
+        read the model does not hold (a bare ``q.outcome >= 3`` on a Range
+        carries no Subscript), and otherwise ``UNMODELLED_FORM``, so no
+        condition the grammar admits is ever left out silently. A condition
+        outside the grammar, or one ``unsafe_code`` reports, is reported
+        there instead."""
+        tree = self._parsed(predicate, "eval")
+        if tree is None or self._outside_grammar(predicate, tree) is not None or self._reported_unsafe(predicate):
+            return
+        unsupported = self._unsupported_node_kinds(tree.body)
+        range_items = self._unlowered_range_reads(tree.body)
+        group_items = self._unlowered_group_reads(tree.body)
+        matrix_items = self._unlowered_matrix_reads(tree.body)
+        if not (unsupported or range_items or group_items or matrix_items):
+            unsupported = [UNMODELLED_FORM]
+        self._record_coverage_gap(item_id, kind, condition_idx, unsupported, range_items, group_items, matrix_items)
 
     def _record_coverage_gap(
         self,
@@ -4617,12 +4722,8 @@ class StaticBuilder:
         range_items: list[str] | None = None,
         group_items: list[str] | None = None,
         matrix_items: list[str] | None = None,
-        skippable_items: list[str] | None = None,
-        wide_items: list[str] | None = None,
-        ternary_items: list[str] | None = None,
-        undecided_reads: list[str] | None = None,
         unverified_reads: list[str] | None = None,
-        matrix_set_items: list[str] | None = None,
+        outside_grammar: str | None = None,
     ) -> None:
         """Record a coverage gap (R13) and emit a one-shot WARNING (R7).
 
@@ -4635,21 +4736,13 @@ class StaticBuilder:
         the Range cause. ``group_items`` likewise names the QuestionGroups it
         read, or a codeBlock wrote, in a form the model does not hold (#184),
         ``matrix_items`` the MatrixQuestions it read other than cell by
-        cell (#1781), ``matrix_set_items`` those of them it read only as
-        cells that may be unanswered put into a set (#2449), and ``skippable_items`` the Questions a refused
-        ``len(set([...])) == k`` holds that may read ``None`` (#1799), and
-        ``ternary_items`` the skippable Questions it read through a ternary
-        branch (#1867).
-        ``wide_items`` marks a condition that DID lower, but wider than it is:
-        the items whose raise on ``None`` the lowering could not place (#1775),
-        so the classifier withholds the verdicts only a narrower formula proves
-        (#1815). ``undecided_reads`` names the variables and items a condition
-        that did lower compares with a string through a free Bool
-        (``_string_choice``): what it decides about them is not proven.
+        cell (#1781).
         ``unverified_reads`` names the variables a condition read at a version
-        a codeBlock computed in a form the model does not lower (#2492,
-        ``unverified_constructs`` says which): a free Int, so no contradiction
-        through them is found.
+        that is no verified whole number, and the answers (as ``X.outcome``)
+        code leaves unverified (#2492, ``unverified_constructs`` says why):
+        the condition is left out whole. ``outside_grammar`` names the construct of a
+        condition outside the verified grammar (``_outside_grammar``), left
+        out whole without being lowered.
         """
         gaps = self.coverage_gaps.setdefault(item_id, [])
         # Deduplicate by (kind, condition_idx) — same condition shouldn't log twice.
@@ -4667,45 +4760,18 @@ class StaticBuilder:
             gap["group_items"] = list(group_items)
         if matrix_items:
             gap["matrix_items"] = list(matrix_items)
-        if matrix_set_items:
-            gap["matrix_set_items"] = list(matrix_set_items)
-        if skippable_items:
-            gap["skippable_items"] = list(skippable_items)
-        if ternary_items:
-            gap["ternary_items"] = list(ternary_items)
-        if wide_items:
-            gap["wide_items"] = list(wide_items)
-        if undecided_reads:
-            gap["undecided_reads"] = list(undecided_reads)
         if unverified_reads:
             gap["unverified_reads"] = list(unverified_reads)
+        if outside_grammar:
+            gap["outside_grammar"] = outside_grammar
         gaps.append(gap)
-        if unverified_reads and not wide_items and not undecided_reads:
+        if unverified_reads:
             self.logger.warning(
                 "static validator read %s in %s on %s #%d at a value code computes in a form it does not lower",
                 unverified_reads,
                 kind,
                 item_id,
                 condition_idx,
-            )
-            return
-        if undecided_reads and not wide_items:
-            self.logger.warning(
-                "static validator left a comparison of %s with a string undecided in %s on %s #%d",
-                undecided_reads,
-                kind,
-                item_id,
-                condition_idx,
-            )
-            return
-        if wide_items:
-            self.logger.warning(
-                "static validator lowered %s on %s #%d wider than it is: a raise on None of %s "
-                "is not placed, so only NEVER / INFEASIBLE are proven",
-                kind,
-                item_id,
-                condition_idx,
-                wide_items,
             )
             return
         self.logger.warning(
@@ -4748,6 +4814,17 @@ class StaticBuilder:
             | set(self.version_history.keys())
             | self._all_bound_code_names()
             | _safe_eval_names()
+        )
+
+    def _is_undefined_name(self, name: str) -> bool:
+        """Whether a condition's read of ``name`` is what the
+        ``undefined_name`` finding reports: no item, no name any code binds,
+        nothing the sandbox exposes (``_known_name_set``)."""
+        return (
+            "." not in name
+            and name not in self.item_details
+            and name not in self._assigned_names()
+            and name not in _safe_eval_names()
         )
 
     def _all_bound_code_names(self, include_init: bool = True) -> set[str]:
@@ -4803,7 +4880,8 @@ class StaticBuilder:
 
         Covers the leaking binders: assignment / augmented-assignment / annotated
         targets, ``for`` / ``async for`` targets (statement loops, not
-        comprehensions), ``with ... as`` / ``except ... as``, statement-level
+        comprehensions), ``with ... as`` / ``except ... as``, a ``match``
+        capture, statement-level
         walrus, ``import`` / ``from … import`` aliases, and ``def`` / ``async
         def`` / ``class`` names. Nested function/lambda *bodies* are not
         descended into — a name bound only inside a nested def does not leak to
@@ -4847,6 +4925,14 @@ class StaticBuilder:
                 elif isinstance(child, ast.ExceptHandler):
                     if child.name:
                         leaking.add(child.name)
+                    _walk_stmt(child)
+                elif isinstance(child, (ast.MatchAs, ast.MatchStar)):
+                    if child.name:
+                        leaking.add(child.name)
+                    _walk_stmt(child)
+                elif isinstance(child, ast.MatchMapping):
+                    if child.rest:
+                        leaking.add(child.rest)
                     _walk_stmt(child)
                 elif isinstance(child, (ast.Import, ast.ImportFrom)):
                     for alias in child.names:
@@ -4947,14 +5033,14 @@ class StaticBuilder:
         """Record one ``textarea_in_predicate`` gap under ``owner_id`` and WARN once.
 
         A Textarea item has a string outcome for which no Z3 integer variable is
-        created. In a condition a leaf comparing the text with literals lowers
-        on its own (``_text_leaf``, #2241): decided where no text satisfies it,
-        else free, and the rest of the condition still lowers. Any other read
-        of the text (a call, an ordering, a method) does not lower
-        (``_ast_to_z3``), so the condition is left out whole; a call there is
-        also a ``skipped_condition`` on another item's condition (the build pass
-        records no gap for a Textarea's own conditions). What a codeBlock
-        computes from the text is unconstrained. Deduplicated by
+        created. In a condition a leaf comparing the answer with whole numbers
+        is decided, since no text equals a number (``_text_leaf``, #2241). A
+        comparison of the text with text is outside the verified grammar and
+        reported as a skipped condition alone (``_scan_predicate`` records no
+        second finding for it). Any other read of the text (an ordering,
+        arithmetic) does not lower (``_ast_to_z3``), so the condition is left
+        out whole. What a codeBlock computes from the text is unconstrained.
+        Deduplicated by
         ``(item_name, condition_kind)`` so a Textarea outcome referenced several
         times in one location yields a single finding. WARNING, not error — a
         stored file that already does this must still save.
@@ -5089,10 +5175,13 @@ class StaticBuilder:
         self._count_census_reads(tree)
         # A None test reads answeredness, which is modelled (#1250), not the text.
         none_tested = {id(operand) for operand in none_test_operands(tree)}
+        # A condition outside the verified grammar (a text comparison among
+        # them) is reported once, as a skipped condition naming the construct.
+        outside = self._outside_grammar(predicate, tree) is not None
         for node in ast.walk(tree):
             # A Textarea outcome reference has no verified Z3 model — flag it
             # (WARNING) regardless of the Name-Load census/undefined-name path.
-            textarea = self._is_textarea_outcome_ref(node)
+            textarea = None if outside else self._is_textarea_outcome_ref(node)
             if textarea is not None and id(node) not in none_tested:
                 self._record_textarea_in_predicate(owner_id, textarea, condition_kind)
             if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
@@ -5512,37 +5601,28 @@ class StaticBuilder:
                 if dep != item_id:  # Exclude self-reference
                     self.dependency_graph[item_id].add(dep)
 
-            # Drop refusals a re-lowering outside the build left behind.
-            self._distinct_refusals.pop(item_id, None)
-            self._ternary_refusals.pop(item_id, None)
-            constraint, _ = self._lower_predicate(tree.body, item_id, kind)
-            skippable_items = self._distinct_refusals.pop(item_id, [])
-            ternary_items = self._ternary_refusals.pop(item_id, [])
+            item_deps = {d for d in all_deps if not d.startswith("var:")}
 
-            # R7/R13: surface silent drops on constraint-bearing predicates.
-            # A Range read the model cannot represent is a gap even when it
-            # carries no Subscript / Call node (a bare ``q.outcome >= 3``).
-            if constraint is None:
-                unsupported = self._unsupported_node_kinds(tree.body)
-                range_items = self._unlowered_range_reads(tree.body)
-                group_items = self._unlowered_group_reads(tree.body)
-                matrix_items = self._unlowered_matrix_reads(tree.body)
-                if unsupported or range_items or group_items or matrix_items or skippable_items or ternary_items:
-                    self._record_coverage_gap(
-                        item_id,
-                        kind,
-                        condition_idx,
-                        unsupported,
-                        range_items,
-                        group_items,
-                        matrix_items,
-                        skippable_items,
-                        ternary_items=ternary_items,
-                        matrix_set_items=self._matrix_set_reads(tree.body, matrix_items),
-                    )
+            # A condition outside the verified grammar is left out whole, with
+            # the construct named; it never reaches the lowering. One the
+            # sandbox refuses never runs: ``unsafe_code`` alone reports it.
+            construct = self._outside_grammar(predicate, tree)
+            if construct is not None:
+                if not self._reported_unsafe(predicate):
+                    self._record_coverage_gap(item_id, kind, condition_idx, [construct], outside_grammar=construct)
+                return None, item_deps
+
+            constraint = self._lower_predicate(tree.body, item_id, kind)
+
+            # A condition left out for an unverified read is reported where its
+            # exactness is decided, on the versions the walk gives it
+            # (``_compile_conditions``).
+            if constraint is None and not self._unverified_condition_reads(
+                tree.body, item_id, own_submitted=kind == "postcondition"
+            ):
+                self._record_unlowered(item_id, kind, condition_idx, predicate)
 
             # Return only item dependencies for backward compatibility
-            item_deps = {d for d in all_deps if not d.startswith("var:")}
             return constraint, item_deps
         except Exception as e:
             self.logger.error(f"Error building {kind} constraint for {item_id}: {type(e).__name__}")
@@ -5813,10 +5893,8 @@ class StaticBuilder:
     def _unlowered_group_reads(self, tree: ast.AST) -> list[str]:
         """QuestionGroups a condition reads in a form the model does not hold
         (#184): the whole list as a value (``qg.outcome == 1``; a None test is
-        modelled), a set of answers (an unanswered slot is a ``None`` member),
-        an answer passed through a ternary branch, any read of a group inside a
-        Roster or capped Group or written by a codeBlock, and a read with other
-        than one index. A bare read carries no Subscript or Call node, so
+        modelled), any read of a group inside a Roster or capped Group or
+        written by a codeBlock, and a read with other than one index. A bare read carries no Subscript or Call node, so
         without this name the dropped condition would record no gap at all."""
         found: list[str] = []
         if not self.question_groups:
@@ -5827,18 +5905,9 @@ class StaticBuilder:
             item_id = outcome_ref_name(node)
             if item_id is None or not self._is_question_group(item_id) or item_id in found:
                 continue
-            top, depth = self._subscript_top(node, parents)
-            in_set = self._in_set(top, parents)
+            _, depth = self._subscript_top(node, parents)
             bare = depth == 0 and id(node) not in none_operands
-            through_ternary = depth == 1 and self._slot_through_ternary(top, parents)
-            if (
-                self._is_scoped(item_id)
-                or item_id in self._code_written_items()
-                or in_set
-                or bare
-                or depth > 1
-                or (through_ternary and not self._is_range_item(item_id))
-            ):
+            if self._is_scoped(item_id) or item_id in self._code_written_items() or bare or depth > 1:
                 found.append(item_id)
         return found
 
@@ -5846,14 +5915,10 @@ class StaticBuilder:
         """MatrixQuestions a condition reads other than one cell at a time
         (#1781): the whole answer as a value (``m.outcome == 1``,
         ``if m.outcome:``; a None test is not a value read) and a whole row
-        (``m.outcome[0] == 1``, ``set(m.outcome[0])``). The model holds a
-        matrix as one variable per cell and nothing for the list or a row, and
-        a bare read carries no Subscript or Call node, so without this name the
-        dropped condition would record no gap at all. Where a cell may be
-        ``None`` (``_matrix_has_choices``), a cell read through a ternary
-        branch or into a set is named too: ``None`` flows on untouched, and a
-        set counts it as a member (``_answer_list_reads``,
-        ``_try_distinct_pattern``). A Range matrix is named by
+        (``m.outcome[0] == 1``). The model holds a matrix as one variable per
+        cell and nothing for the list or a row, and a bare read carries no
+        Subscript or Call node, so without this name the dropped condition
+        would record no gap at all. A Range matrix is named by
         ``_unlowered_range_reads`` instead."""
         found: list[str] = []
         if not self.matrices:
@@ -5869,41 +5934,10 @@ class StaticBuilder:
                 or self._is_range_item(item_id)
             ):
                 continue
-            top, depth = self._subscript_top(node, parents)
-            nullable_cell = (
-                depth == 2
-                and self._cell_may_be_unanswered(item_id, self._answer_read(top)[1])
-                and (self._slot_through_ternary(top, parents) or self._in_set(top, parents))
-            )
-            if nullable_cell or (depth != 2 and not (depth == 0 and id(node) in none_operands)):
+            _, depth = self._subscript_top(node, parents)
+            if depth != 2 and not (depth == 0 and id(node) in none_operands):
                 found.append(item_id)
         return found
-
-    def _matrix_set_reads(self, tree: ast.AST, matrix_items: list[str]) -> list[str]:
-        """Of ``matrix_items`` (``_unlowered_matrix_reads``), those named only
-        because a cell that may be unanswered is read into ``set(...)``
-        (``len(set([...])) == k``, #2449): the condition reads cells, not the
-        whole answer or a row, and the cause is the ``None`` member a set
-        holds. The warning then names that cause and a verified rewrite
-        instead of the whole-or-row message."""
-        if not matrix_items:
-            return []
-        parents = self._build_parent_map(tree)
-        none_operands = {id(operand) for operand in none_test_operands(tree)}
-        in_set: set[str] = set()
-        other: set[str] = set()
-        for node in ast.walk(tree):
-            item_id = outcome_ref_name(node)
-            if item_id not in matrix_items:
-                continue
-            top, depth = self._subscript_top(node, parents)
-            if depth == 0 and id(node) in none_operands:
-                continue
-            if depth == 2 and self._in_set(top, parents) and not self._slot_through_ternary(top, parents):
-                in_set.add(item_id)
-            elif depth != 2 or self._slot_through_ternary(top, parents):
-                other.add(item_id)
-        return [item_id for item_id in matrix_items if item_id in in_set and item_id not in other]
 
     @staticmethod
     def _subscript_top(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> tuple[ast.AST, int]:
@@ -5913,21 +5947,6 @@ class StaticBuilder:
         while isinstance(parents.get(top), ast.Subscript) and parents[top].value is top:
             top, depth = parents[top], depth + 1
         return top, depth
-
-    @classmethod
-    def _in_set(cls, node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
-        """Whether ``node`` is (inside) an argument of ``set(...)``."""
-        return any(
-            isinstance(holder, ast.Call) and _is_call_to(holder, ("set",))
-            for holder in cls._ancestors(node, parents)
-        )
-
-    @staticmethod
-    def _ancestors(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> list[ast.AST]:
-        chain: list[ast.AST] = []
-        while (node := parents.get(node)) is not None:
-            chain.append(node)
-        return chain
 
     def _try_distinct_pattern(
         self, node: ast.Compare, context: str, local_bindings: dict[str, int]
@@ -6002,13 +6021,6 @@ class StaticBuilder:
         if skippable:
             # A skipped Question is a ``None`` member of the set too (#1785):
             # ``[None, 1, 2, 3]`` has four distinct members over three labels.
-            # Recorded so the gap names them (#1799), only after the shape
-            # checks above and only when every one takes a None guard that
-            # lowers (``_answerable``: not a Roster / capped-Group member), so
-            # the suggested guard does prove this check.
-            if all(self._answerable(read) for read in skippable):
-                named = self._distinct_refusals.setdefault(context, [])
-                named.extend(read for read in skippable if read not in named)
             return None
         if len(xs) <= 1:
             return BoolVal(True, self.ctx)
@@ -6021,13 +6033,10 @@ class StaticBuilder:
 
         ``len(...)`` is intentionally NOT lowered here — its only meaningful
         shape inside a Z3 expression is part of the ``len(set(...)) == k``
-        Distinct pattern, which is matched at the Compare-node level. None
-        lowers over a value that may hold a string (``_carries_string``):
-        ``int("a")`` raises and ``sum`` of strings too.
+        Distinct pattern, which is matched at the Compare-node level. Text has
+        no Int, so a call over a string literal does not lower.
         """
         if not isinstance(node.func, ast.Name):
-            return None
-        if self._string_refusal(node, local_bindings):
             return None
         fname = node.func.id
 
@@ -6215,15 +6224,12 @@ class StaticBuilder:
                 return IntVal(1 if node.value else 0, self.ctx)
             elif isinstance(node.value, int):
                 return IntVal(node.value, self.ctx)
-            # A string has no Int of its own: a comparison with one lowers in
-            # ``_lower_string_compare``, an assignment of one in ``_encode``.
+            # A string has no Int: what reads one does not lower.
 
         elif isinstance(node, ast.Name):
             # Comprehension loop variables shadow everything else.
             if node.id in local_bindings:
                 return IntVal(local_bindings[node.id], self.ctx)
-            if node.id in self._undecided_variables:
-                self._note_undecided(node.id)
             return self._get_current_z3_var(node.id)
 
         elif isinstance(node, ast.Attribute):
@@ -6234,14 +6240,9 @@ class StaticBuilder:
                 if item_id in self.item_vars:
                     # The version current here (#2257): the submitted Int, or
                     # the last code-written one (``_answer_value``).
-                    answer = self._answer_value(item_id)
-                    if self._string_model.text_stored(item_id):
-                        # Keyed by the Int read now, which a Roster iteration
-                        # or capped-Group presence swaps in (``item_vars``).
-                        return self._unmodelled_read(item_id, answer)
-                    return answer
+                    return self._answer_value(item_id)
                 # Free text has no Int (``textarea_in_predicate``): a
-                # condition leaf comparing it with literals lowers in
+                # condition leaf comparing it with whole numbers is decided in
                 # ``_text_leaf`` (#2241), any other read leaves the condition
                 # unlowered, and in a codeBlock what it computes is
                 # unconstrained (#2003).
@@ -6258,18 +6259,11 @@ class StaticBuilder:
             #                       scalar lowering; only fold-context unrolling
             #                       handles row-slice reads — see _unroll_list_arg)
             # arr[i] for non-matrix arr → None (no Python list semantics in Z3)
-            cell = self._lower_subscript(node, context, local_bindings)
-            root = _answer_root(node)
-            path = self._string_model.read_path(node, local_bindings)
-            if cell is not None and root is not None and self._string_model.text_stored(root, path):
-                return self._unmodelled_read(root, cell)
-            return cell
+            return self._lower_subscript(node, context, local_bindings)
 
         elif isinstance(node, ast.BinOp):
-            if self._string_refusal(node, local_bindings):
-                # ``"a" - 1`` raises and ``"a" * 2`` is a string (#2048), so
-                # arithmetic over what may hold one has no Int.
-                return None
+            # ``"a" - 1`` raises and ``"a" * 2`` is a string (#2048): an
+            # operand holding text has no Int, so neither has the result.
             left = self._ast_to_z3(node.left, context, local_bindings)
             right = self._ast_to_z3(node.right, context, local_bindings)
             if left is not None and right is not None:
@@ -6289,9 +6283,7 @@ class StaticBuilder:
                     return self._lower_bit_and(node, left, right)
 
         elif isinstance(node, ast.UnaryOp):
-            operand = None if self._string_refusal(node, local_bindings) else self._ast_to_z3(
-                node.operand, context, local_bindings
-            )
+            operand = self._ast_to_z3(node.operand, context, local_bindings)
             if operand is not None:
                 if isinstance(node.op, ast.USub):
                     return -operand
@@ -6299,11 +6291,8 @@ class StaticBuilder:
                     return operand
 
         elif isinstance(node, ast.IfExp):
-            # Ternary operator: a if condition else b. A branch carrying text
-            # has no Int beside a number's (``_encode`` lowers it for a
-            # variable that may hold text); the test is a truth test.
-            if self._string_refusal(node, local_bindings):
-                return None
+            # Ternary operator: a if condition else b; the test is a truth
+            # test. A branch holding text has no Int, so neither has the whole.
             test = self._ast_to_z3_bool(node.test, context, local_bindings)
             body = self._ast_to_z3(node.body, context, local_bindings)
             orelse = self._ast_to_z3(node.orelse, context, local_bindings)
@@ -6322,18 +6311,52 @@ class StaticBuilder:
 
         return None
 
-    @staticmethod
-    def _lower_bit_and(node: ast.BinOp, left: ExprRef, right: ExprRef) -> ExprRef | None:
+    def _lower_bit_and(self, node: ast.BinOp, left: ExprRef, right: ExprRef) -> ExprRef | None:
         """``x & K`` (``_masked``) when either operand is a non-negative integer
         literal ``K``, so the Checkbox mask idiom (``q.outcome & 32 > 0``) is
-        exact. Any other ``&`` does not lower: two variables, or a negative
-        mask, which parses as a unary minus rather than a literal (it would
-        have infinitely many set bits)."""
-        if (mask := _int_literal(node.right)) is not None:
+        exact; and ``a.outcome & b.outcome`` between two Checkbox answers
+        (``_checkbox_overlap``). Any other ``&`` does not lower: other
+        variables, or a negative mask, which parses as a unary minus rather
+        than a literal (it would have infinitely many set bits)."""
+        if (mask := _int_literal(node.right)) is not None and mask >= 0:
             return _masked(left, mask)
-        if (mask := _int_literal(node.left)) is not None:
+        if (mask := _int_literal(node.left)) is not None and mask >= 0:
             return _masked(right, mask)
-        return None
+        return self._checkbox_overlap(node, left, right)
+
+    def _checkbox_overlap(self, node: ast.BinOp, left: ExprRef, right: ExprRef) -> ExprRef | None:
+        """``a.outcome & b.outcome`` for two Checkbox answers: the options
+        ticked in both, as the sum over the bits ``j`` both Checkboxes declare
+        of ``2**j`` where each answer sets bit ``j``. A Checkbox's domain
+        (``_domain_constraint_builders``) keeps every bit it does not declare
+        clear, so no other bit can be set in both and the sum is exact. A
+        Checkbox some code writes may hold any number, so the ``&`` with it does
+        not lower."""
+        owners = (outcome_ref_name(node.left), outcome_ref_name(node.right))
+        masks = [self._checkbox_masks().get(owner) if owner is not None else None for owner in owners]
+        if None in masks or any(owner in self._code_written_items() for owner in owners):
+            return None
+        shared = masks[0] & masks[1]  # type: ignore[operator]
+        weights = [1 << j for j in range(shared.bit_length()) if shared >> j & 1]
+        if not weights:
+            return IntVal(0, self.ctx)
+        return Sum(
+            [If(And(_masked(left, w) != 0, _masked(right, w) != 0), IntVal(w, self.ctx), IntVal(0, self.ctx)) for w in weights]
+        )
+
+    def _checkbox_masks(self) -> dict[str, int]:
+        """Each Checkbox item's declared bits (``controls.checkbox_mask``), read once."""
+        if self._checkbox_mask_cache is None:
+            # Imported here: ``askalot_qml.core`` imports the engine, which
+            # imports this module.
+            from askalot_qml.core.controls import checkbox_mask
+
+            self._checkbox_mask_cache = {
+                item.get("id"): checkbox_mask(item.get("input") or {})
+                for item in self.state.get_all_items()
+                if (item.get("input") or {}).get("control") == "Checkbox"
+            }
+        return self._checkbox_mask_cache
 
     def _ast_to_z3_bool(
         self, node: ast.AST, context: str, local_bindings: dict[str, int] | None = None
@@ -6345,8 +6368,6 @@ class StaticBuilder:
         """
         if local_bindings is None:
             local_bindings = {}
-        if isinstance(node, ast.Compare) and id(node) in self._predicate_raising:
-            return self._raise_on_skip(node, context, local_bindings)
         if isinstance(node, ast.Compare):
             # Pattern-match the ranking-distinctness shape BEFORE general
             # comparison handling, so the LHS ``len(set([…]))`` doesn't fall
@@ -6355,11 +6376,10 @@ class StaticBuilder:
             if distinct is not None:
                 return distinct
             none_test = self._lower_none_test(node)
+            if none_test is None:
+                none_test = self._lower_slot_none_test(node, local_bindings)
             if none_test is not None:
                 return none_test
-            found = self._string_comparison(node, local_bindings)
-            if found.kind is not _CompareKind.NONE:
-                return self._lower_string_compare(found, context, local_bindings)
 
             # Support chained comparisons: a < b < c → (a < b) and (b < c)
             if len(node.ops) != len(node.comparators):
@@ -6385,9 +6405,7 @@ class StaticBuilder:
                 if rhs is None:
                     return None
                 if isinstance(op, (ast.Eq, ast.NotEq)):
-                    equal = self._equality(lhs, lhs_node, rhs, comp, local_bindings)
-                    if equal is None:
-                        return None
+                    equal = self._skip_aware_equality(lhs == rhs, lhs_node, comp, local_bindings)
                     clauses.append(equal if isinstance(op, ast.Eq) else Not(equal))
                 elif isinstance(op, ast.Lt):
                     clauses.append(lhs < rhs)
@@ -6438,33 +6456,17 @@ class StaticBuilder:
         if expr is not None:
             if isinstance(expr, BoolRef):
                 return expr
-            # Non-zero is true; a skipped item's None is false (#1769); so is
-            # the empty string, the one falsy string.
+            # Non-zero is true; a skipped item's None is false (#1769).
             truthy = expr != 0
-            if self._is_encoded(node, local_bindings):
-                truthy = And(truthy, expr != IntVal(self._string_model.text_value(""), self.ctx))
             skipped = self._skipped_operand(node, local_bindings)
             return truthy if skipped is None else And(Not(skipped), truthy)
 
         return None
 
-    def _read_string_model(self) -> _StringModel:
-        """The questionnaire's string model, or, when reading its code fails,
-        the degraded one (logged; every comparison with text is then
-        undecided and reported, never dropped)."""
-        try:
-            return _StringModel(self)
-        except Exception as error:
-            self.logger.error(
-                "string model could not be read (%s): comparisons with text are left undecided",
-                type(error).__name__,
-            )
-            return _StringModel(self, degraded=True)
-
     def _parsed(self, source: str, mode: str) -> ast.AST | None:
         """``source`` parsed once per builder, so every reading of one unit
-        meets the same nodes (``_memoised``); ``None`` when it does not parse
-        (``unsafe_code`` reports that)."""
+        meets the same nodes; ``None`` when it does not parse (``unsafe_code``
+        reports that)."""
         key = (source, mode)
         if key not in self._parse_cache:
             try:
@@ -6472,6 +6474,41 @@ class StaticBuilder:
             except SyntaxError:
                 self._parse_cache[key] = None
         return self._parse_cache[key]
+
+    def _outside_grammar(self, predicate: str, tree: ast.AST) -> str | None:
+        """The first construct of ``predicate`` (parsed as ``tree``) outside
+        the verified condition grammar (``grammar.outside_grammar``), or
+        ``None``. A condition outside it is never lowered: it is left out of
+        every formula whole and reported as a skipped condition naming the
+        construct (``_build_condition_constraint``)."""
+        if predicate not in self._grammar_verdicts:
+            items, textareas, checkboxes, ranges, _ = self._grammar_item_kinds()
+            self._grammar_verdicts[predicate] = outside_grammar(
+                tree, items=items, textareas=textareas, checkboxes=checkboxes, ranges=ranges
+            )
+        return self._grammar_verdicts[predicate]
+
+    def _grammar_item_kinds(
+        self,
+    ) -> tuple[frozenset[str], frozenset[str], frozenset[str], frozenset[str], dict[str, int]]:
+        """What the grammars are given of the questionnaire's items: every
+        id, the Textarea, Checkbox and Range ones, and for each item whose
+        answer is a list how many indices reach one answer of it (a
+        QuestionGroup's 1, a MatrixQuestion's 2). Read off the questionnaire
+        alone, once."""
+        if self._grammar_kinds is None:
+            entries = [item for item in self.state.get_all_items() if item.get("id")]
+            controls = {item["id"]: (item.get("input") or {}).get("control") for item in entries}
+            depths = {"QuestionGroup": 1, "MatrixQuestion": 2}
+            self._grammar_kinds = (
+                frozenset(controls),
+                *(
+                    frozenset(i for i, c in controls.items() if c == control)
+                    for control in ("Textarea", "Checkbox", "Range")
+                ),
+                {item["id"]: depths[item.get("kind")] for item in entries if item.get("kind") in depths},
+            )
+        return self._grammar_kinds
 
     def _reported_unsafe(self, predicate: str) -> bool:
         """Whether ``unsafe_code`` reports ``predicate`` (it does not parse,
@@ -6485,155 +6522,6 @@ class StaticBuilder:
             self._runner = PythonRunner()
         return bool(self._runner.validate_expr(predicate))
 
-    def _code_trees(self) -> list[ast.AST]:
-        """Every unit of author code, parsed (``_parsed``): codeInit, each
-        codeBlock, each ``iterateOver`` and each condition."""
-        sources: list[tuple[str, str]] = [(self.state.get_code_init() or "", "exec")]
-        for owner in [*self.state.get_all_items(), *self.state.get_blocks()]:
-            sources.append((owner.get("codeBlock") or "", "exec"))
-            sources.append((owner.get("iterateOver") or "", "eval"))
-            for kind in ("precondition", "postcondition"):
-                sources.extend((condition.get("predicate") or "", "eval") for condition in owner.get(kind) or [])
-        trees = (self._parsed(source, mode) for source, mode in sources if source)
-        return [tree for tree in trees if tree is not None]
-
-    def _memoised(self, tag: str, node: ast.AST, local_bindings: Any, compute: Callable[[], Any]) -> Any:
-        """``compute()`` once per (``tag``, node, comprehension bindings): the
-        bound names with their values where they have them, since an unrolled
-        index decides which cell a read is (``_StringModel.read_path``). What
-        is memoised reads only the string model, which is fixed for the
-        builder, so the memo lives as long as the builder; it holds each node
-        it keys on (the parse cache pins the trees too), so an id is never
-        reused while it lives."""
-        if isinstance(local_bindings, dict):
-            bound: frozenset[Any] | None = frozenset(local_bindings.items()) if local_bindings else None
-        else:
-            bound = frozenset(local_bindings) if local_bindings else None
-        key = (tag, id(node), bound)
-        hit = self._node_memo.get(key)
-        if hit is not None and hit[0] is node:
-            return hit[1]
-        value = compute()
-        self._node_memo[key] = (node, value)
-        return value
-
-    def _note_undecided(self, name: str | None) -> None:
-        """Record ``name`` as read undecided by the condition being compiled
-        (``_compile_conditions``), or, while a codeBlock is lowered, count the
-        free value so what that block assigns is undecided too
-        (``_process_code_block``)."""
-        if self._undecided_reads is None:
-            self._code_mints += 1
-        elif name is not None and name not in self._undecided_reads:
-            self._undecided_reads.append(name)
-
-    def _unmodelled_read(self, item_id: str, own: ExprRef) -> ExprRef:
-        """A read of an answer, or of one matrix cell, a store may put text
-        into: one free Int per Int the read would otherwise be (``own``: the
-        answer's, a Roster iteration's or capped-Group presence's, a cell's),
-        the same term at every read of it, since ``own`` is bound by its
-        domain and the text is not (``_StringModel.text_stored``)."""
-        self._note_undecided(item_id)
-        key = str(own)
-        read = self._stored_reads.get(key)
-        if read is None:
-            # ``@`` cannot occur in an item id, so no item, cell or variable
-            # shares the name.
-            read = self._stored_reads[key] = Int(f"stored@{key}", self.ctx)
-        return read
-
-    def _is_encoded(self, node: ast.AST, local_bindings: Any = frozenset()) -> bool:
-        """Whether ``node`` is a variable carrying its value encoded
-        (``_StringModel``)."""
-        return isinstance(node, ast.Name) and node.id not in local_bindings and self._string_model.encoded(node.id)
-
-    def _carries_string(self, node: ast.AST, local_bindings: Any = frozenset()) -> bool:
-        """Whether ``node``'s value may be built from text (a string literal,
-        a variable that may hold text or anything, an answer text may be
-        stored into) other than through a comparison, which yields a bool.
-        Arithmetic, a call or an ordering over such a value does not lower:
-        Python raises on text there or computes text."""
-
-        def compute() -> bool:
-            if _is_str_literal(node):
-                return True
-            if isinstance(node, ast.Name):
-                # A name no code assigns (a builtin, an item id) holds no text here.
-                return (
-                    node.id not in local_bindings
-                    and self._string_model.assigned(node.id)
-                    and not self._string_model.number_only(node, local_bindings)
-                )
-            item = _answer_root(node)
-            if item is not None and item in self.item_details:
-                return self._string_model.text_stored(item, self._string_model.read_path(node, local_bindings))
-            if isinstance(node, (ast.Compare, ast.BoolOp)) or (
-                isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
-            ):
-                return False
-            return any(self._carries_string(child, local_bindings) for child in ast.iter_child_nodes(node))
-
-        return self._memoised("carries", node, local_bindings, compute)
-
-    def _encode(self, node: ast.AST, context: str, local_bindings: dict[str, int] | None = None) -> ExprRef | None:
-        """``node``'s value encoded for a variable that may hold text
-        (``_StringModel``): a string literal as its text value, an encoded
-        variable as it is, a ternary branch by branch, any other value that
-        lowers as ``2 * value``. A value that may hold anything
-        (``_StringModel.holds_any``) is ``None``: it may be text, so it is no
-        doubled number, and the version it writes is unconstrained, which a
-        condition reading it says (``_free_variables``)."""
-        local_bindings = local_bindings or {}
-        if _is_str_literal(node):
-            return IntVal(self._string_model.text_value(node.value), self.ctx)  # type: ignore[attr-defined]
-        if self._is_encoded(node, local_bindings):
-            return self._ast_to_z3(node, context, local_bindings)
-        if isinstance(node, ast.IfExp):
-            test = self._ast_to_z3_bool(node.test, context, local_bindings)
-            body = self._encode(node.body, context, local_bindings)
-            orelse = self._encode(node.orelse, context, local_bindings)
-            return None if test is None or body is None or orelse is None else If(test, body, orelse)
-        if self._carries_string(node, local_bindings) or self._string_model.holds_any(node, local_bindings):
-            return None
-        value = self._ast_to_z3(node, context, local_bindings)
-        return None if value is None else IntVal(2, self.ctx) * value
-
-    def _equality(
-        self, lhs: ExprRef, lhs_node: ast.AST, rhs: ExprRef, rhs_node: ast.AST, local_bindings: dict[str, int]
-    ) -> BoolRef:
-        """``lhs == rhs`` as Python answers it: skip-aware (#1769), and an
-        encoded side against a value that is provably a number (or ``None``,
-        which equals no text and no number: ``_StringModel.number_only``)
-        compares the number's encoding. Against anything else (a call's
-        result, an answer text may be stored into) the comparison is
-        undecided (``_undecided_equality``): never a doubled guess."""
-        encoded_l, encoded_r = self._is_encoded(lhs_node, local_bindings), self._is_encoded(rhs_node, local_bindings)
-        if encoded_l != encoded_r:
-            other = rhs_node if encoded_l else lhs_node
-            if not self._string_model.number_only(other, local_bindings):
-                equal = self._undecided_equality(lhs, lhs_node, rhs, rhs_node)
-                return self._skip_aware_equality(equal, lhs_node, rhs_node, local_bindings)
-            if encoded_l:
-                rhs = IntVal(2, self.ctx) * rhs
-            else:
-                lhs = IntVal(2, self.ctx) * lhs
-        return self._skip_aware_equality(lhs == rhs, lhs_node, rhs_node, local_bindings)
-
-    def _undecided_equality(self, lhs: ExprRef, lhs_node: ast.AST, rhs: ExprRef, rhs_node: ast.AST) -> BoolRef:
-        """``lhs == rhs`` where the model cannot tell text from a number on
-        one side: one free Bool per pair of terms (so ``a == b or a != b``
-        holds), noted where it is minted (``_note_undecided``)."""
-        for node in (lhs_node, rhs_node):
-            self._note_undecided(node.id if isinstance(node, ast.Name) else _answer_root(node))
-        key = "eq@" + "|".join(sorted([str(lhs), str(rhs)]))
-        choices = self._string_choices.setdefault(key, {})
-        choice = choices.get(frozenset())
-        if choice is None:
-            # ``@`` cannot occur in an item id or variable name, so nothing
-            # shares the name.
-            choice = choices[frozenset()] = Bool(f"str@{key}", self.ctx)
-        return choice
-
     def _lower_membership(
         self,
         lhs: ExprRef,
@@ -6642,209 +6530,16 @@ class StaticBuilder:
         context: str,
         local_bindings: dict[str, int],
     ) -> BoolRef | None:
-        """``lhs in [elts]`` as ``==`` against each member (``_equality``);
-        ``None`` when a member does not lower, since dropping it would narrow
-        ``in`` and widen ``not in`` (#1164)."""
+        """``lhs in [elts]`` as ``==`` against each member, skip-aware
+        (``_skip_aware_equality``); ``None`` when a member does not lower,
+        since dropping it would narrow ``in`` and widen ``not in`` (#1164)."""
         parts = []
         for elt in elts:
             value = self._ast_to_z3(elt, context, local_bindings)
             if value is None:
                 return None
-            parts.append(self._equality(lhs, lhs_node, value, elt, local_bindings))
+            parts.append(self._skip_aware_equality(lhs == value, lhs_node, elt, local_bindings))
         return Or(*parts)
-
-    def _string_comparison(self, node: ast.Compare, local_bindings: Any) -> _StringComparison:
-        """How a comparison involving text lowers, once per node: the one
-        reading the lowering (``_lower_string_compare``) and the report
-        (``_string_refusal``) share.
-
-        A string literal on either side of ``==`` / ``!=``, or a member of a
-        literal list tested with ``in`` / ``not in``, makes a string
-        comparison; so does an ordering of anything that may hold text (it
-        raises against a number). A chain holding text is the conjunction of
-        its pairs (``CHAIN``), each read on its own. Refused: an ordering,
-        ``in`` a string, a string ``in`` a list that is not all literals, a
-        list member that is a literal other than a whole number or a string
-        (the model holds no ``None`` value), and an operand the string model
-        cannot place (``_StringModel.operand``)."""
-        return self._memoised("compare", node, local_bindings, lambda: self._read_string_comparison(node, local_bindings))
-
-    def _read_string_comparison(self, node: ast.Compare, local_bindings: Any) -> _StringComparison:
-        operands = [node.left, *node.comparators]
-        strings = False
-        for i, op in enumerate(node.ops):
-            left, right = operands[i], operands[i + 1]
-            if isinstance(op, _ORDERING_OPS):
-                if self._carries_string(left, local_bindings) or self._carries_string(right, local_bindings):
-                    return _REFUSED_COMPARISON
-            elif _is_str_literal(left) or _is_str_literal(right):
-                strings = True
-            elif isinstance(op, (ast.In, ast.NotIn)) and isinstance(right, (ast.List, ast.Tuple, ast.Set)):
-                strings = strings or any(_is_str_literal(elt) for elt in right.elts)
-        if not strings:
-            return _NO_STRING
-        if len(node.ops) != 1:
-            parts = tuple(
-                ast.copy_location(ast.Compare(left=operands[i], ops=[op], comparators=[operands[i + 1]]), node)
-                for i, op in enumerate(node.ops)
-            )
-            return _StringComparison(_CompareKind.CHAIN, parts=parts)
-        op, left, right = node.ops[0], node.left, node.comparators[0]
-        negated = isinstance(op, (ast.NotEq, ast.NotIn))
-        if isinstance(op, (ast.Eq, ast.NotEq)):
-            if _is_str_literal(left):
-                left, right = right, left
-            literal = self._literal_values(left, scalar=True)
-            if literal is not None:
-                return _StringComparison(_CompareKind.FOLDED, truth=literal[0] == right.value, negated=negated)  # type: ignore[attr-defined]
-            members: tuple[ast.expr, ...] = ()
-            texts = frozenset([right.value])  # type: ignore[attr-defined]
-        elif isinstance(op, (ast.In, ast.NotIn)) and isinstance(right, (ast.List, ast.Tuple, ast.Set)):
-            literal = self._literal_values(left, scalar=True)
-            listed = self._literal_values(right, scalar=False)
-            if literal is not None and listed is not None:
-                return _StringComparison(_CompareKind.FOLDED, truth=literal[0] in listed, negated=negated)
-            if _is_str_literal(left):
-                return _REFUSED_COMPARISON
-            members = tuple(elt for elt in right.elts if not _is_str_literal(elt))
-            if any(isinstance(elt, ast.Constant) and not isinstance(elt.value, int) for elt in members):
-                return _REFUSED_COMPARISON
-            texts = frozenset(elt.value for elt in right.elts if _is_str_literal(elt))  # type: ignore[attr-defined]
-        else:
-            return _REFUSED_COMPARISON
-        how = self._string_model.operand(left, local_bindings)
-        if how is None:
-            return _REFUSED_COMPARISON
-        return _StringComparison(_CompareKind.COMPARE, negated=negated, operand=left, members=members, texts=texts, how=how)
-
-    def _lower_string_compare(
-        self, found: _StringComparison, context: str, local_bindings: dict[str, int]
-    ) -> BoolRef | None:
-        """A comparison with a string literal (``_string_comparison``) as
-        Python answers it, or ``None`` where it does not lower.
-
-        Two literals fold (``1 == "1"`` is False). The operand's class decides
-        the strings (``_StringModel.operand``): an operand holding no string
-        equals none (``q.outcome in [1, "x"]`` is ``q.outcome in [1]``); an
-        encoded variable compares exactly with each string's text value (and
-        is noted undecided where some version of it is unconstrained); any
-        other is a free Bool (``_string_choice``), noted where it is minted.
-        The list's other members compare as ``==`` (``_equality``). A
-        Textarea's text is ``_text_leaf``'s (#2241) and does not lower here.
-        """
-        if found.kind is _CompareKind.REFUSED:
-            return None
-        if found.kind is _CompareKind.CHAIN:
-            # Every operand of a chain is a read without side effects here, so
-            # reading a middle one twice is reading it once.
-            parts = [self._ast_to_z3_bool(part, context, local_bindings) for part in found.parts]
-            return None if any(part is None for part in parts) else And(*parts)
-        if found.kind is _CompareKind.FOLDED:
-            return BoolVal(found.truth != found.negated, self.ctx)
-        if found.how is _Operand.TEXT or found.operand is None:
-            return None
-        value = self._ast_to_z3(found.operand, context, local_bindings)
-        if value is None:
-            return None
-        parts: list[BoolRef] = []
-        if found.members:
-            numbers = self._lower_membership(value, found.operand, found.members, context, local_bindings)
-            if numbers is None:
-                return None
-            parts.append(numbers)
-        if found.how is _Operand.ENCODED:
-            operand = found.operand
-            if isinstance(operand, ast.Name) and (operand.id in self._free_variables or operand.id in self._open_reads):
-                # An unconstrained version holds anything: exact where it is
-                # pinned, undecided where it is not, and said so.
-                self._note_undecided(operand.id)
-            parts.extend(value == IntVal(self._string_model.text_value(text), self.ctx) for text in sorted(found.texts))
-        elif found.how is _Operand.UNDECIDED or (
-            isinstance(found.operand, ast.Name)
-            and found.operand.id not in local_bindings
-            and not self._string_model.always_bound(found.operand.id)
-        ):
-            # A name that may be unbound here raises (NameError), which no
-            # constant answers for both condition kinds: undecided.
-            parts.append(self._string_choice(found.operand, value, found.texts))
-        truth = Or(*parts) if len(parts) > 1 else parts[0] if parts else BoolVal(False, self.ctx)
-        return Not(truth) if found.negated else truth
-
-    def _string_choice(self, node: ast.AST, value: ExprRef, texts: frozenset[str]) -> BoolRef:
-        """Whether ``node`` (lowered to ``value``) equals one of ``texts``,
-        for a value the model does not hold exactly (``_Operand.UNDECIDED``),
-        noted where it is minted (``_note_undecided``).
-
-        A variable read at one SSA version, and an answer or cell a store may
-        put text into (``_unmodelled_read``), is one term wherever it is read,
-        so the comparison is one Bool per (term, literal set) and ``x == "a"
-        or x != "a"`` always holds; two cells are two terms. An open read of a
-        variable gets a fresh Bool per comparison."""
-        self._note_undecided(node.id if isinstance(node, ast.Name) else _answer_root(node))
-        shared = (isinstance(node, ast.Name) and node.id not in self._open_reads) or (
-            _answer_root(node) is not None
-        )
-        if shared:
-            key = str(value)
-            choices = self._string_choices.setdefault(key, {})
-            choice = choices.get(texts)
-            if choice is None:
-                # ``@`` cannot occur in an item id or variable name, so nothing
-                # shares the name; no ``#``, since one Bool serves every lowering.
-                choice = choices[texts] = Bool(f"str@{key}@{len(choices)}", self.ctx)
-            return choice
-
-        def mint() -> BoolRef:
-            self._string_count += 1
-            return Bool(f"str@#{self._string_count}", self.ctx)
-
-        return self._mint(mint)
-
-    def _string_refusal(self, node: ast.AST, local: Any) -> bool:
-        """Whether ``node`` is a use of text the lowering refuses: the one
-        predicate the lowering (``_ast_to_z3``, ``_lower_call_value``) and the
-        report (``_unsupported_node_kinds``, ``Str``) both ask, so a node is
-        never left out without being reported. Arithmetic, a ternary branch
-        or a call argument over a value that may hold text
-        (``_carries_string``), and a refused string comparison
-        (``_string_comparison``). A comparison whose operand holds a call or a
-        subscript is reported under that node's kind instead."""
-        if isinstance(node, ast.BinOp):
-            return self._carries_string(node.left, local) or self._carries_string(node.right, local)
-        if isinstance(node, ast.UnaryOp) and not isinstance(node.op, ast.Not):
-            return self._carries_string(node.operand, local)
-        if isinstance(node, ast.IfExp):
-            return self._carries_string(node.body, local) or self._carries_string(node.orelse, local)
-        if isinstance(node, ast.Call):
-            return any(self._carries_string(arg, local) for arg in [*node.args, *(k.value for k in node.keywords)])
-        if isinstance(node, ast.Compare) and self._string_comparison(node, local).kind is _CompareKind.CHAIN:
-            return any(self._string_refusal(part, local) for part in self._string_comparison(node, local).parts)
-        if isinstance(node, ast.Compare) and self._string_comparison(node, local).kind is _CompareKind.REFUSED:
-            return not any(
-                isinstance(n, (ast.Call, ast.Subscript, ast.ListComp, ast.GeneratorExp)) for n in ast.walk(node)
-            )
-        return False
-
-    def _raise_on_skip(
-        self, node: ast.Compare, context: str, local_bindings: dict[str, int]
-    ) -> BoolRef | None:
-        """A precondition comparison that raises when one of its items was
-        skipped, where the raise cannot be placed: False then (``_wrap_unplaced``, #1775)."""
-        raising = self._predicate_raising.pop(id(node))
-        try:
-            lowered = self._ast_to_z3_bool(node, context, local_bindings)
-        finally:
-            self._predicate_raising[id(node)] = raising
-        if lowered is None:
-            return None
-        choices, slot_reads = raising
-        skipped = list(choices)
-        for read in slot_reads:
-            slot = self._slot_of(read, local_bindings)
-            if slot is None:
-                return None
-            skipped.append(slot)
-        return And(*[Not(choice) for choice in skipped], lowered)
 
     def _skipped_operand(self, node: ast.AST, local_bindings: dict[str, int] | None = None) -> BoolRef | None:
         """The Bool under which ``node`` reads ``None``, iff it is ``Y.outcome``
@@ -6893,83 +6588,49 @@ class StaticBuilder:
         Not modelled: the predicate's own item (it is being asked), an item the
         predicate None-guards (``_lower_none_test`` models it), and anything
         without a scalar variable.
-
-        Refused (#1867): a read whose value a ternary branch passes on
-        (``_value_through_ternary``). Its ``None`` reaches whatever encloses
-        the ternary untouched, which may read it without raising (``in`` a
-        list, ``==``), so it is neither a raise to place nor a value the
-        in-domain Int stands for: lowering it would prove a gate NEVER that a
-        skip makes True. The predicate is left unlowered
-        (``_UnmodelledAnswerRead``) and the gap names the item, as a
-        QuestionGroup or matrix read through a ternary is.
         """
         parents = self._build_parent_map(tree)
         none_operands = {id(operand) for operand in none_test_operands(tree)}
         safe: set[str] = set()
         raising: list[tuple[str, ast.AST]] = []
-        refused: list[str] = []
         for node in ast.walk(tree):
             item_id = outcome_ref_name(node)
             if item_id is None or id(node) in none_operands or not self._may_be_skipped(item_id, context):
                 continue
             if self._none_safe_read(node, parents):
                 safe.add(item_id)
-            elif self._value_through_ternary(node, parents) and not self._ternary_certainly_raises(node, parents):
-                if item_id not in refused:
-                    refused.append(item_id)
             else:
                 raising.append((item_id, node))
-        if refused:
-            named = self._ternary_refusals.setdefault(context, [])
-            named.extend(item for item in refused if item not in named)
-            raise _UnmodelledAnswerRead(refused[0])
         return safe, raising, parents
 
-    def _variable_raising_reads(
+    def _unbound_reads(
         self, tree: ast.AST, context: str, parents: dict[ast.AST, ast.AST], choices: dict[str, BoolRef]
-    ) -> tuple[list[tuple[str, ast.AST]], list[tuple[str, ast.AST]]]:
-        """``(reads that raise on a variable's None, reads that raise because
-        the variable may be unbound)`` of a condition, #2258, with their
-        choices added to ``choices``.
+    ) -> list[tuple[str, ast.AST]]:
+        """The reads of a condition that raise because the variable may be
+        unbound, #2258, with their choices added to ``choices``.
 
-        A variable some code may leave ``None`` (``_none_variables``) raises
-        ``TypeError`` where Python orders or computes with it, as a skipped
-        item's ``None`` does (``_skippable_reads``); one that may be unbound
-        where ``context``'s conditions run (``_may_be_unbound``) raises
-        ``NameError`` at any read. Either raise then follows the condition
-        kind (a precondition is False, a postcondition waived) through the
-        same placement as an item's (``_place_raises``), under one free choice
-        per variable and predicate (keyed ``$v`` for ``None``, ``!v`` for
-        unbound), since nothing in the model says when it holds. A gate on a
-        variable that always holds a number reads it as before."""
-        none_reads: list[tuple[str, ast.AST]] = []
+        A variable that may be unbound where ``context``'s conditions run
+        (``_may_be_unbound``) raises ``NameError`` at any read. The raise
+        then follows the condition kind (a precondition is False, a
+        postcondition waived) through the same placement as an item's
+        (``_place_raises``), under one free choice per variable and predicate
+        (keyed ``!v``), since nothing in the model says when it holds. A
+        variable that may hold ``None`` or text needs no raise here: its
+        version is unverified, and a condition reading one is left out whole
+        (``_unverified_condition_reads``)."""
         unbound_reads: list[tuple[str, ast.AST]] = []
         if not self._predicate_reads_variables:
-            return none_reads, unbound_reads
-        none_operands = {id(operand) for operand in none_test_operands(tree)}
-        none_vars = self._none_variables()
+            return unbound_reads
         for node in ast.walk(tree):
             if not (isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load)):
                 continue
             name = node.id
-            if (
-                _bound_in_scope(node, parents)
-                or name in self.item_details
-                or name in _sandbox_names()
-                or id(node) in none_operands
-            ):
+            if _bound_in_scope(node, parents) or name in self.item_details or name in _sandbox_names():
                 continue
             if self._may_be_unbound(name, context):
                 unbound_reads.append((f"!{name}", node))
                 choices.setdefault(f"!{name}", self._variable_raise_choice("unbound", name))
-            if (
-                name in none_vars
-                and not self._none_safe_read(node, parents)
-                and (not self._value_through_ternary(node, parents) or self._ternary_certainly_raises(node, parents))
-            ):
-                none_reads.append((f"${name}", node))
-                choices.setdefault(f"${name}", self._variable_raise_choice("none", name))
-        return none_reads, unbound_reads
+        return unbound_reads
 
     def _variable_raise_choice(self, kind: str, name: str) -> BoolRef:
         """A fresh choice of a condition's variable read raising (#2258)."""
@@ -6988,10 +6649,10 @@ class StaticBuilder:
         made (``_binds_for_certain``) comes from codeInit or from an item the
         walk asks before ``context`` (after the build; during it, one lowered
         so far). Code that deletes it may unbind it anywhere."""
-        if self._string_model.always_bound(name):
-            return False
         if name in self._deleted_names():
             return True
+        if name in self._bound_from_the_start():
+            return False
         position = self._navigation_index() if self._built else None
         here = position.get(context) if position is not None else None
         for version, writer in self.version_history.get(name, []):
@@ -7000,6 +6661,39 @@ class StaticBuilder:
             if writer == "__init__" or position is None or (here is not None and position.get(writer, here) < here):
                 return False
         return True
+
+    def _bound_from_the_start(self) -> frozenset[str]:
+        """The names codeInit binds before any condition runs (``_may_be_unbound``):
+        its leading top-level assignments of literals, or of a name already
+        bound, which cannot raise. Read once."""
+        if self._init_bound is None:
+            bound: set[str] = set()
+
+            def safe(value: ast.AST) -> bool:
+                if isinstance(value, ast.Name):
+                    return value.id in bound
+                if isinstance(value, (ast.List, ast.Tuple, ast.Set)):
+                    return all(safe(elt) for elt in value.elts)
+                try:
+                    ast.literal_eval(value)
+                except (ValueError, TypeError, SyntaxError, MemoryError, RecursionError):
+                    return False
+                return True
+
+            init = self._parsed(self.state.get_code_init() or "", "exec")
+            for statement in getattr(init, "body", []):
+                targets = statement.targets if isinstance(statement, ast.Assign) else [getattr(statement, "target", None)]
+                value = getattr(statement, "value", None)
+                if (
+                    not isinstance(statement, (ast.Assign, ast.AnnAssign))
+                    or value is None
+                    or not all(isinstance(t, ast.Name) for t in targets)
+                    or not safe(value)
+                ):
+                    break
+                bound.update(t.id for t in targets)  # type: ignore[union-attr]
+            self._init_bound = frozenset(bound)
+        return self._init_bound
 
     def _deleted_names(self) -> frozenset[str]:
         """The names some code deletes (``del x``)."""
@@ -7016,19 +6710,55 @@ class StaticBuilder:
             self._deleted = frozenset(deleted)
         return self._deleted
 
-    def _none_variables(self) -> frozenset[str]:
-        """The variables some codeInit or codeBlock store may leave ``None``
-        (#2258), read off the code once: one assigned ``None``, a value that
-        may be ``None`` (an answer that may be skipped or code-written, a
-        matrix or QuestionGroup answer, a call other than a numeric builtin,
-        a subscript, a ternary branch or ``or`` / ``and`` operand of those,
-        another such variable), or anything a loop, ``with``, unpacking or
-        exception target binds. Arithmetic never yields ``None``: it raises
-        on one, so its target keeps what it held. codeInit runs before any
-        answer, so a codeInit value reading one is taken as ``None``."""
-        if self._none_vars is not None:
-            return self._none_vars
-        assignments: list[tuple[str, ast.AST | None]] = []
+    def _non_number_variables(self) -> tuple[frozenset[str], frozenset[str]]:
+        """``(variables some store may leave None, variables some store may
+        leave holding anything else that is no whole number)``, by name, read
+        off codeInit and every codeBlock once.
+
+        A whole number is what the allow-list of ``_value_kind`` says is one;
+        every other stored value counts against the name: text, a list, an
+        item, a call the list does not name, a subscript, a loop or
+        ``with`` target, an unpacking the two sides do not pair, a function
+        or class definition. A store into what the variable holds (``arr[0] =
+        v``, an attribute of an alias) says it is a container or an object.
+        An augmented assignment never yields ``None`` (it raises on one and
+        keeps the old value) but yields text from text (``v *= "x"``).
+        codeInit runs before any answer, so a codeInit value reading one is
+        taken as ``None``.
+
+        A codeBlock reads such a variable as one whose ordering or arithmetic
+        read may raise and stop the block (``_CodeReads._read_variables``).
+        A condition does not ask here: it reads the version, and one that is
+        no verified whole number leaves the condition out
+        (``_unverified_condition_reads``)."""
+        if self._non_numbers is not None:
+            return self._non_numbers
+        # (name, stored value or None for "no whole number", how it is stored)
+        stores: list[tuple[str, ast.AST | None, str]] = []
+
+        def bind(target: ast.AST, value: ast.AST | None, how: str) -> None:
+            if isinstance(target, ast.Name):
+                stores.append((target.id, value, how))
+            elif (
+                isinstance(target, (ast.Tuple, ast.List))
+                and isinstance(value, (ast.Tuple, ast.List))
+                and len(target.elts) == len(value.elts)
+                and not any(isinstance(part, ast.Starred) for part in (*target.elts, *value.elts))
+            ):
+                for part, element in zip(target.elts, value.elts, strict=True):
+                    bind(part, element, how)
+            elif isinstance(target, (ast.Tuple, ast.List, ast.Starred)):
+                for part in ast.walk(target):
+                    if isinstance(part, ast.Name) and isinstance(part.ctx, ast.Store):
+                        stores.append((part.id, None, how))
+            else:
+                # A store into what a variable holds: a container or an object.
+                base = target
+                while isinstance(base, (ast.Subscript, ast.Attribute)):
+                    base = base.value
+                if isinstance(base, ast.Name) and base.id not in self.item_details:
+                    stores.append((base.id, None, how))
+
         for index, code in enumerate([self.state.get_code_init() or ""] + [
             item.get("codeBlock") or "" for item in self.state.get_all_items()
         ]):
@@ -7037,101 +6767,141 @@ class StaticBuilder:
                 continue
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                    value = None if index == 0 and outcome_reads(node.value) else node.value
-                    for target in targets:
-                        if isinstance(target, ast.Name):
-                            assignments.append((target.id, value))
-                        else:
-                            assignments.extend(
-                                (n.id, None) for n in ast.walk(target) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-                            )
-                elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
-                    assignments.append((node.target.id, node.value))
-                elif isinstance(node, (ast.For, ast.AsyncFor, ast.With, ast.AsyncWith, ast.ExceptHandler)):
-                    bound = [node.target] if isinstance(node, (ast.For, ast.AsyncFor)) else (
-                        [i.optional_vars for i in node.items if i.optional_vars is not None]
-                        if isinstance(node, (ast.With, ast.AsyncWith))
-                        else []
-                    )
-                    for part in bound:
-                        assignments.extend((n.id, None) for n in ast.walk(part) if isinstance(n, ast.Name))
-                    if isinstance(node, ast.ExceptHandler) and node.name:
-                        assignments.append((node.name, None))
-        none_vars: set[str] = set()
+                    how = "init" if index == 0 and outcome_reads(node.value) else "plain"
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        bind(target, node.value, how)
+                elif isinstance(node, ast.AugAssign):
+                    bind(node.target, node.value, "augmented" if isinstance(node.target, ast.Name) else "plain")
+                elif isinstance(node, ast.NamedExpr):
+                    bind(node.target, node.value, "plain")
+                elif isinstance(node, (ast.For, ast.AsyncFor)):
+                    # ``for i in range(n)`` binds whole numbers, a loop over a
+                    # literal list its members; any other iterable is not judged.
+                    if isinstance(node.iter, ast.Call) and _is_call_to(node.iter, ("range",)):
+                        continue
+                    members = node.iter.elts if isinstance(node.iter, (ast.List, ast.Tuple)) else [None]
+                    for member in members:
+                        bind(node.target, member, "plain")
+                elif isinstance(node, (ast.With, ast.AsyncWith)):
+                    for with_item in node.items:
+                        if with_item.optional_vars is not None:
+                            bind(with_item.optional_vars, None, "plain")
+                elif isinstance(node, ast.ExceptHandler) and node.name:
+                    stores.append((node.name, None, "plain"))
+                elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:
+                    stores.append((node.name, None, "plain"))
+                elif isinstance(node, ast.MatchMapping) and node.rest:
+                    stores.append((node.rest, None, "plain"))
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    stores.append((node.name, None, "plain"))
+                elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                    stores.extend((alias.asname or alias.name.split(".")[0], None, "plain") for alias in node.names)
+        nones: set[str] = set()
+        others: set[str] = set()
         changed = True
         while changed:
             changed = False
-            for name, value in assignments:
-                if name not in none_vars and (value is None or self._may_be_none(value, none_vars)):
-                    none_vars.add(name)
+            for name, value, how in stores:
+                if name in others:
+                    continue
+                kind = _NO_NUMBER if value is None else self._value_kind(value, nones, others)
+                if how == "augmented":
+                    kind = _NO_NUMBER if kind == _NO_NUMBER else _NUMBER
+                elif how == "init":
+                    kind = max(kind, _MAYBE_NONE)
+                held = others if kind == _NO_NUMBER else nones if kind == _MAYBE_NONE else None
+                if held is not None and name not in held:
+                    held.add(name)
                     changed = True
-        self._none_vars = frozenset(none_vars)
-        return self._none_vars
+        self._non_numbers = (frozenset(nones), frozenset(others))
+        return self._non_numbers
 
-    def _may_be_none(self, node: ast.AST, none_vars: set[str]) -> bool:
-        """Whether a stored value may be ``None`` (``_none_variables``)."""
+    def _value_kind(self, node: ast.AST, nones: Collection[str], others: Collection[str]) -> int:
+        """What a stored value may be, given the variables already known to
+        hold ``None`` (``nones``) or something else that is no whole number
+        (``others``): ``_NUMBER``, ``_MAYBE_NONE`` or ``_NO_NUMBER``.
+
+        The whole numbers are an allow-list: an int or bool literal; a
+        variable outside both sets; a scalar answer no code leaves unverified
+        (``None`` too when it may be skipped or is code-written), one answer
+        of a QuestionGroup or one cell of a matrix (or ``None``), a Range
+        end; a comparison and ``not`` (a truth value); arithmetic over those
+        (it raises on ``None``, so it never yields one, and yields text from
+        text: ``s * 2``); a ternary, ``and`` / ``or`` and a walrus over them;
+        the numeric builtins (``_NUMERIC_CALLS``), ``min`` / ``max`` over
+        them, and the sandbox's ``math`` members and ``random.randint`` /
+        ``randrange``. Anything else is no whole number: a string, a list, a
+        dict, an item's own name, a sandbox name no code assigns (a function),
+        any other call, subscript or attribute."""
+
+        def kind(part: ast.AST) -> int:
+            return self._value_kind(part, nones, others)
+
         if isinstance(node, ast.Constant):
-            return node.value is None
+            if node.value is None:
+                return _MAYBE_NONE
+            return _NUMBER if isinstance(node.value, int) else _NO_NUMBER
         if isinstance(node, ast.Name):
-            return node.id in none_vars
+            if node.id in others or node.id in self.item_details:
+                return _NO_NUMBER
+            if node.id in nones:
+                return _MAYBE_NONE
+            return _NO_NUMBER if node.id in _sandbox_names() and node.id not in self._assigned_names() else _NUMBER
+        if isinstance(node, ast.Compare) or (isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)):
+            return _NUMBER
+        if isinstance(node, ast.BinOp):
+            return _NO_NUMBER if _NO_NUMBER in (kind(node.left), kind(node.right)) else _NUMBER
+        if isinstance(node, ast.UnaryOp):
+            return _NO_NUMBER if kind(node.operand) == _NO_NUMBER else _NUMBER
         if isinstance(node, ast.IfExp):
-            return self._may_be_none(node.body, none_vars) or self._may_be_none(node.orelse, none_vars)
+            return max(kind(node.body), kind(node.orelse))
         if isinstance(node, ast.BoolOp):
-            return any(self._may_be_none(value, none_vars) for value in node.values)
+            return max(kind(value) for value in node.values)
         if isinstance(node, ast.NamedExpr):
-            return self._may_be_none(node.value, none_vars)
-        item = outcome_ref_name(node) if isinstance(node, ast.Attribute) else None
-        if item is not None:
-            details = self.item_details.get(item, {})
-            return bool(
-                details.get("preconditions")
-                or self._is_scoped(item)
-                or item in self._code_written_items()
-                or details.get("kind") in ("MatrixQuestion", "QuestionGroup")
-                or self._is_textarea(item)
-            )
-        if isinstance(node, ast.Subscript):
-            return True
-        if isinstance(node, ast.Call):
-            if isinstance(node.func, ast.Name) and node.func.id in _NUMERIC_CALLS:
-                return False
-            if isinstance(node.func, ast.Name) and node.func.id in ("min", "max"):
-                args = [e for a in node.args for e in (a.elts if isinstance(a, (ast.List, ast.Tuple)) else [a])]
-                return any(self._may_be_none(a, none_vars) for a in args)
-            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name) and node.func.value.id == "math":
-                return False
-            return True
-        return False
+            return kind(node.value)
+        if isinstance(node, (ast.Attribute, ast.Subscript)):
+            return self._answer_kind(node)
+        if isinstance(node, ast.Call) and not node.keywords:
+            func = node.func
+            if isinstance(func, ast.Name) and func.id not in self._assigned_names():
+                if func.id in _NUMERIC_CALLS:
+                    # ``sum(xs, [])`` joins lists.
+                    return _NUMBER if func.id != "sum" or len(node.args) == 1 else _NO_NUMBER
+                if func.id in ("min", "max") and node.args:
+                    args = [e for a in node.args for e in (a.elts if isinstance(a, (ast.List, ast.Tuple)) else [a])]
+                    return max((kind(argument) for argument in args), default=_NO_NUMBER)
+            if (
+                isinstance(func, ast.Attribute)
+                and isinstance(func.value, ast.Name)
+                and func.value.id not in self._assigned_names()
+                and (func.value.id == "math" or (func.value.id == "random" and func.attr in ("randint", "randrange")))
+            ):
+                return _NUMBER
+        return _NO_NUMBER
 
-    @staticmethod
-    def _value_through_ternary(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
-        """Whether ``node`` is itself a branch of a ternary (``q.outcome if c
-        else 0``), so a ``None`` there flows on past the ternary untouched.
-        Arithmetic inside a branch (``q.outcome + 1 if c else 0``) raises on
-        ``None`` before it leaves, so it stays a raise the wide lowering covers."""
-        parent = parents.get(node)
-        return isinstance(parent, ast.IfExp) and parent.test is not node
-
-    @staticmethod
-    def _ternary_certainly_raises(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
-        """Whether the ``None`` a ternary branch passes on certainly raises
-        where the ternary's value lands: through (nested ternaries and)
-        arithmetic, or as an operand of an ordering on both sides. There the
-        read is an unplaced raise the wide lowering covers soundly
-        (``(q.outcome if c else 0) > 99`` stays provable NEVER); anywhere
-        else the ``None`` may be read without raising and is refused."""
-        child, parent = node, parents.get(node)
-        while isinstance(parent, ast.IfExp) and parent.test is not child:
-            child, parent = parent, parents.get(parent)
-        if isinstance(parent, ast.BinOp) or (isinstance(parent, ast.UnaryOp) and not isinstance(parent.op, ast.Not)):
-            return True
-        if isinstance(parent, ast.Compare):
-            chain = [parent.left, *parent.comparators]
-            position = next(i for i, operand in enumerate(chain) if operand is child)
-            touching = parent.ops[max(position - 1, 0) : position + 1]
-            return all(isinstance(op, _ORDERING_OPS) for op in touching)
-        return False
+    def _answer_kind(self, node: ast.Attribute | ast.Subscript) -> int:
+        """``_value_kind`` of an attribute or subscript read: a number, or
+        ``None``, only for an answer the model holds as one, that no code
+        leaves unverified (``_unverified_answers``)."""
+        owner = outcome_ref_name(node)
+        if owner is not None:
+            # A scalar answer; a Textarea's is text, a matrix's, a
+            # QuestionGroup's or a Range's a list.
+            if owner not in self.item_vars or owner in self._unverified_answers:
+                return _NO_NUMBER
+            details = self.item_details.get(owner, {})
+            skippable = details.get("preconditions") or self._is_scoped(owner) or owner in self._code_written_items()
+            return _MAYBE_NONE if skippable else _NUMBER
+        if isinstance(node, ast.Attribute) and node.attr in _RANGE_ENDS:
+            owner = outcome_ref_name(node.value)
+            if owner is None and (found := self._answer_read(node)) is not None:
+                owner = found[0]
+            # ``None.low`` raises, so an end is never ``None``.
+            if owner is not None and self._is_range_item(owner) and owner not in self._unverified_answers:
+                return _NUMBER
+        elif isinstance(node, ast.Subscript) and (found := self._answer_read(node)) is not None:
+            return _NO_NUMBER if found[0] in self._unverified_answers else _MAYBE_NONE
+        return _NO_NUMBER
 
     def _place_raises(
         self,
@@ -7153,11 +6923,19 @@ class StaticBuilder:
         two-sided lowering (``_Outcome``) is exact wherever the leaf sits. A
         chained comparison holding ``in`` / ``is`` is not placed (it evaluates
         its clauses the way ``_ast_to_z3_bool`` does not split), nor is a slot
-        read whose index does not resolve.
+        read whose index does not resolve, nor a read with no such leaf
+        (through a call, a container, a ternary, a comprehension), which may
+        not raise, or not there.
 
-        A read with no such leaf (through a call, a container, a subscript, a
-        ternary, a comprehension) may not raise, or not there; it keeps the
-        wide lowering (``_wrap_unplaced`` / ``_waive_unplaced``).
+        Every raise of a condition inside the verified grammar (``grammar.py``)
+        that lowers is placed: what lowers as a value is a read, a literal,
+        arithmetic, a subscript or a Range end (a comparison or a junction is
+        no value there, ``grammar._Judge._number``), so a read reaches its
+        leaf through those alone (``_raise_site``), a comparison that lowers
+        as a condition has only junctions above it, the grammar admits a chain
+        of ``==``, ``!=`` and orderings only, and every index is a literal.
+        Only a codeBlock ``if`` test, which that grammar does not judge, can
+        lower with a raise unplaced (``_lower_predicate``).
         """
         by_leaf: dict[int, tuple[ast.AST, list[tuple[str | None, ast.AST, int | None, bool, BoolRef]]]] = {}
         unplaced: list[tuple[str | None, ast.AST]] = []
@@ -7209,11 +6987,16 @@ class StaticBuilder:
         """Where a raising read raises, if certainly there: ``(leaf, operand
         index of the comparison it is, or None for a truth-tested leaf,
         whether evaluating the operand raises)``. The read must reach the leaf
-        through arithmetic alone (``_comparison_raising_on``), and the leaf
-        must be one the runtime splits the condition into (``_parse_condition``:
-        only ``and`` / ``or`` / ``not`` above it)."""
+        through what raises on ``None`` alone (arithmetic, ``None[i]``,
+        ``None.low``), and the leaf must be one the runtime splits the
+        condition into (``_parse_condition``: only ``and`` / ``or`` / ``not``
+        above it)."""
         child, parent = node, parents.get(node)
-        while isinstance(parent, ast.BinOp) or (isinstance(parent, ast.UnaryOp) and not isinstance(parent.op, ast.Not)):
+        while (
+            isinstance(parent, (ast.BinOp, ast.Attribute))
+            or (isinstance(parent, ast.UnaryOp) and not isinstance(parent.op, ast.Not))
+            or (isinstance(parent, ast.Subscript) and parent.value is child)
+        ):
             child, parent = parent, parents.get(parent)
         if isinstance(parent, ast.Compare):
             leaf: ast.AST = parent
@@ -7265,76 +7048,6 @@ class StaticBuilder:
                 reached.append(clause)
         return self._disjoin(steps) if steps else BoolVal(False, self.ctx)
 
-    def _wrap_unplaced(
-        self,
-        unplaced: list[tuple[str | None, ast.AST]],
-        choices: dict[str, BoolRef],
-        parents: dict[ast.AST, ast.AST],
-    ) -> tuple[dict[int, tuple[list[BoolRef], list[ast.AST]]], list[str]]:
-        """A precondition's raises ``_place_raises`` could not place: ``(the
-        comparisons holding one and the skip choices each raises on, the items
-        whose raise leaves the lowering wider than the gate)``, #1775.
-
-        A precondition that raises is False, so such a comparison lowers as
-        ``And(Not(skipped), comparison)`` (``_raise_on_skip``): never narrower
-        than the runtime (a raise is the gate's bottom), but wide, since a
-        comparison inside a call, a ternary or a comprehension can be negated
-        or outweighed by what encloses it. A read outside any comparison it
-        certainly raises in (``len(set([None, 2])) == 2`` and ``str(None) ==
-        "None"`` raise nothing) is not wrapped (wrapping would claim a raise
-        that may not happen). A slot read's slot is resolved when the
-        comparison is lowered, since a comprehension variable may name it.
-        """
-        by_compare: dict[int, tuple[set[str], list[ast.AST]]] = {}
-        wide: set[str] = set()
-        for key, node in unplaced:
-            wide |= {key} if key is not None else outcome_reads(node)
-            compare = self._comparison_raising_on(node, parents)
-            if compare is None:
-                continue
-            items, reads = by_compare.setdefault(id(compare), (set(), []))
-            if key is None:
-                reads.append(node)
-            else:
-                items.add(key)
-        return {
-            key: ([choices[i] for i in sorted(items)], reads) for key, (items, reads) in by_compare.items()
-        }, sorted(wide)
-
-    def _waive_unplaced(
-        self, unplaced: list[tuple[str | None, ast.AST]], choices: dict[str, BoolRef]
-    ) -> tuple[list[BoolRef], list[str]]:
-        """A postcondition's raises ``_place_raises`` could not place: ``(the
-        choices any of which waives it, the items they read)``. A postcondition
-        that raises is waived, so the whole predicate is widened by them at its
-        root, a slot read by every slot it may take (#1775)."""
-        waived: list[BoolRef] = []
-        items: set[str] = set()
-        for key, node in unplaced:
-            if key is not None:
-                waived.append(choices[key])
-                items.add(key)
-                continue
-            slots = self._slots_a_read_may_take(node)
-            waived.extend(slots)
-            if slots:
-                items |= outcome_reads(node)
-        return waived, sorted(items)
-
-    @staticmethod
-    def _comparison_raising_on(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> ast.Compare | None:
-        """The comparison that certainly raises when ``node`` reads ``None``,
-        or ``None``: the read must reach it through arithmetic alone (``None
-        + 1`` and ``-None`` raise); anything else between them (a call, a
-        container, a subscript, a ternary, ``and`` / ``or``, a comprehension)
-        may evaluate the read without raising, or not at all."""
-        parent = parents.get(node)
-        while isinstance(parent, ast.BinOp) or (
-            isinstance(parent, ast.UnaryOp) and not isinstance(parent.op, ast.Not)
-        ):
-            parent = parents.get(parent)
-        return parent if isinstance(parent, ast.Compare) else None
-
     @staticmethod
     def _none_safe_read(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
         """Whether Python reads ``node`` without raising when it is ``None``:
@@ -7367,6 +7080,8 @@ class StaticBuilder:
             if len(parent.ops) != 1:
                 return False
             op = parent.ops[0]
+            if isinstance(op, (ast.Is, ast.IsNot)):
+                return any(is_none_literal(operand) for operand in chain)
             return (
                 isinstance(op, (ast.In, ast.NotIn))
                 and parent.left is node
@@ -7383,7 +7098,13 @@ class StaticBuilder:
             # Admitting a blank (``_blank_acceptance``): the item's own reads see
             # its ``None`` the Python way, unless its None guard decides them.
             return item_id not in self._none_guarded
-        if item_id == context or item_id in self._none_guarded or item_id not in self.item_vars:
+        # A Range Question's pair is skipped as a scalar's Int is: its only
+        # verified read, a named end, raises on None (``_skippable_reads``).
+        if (
+            item_id == context
+            or item_id in self._none_guarded
+            or (item_id not in self.item_vars and item_id not in self.item_pairs)
+        ):
             return False
         item = self.state.get_item(item_id)
         details = self.item_details.get(item_id)
@@ -7833,9 +7554,11 @@ class StaticBuilder:
         A QuestionGroup's or matrix's own answer reads raise on its ``None``
         and waive (``_answer_list_reads``), so only a None test can refuse its
         blank. A Range
-        or Textarea Question has no scalar the skip lowering can stand on, and
-        a postcondition that does not lower is no refusal, so each admits a
-        blank everywhere: wider, never narrower.
+        or Textarea Question has no scalar the skip lowering can stand on, so
+        it admits a blank everywhere, and a postcondition that does not lower
+        is no refusal: it is left out of the conjunction, while the ones that
+        lower keep theirs (the runtime refuses a blank any one of them
+        refuses). Wider, never narrower.
 
         The runtime checks the postconditions before the item's codeBlock
         runs, so a variable they read is the version current at submission
@@ -7861,10 +7584,10 @@ class StaticBuilder:
                     predicate = condition.get("predicate", "")
                     if not predicate:
                         continue
-                    lowered, _ = self._compile_predicate(predicate, item_id, "postcondition")
+                    lowered = self._compile_predicate(predicate, item_id, "postcondition")
                     if lowered is None:
-                        parts = []
-                        break
+                        # No refusal of its own; the others keep theirs.
+                        continue
                     parts.append(lowered)
             finally:
                 self._minting = outer_minting
@@ -7910,11 +7633,7 @@ class StaticBuilder:
         An answered list holds ``None`` in a slot left unanswered, read the
         #1769 way: None-safe where ``_none_safe_read`` says so, raising
         elsewhere. A Range answer's ``None.low`` raises whatever the operator.
-        A read the model gives no choices (``_answer_cells``) needs none. A
-        group answer or matrix cell read that reaches its comparison through a
-        ternary branch is neither: ``None`` passes through untouched, so such a
-        predicate is not lowered at all (``_slot_through_ternary``) and its
-        coverage gap names the item.
+        A read the model gives no choices (``_answer_cells``) needs none.
         """
         list_raising: list[tuple[str, ast.AST]] = []
         slot_raising: list[ast.AST] = []
@@ -7943,8 +7662,6 @@ class StaticBuilder:
                 continue
             if not self._is_range_item(item_id) and self._none_safe_read(node, parents):
                 slot_safe.add(id(node))
-            elif not self._is_range_item(item_id) and self._slot_through_ternary(node, parents):
-                raise _UnmodelledAnswerRead(item_id)
             else:
                 slot_raising.append(node)
         none_tested = {
@@ -8150,27 +7867,49 @@ class StaticBuilder:
         # (``_written_matrix_read``): a Roster or capped Group may skip it.
         return bool(details and (details.get("preconditions") or self._is_scoped(item_id)))
 
-    @staticmethod
-    def _slot_through_ternary(node: ast.AST, parents: dict[ast.AST, ast.AST]) -> bool:
-        """Whether ``node`` is (inside) a branch of a ternary, so its value,
-        ``None`` included, flows on unchanged."""
-        child, parent = node, parents.get(node)
-        while parent is not None:
-            if isinstance(parent, ast.IfExp) and parent.test is not child:
-                return True
-            child, parent = parent, parents.get(parent)
-        return False
+    def _lower_slot_none_test(self, node: ast.Compare, local_bindings: dict[str, int]) -> BoolRef | None:
+        """A None test on one answer of a QuestionGroup or one matrix cell
+        (``g.outcome[1] is not None``, ``m.outcome[0][1] == None``) as the
+        slot's unanswered choice (``_slot_choice``), where the predicate
+        models it (``_answer_list_reads``: the read is None-safe on an
+        unanswered slot); ``None`` otherwise. A skipped or blank list under it
+        raises or is unknown as for any read of it (``_place_raises``,
+        ``_lower_kleene``)."""
+        if len(node.ops) != 1 or not isinstance(node.ops[0], NONE_TEST_OPS):
+            return None
+        left, right = node.left, node.comparators[0]
+        if is_none_literal(left) == is_none_literal(right):
+            return None
+        read = right if is_none_literal(left) else left
+        if id(read) not in self._predicate_slot_safe:
+            return None
+        unanswered = self._slot_of(read, local_bindings)
+        if unanswered is None:
+            return None
+        return unanswered if isinstance(node.ops[0], (ast.Is, ast.Eq)) else Not(unanswered)
 
     def _slot_of(self, read: ast.AST, local_bindings: dict[str, int]) -> BoolRef | None:
         """The unanswered choice of the slot an answer-list read names;
-        ``None`` when an index does not resolve."""
+        ``None`` when an index does not resolve, or names no slot the model
+        holds: one past the group's or matrix's size raises ``IndexError`` at
+        runtime, and a negative one counts from the end, which the model
+        holds under its own index only. The condition then does not lower
+        and is reported (``_record_unlowered``)."""
         found = self._answer_read(read)
         if found is None:
             return None
         index = [self._resolve_int_const(node, local_bindings) for node in found[1]]
-        if any(i is None for i in index):
+        if any(i is None or not 0 <= i < extent for i, extent in zip(index, self._slot_extents(found[0]), strict=True)):
             return None
         return self._slot_choice(found[0], *index)
+
+    def _slot_extents(self, item_id: str) -> list[int]:
+        """How many slots an answer list holds along each index: a
+        QuestionGroup's questions, a MatrixQuestion's rows and columns."""
+        details = self.item_details[item_id]
+        if self._is_question_group(item_id):
+            return [details.get("questions_len") or 0]
+        return [details.get("rows_len") or 0, details.get("cols_len") or 0]
 
     def _slots_a_read_may_take(self, read: ast.AST) -> list[BoolRef]:
         """The slots a read may name: its literal one, or, along an index a
@@ -8179,12 +7918,7 @@ class StaticBuilder:
         if found is None:
             return []
         item_id, nodes = found
-        details = self.item_details[item_id]
-        extents = (
-            [details.get("questions_len") or 0]
-            if self._is_question_group(item_id)
-            else [details.get("rows_len") or 0, details.get("cols_len") or 0]
-        )
+        extents = self._slot_extents(item_id)
         axes = []
         for node, extent in zip(nodes, extents, strict=True):
             i = self._resolve_int_const(node, {})
@@ -8235,7 +7969,8 @@ class StaticBuilder:
         target: ``=``, ``+=``, a tuple or ``for`` target, or one answer of it,
         ``X.outcome[i] = v``), computed once: their
         None-ness can change mid-walk. A store through anything but an item id
-        (``alias.outcome = 1``) could write any item, so then every item counts."""
+        (``alias.outcome = 1``) may write each item an alias can hold
+        (``_aliased_items``), so then those count too."""
         if self._code_written is None:
             written: set[str] = set()
             for code in [self.state.get_code_init() or ""] + [
@@ -8245,10 +7980,10 @@ class StaticBuilder:
                 if tree is None:
                     continue
                 for name in self._stored_outcomes(tree):
-                    if name not in self.item_details:
-                        self._code_written = set(self.item_details)
-                        return self._code_written
-                    written.add(name)
+                    if name in self.item_details:
+                        written.add(name)
+                    else:
+                        written |= self._aliased_items
             self._code_written = written
         return self._code_written
 
@@ -8906,7 +8641,7 @@ class StaticBuilder:
         assignments it guards (``_CodeReads``, #1776).
         """
         return self._compile_conditions(
-            item_id, conditions, kind, record_wide=False, blank=not code_guard
+            item_id, conditions, kind, record_gaps=False, blank=not code_guard
         )[0]
 
     def compile_conditions_exactly(
@@ -8921,21 +8656,19 @@ class StaticBuilder:
         postcondition to its acceptance (see :meth:`compile_postcondition_truth`
         for the truth of a postcondition).
 
-        A condition Z3 cannot express lowers to ``None`` and is left out of the
-        conjunction, and one whose raise on a skipped item the model cannot
-        place on a condition leaf (``_place_raises``: a read through a call, a
-        container, a subscript, a ternary or a comprehension) lowers wide
-        (#1775, #1779), so the formula is
-        WIDER than the real one whenever the flag is ``False``. Its consumers
-        must then refuse any verdict that only a narrower formula could prove: ``ItemClassifier`` claims no ALWAYS
-        precondition and no TAUTOLOGICAL / globally-true postcondition on an
-        inexact formula (#1164), while NEVER and INFEASIBLE, which a wider
-        formula still proves, stand. A wide condition is recorded as a coverage
-        gap carrying ``wide_items`` here, so the withheld verdict surfaces as an
-        ``inexact_condition`` warning (#1815). Where an inexact P is an ASSUMPTION rather
-        than the thing classified, see :meth:`item_implication`.
+        A condition Z3 cannot express (one outside the verified grammar among
+        them) lowers to ``None`` and is left out of the conjunction, so the
+        formula is WIDER than the real one whenever the flag is ``False``. Its
+        consumers must then refuse any verdict that only a narrower formula
+        could prove: ``ItemClassifier`` claims no ALWAYS precondition and no
+        TAUTOLOGICAL / globally-true postcondition on an inexact formula
+        (#1164), while NEVER and INFEASIBLE, which a wider formula still
+        proves, stand. Every condition left out is recorded as a coverage gap
+        here, so the withheld verdict is never silent (#1815). Where an inexact
+        P is an ASSUMPTION rather than the thing classified, see
+        :meth:`item_implication`.
         """
-        return self._compile_conditions(item_id, conditions, kind, record_wide=True)
+        return self._compile_conditions(item_id, conditions, kind, record_gaps=True)
 
     def compile_postcondition_truth(self, item_id: str, conditions: list[dict[str, Any]]) -> BoolRef:
         """The postconditions all evaluate True (not merely accepted).
@@ -8947,11 +8680,14 @@ class StaticBuilder:
         under the precondition rule, in the owner's context.
 
         Its exactness is the acceptance's (:meth:`compile_conditions_exactly`):
-        both are exact exactly when every raise is placed (``_place_raises``
-        does not depend on the kind). Records no
-        gap; the acceptance records the postcondition's own.
+        both lower whole exactly when the same conditions do. Records no gap;
+        the acceptance records the postcondition's own.
         """
-        return self._compile_conditions(item_id, conditions, "precondition", record_wide=False)[0]
+        outer, self._lowering_truth = self._lowering_truth, True
+        try:
+            return self._compile_conditions(item_id, conditions, "precondition", record_gaps=False)[0]
+        finally:
+            self._lowering_truth = outer
 
     def _compile_conditions(
         self,
@@ -8959,12 +8695,12 @@ class StaticBuilder:
         conditions: list[dict[str, Any]],
         kind: ConditionKind,
         *,
-        record_wide: bool,
+        record_gaps: bool,
         blank: bool = True,
     ) -> tuple[BoolRef, bool]:
-        """The body of :meth:`compile_conditions_exactly`; ``record_wide`` records
-        each wide condition as a ``wide_items`` coverage gap of ``item_id``;
-        ``blank`` models blank answers (``_lower_kleene``).
+        """The body of :meth:`compile_conditions_exactly`; ``record_gaps`` records
+        each condition left out or read unverified as a coverage gap of
+        ``item_id``; ``blank`` models blank answers (``_lower_kleene``).
 
         The lowering is memoised once the build is complete (#2246), because
         the classifier, the lints, the guard tree and the Global and
@@ -8974,23 +8710,21 @@ class StaticBuilder:
         conditions read are fixed per item (``_enter_submission``), any other
         compile reads the final ones, and the shared choices are one per item.
         What a compile mints fresh (``_mint``: ``answered@X#n``, a code-written
-        item's ``skipped@`` / ``blank@`` / ``text@`` and the ``loose@`` pair)
+        item's ``skipped@`` / ``blank@``)
         is minted again on every hit and substituted into the cached formula,
         so each compile answers a formula over its own fresh symbols, as an
         uncached compile does, and two compiles conjoined stay independent.
         Only a top-level compile is cached, never one made while another
-        predicate is being lowered. A hit still records the gaps when
-        ``record_wide`` asks for them (wide items, undecided reads, a fault
-        while lowering), so a ``record_wide=False`` compile that filled the
-        cache first never hides one (``_record_coverage_gap`` is
-        de-duplicated, so a repeat records nothing twice). The text model's
-        shared symbols (``str@`` per term and literal set, ``eq@``, an answer's
-        ``stored@`` Int) are one per builder, like the item Ints they stand
-        beside, so they are kept; only the fresh ``str@#n`` of an open read is
-        minted (``_mint``)."""
+        predicate is being lowered. A postcondition's truth is keyed apart
+        from a gate of the same text: the two read the item's own answer
+        differently (``_unverified_condition_reads``). A hit still records the gaps when
+        ``record_gaps`` asks for them (a condition outside the grammar, a fault
+        while lowering, an unverified read), so a ``record_gaps=False`` compile
+        that filled the cache first never hides one (``_record_coverage_gap`` is
+        de-duplicated, so a repeat records nothing twice)."""
         _require_condition_kind(kind)
         predicates = tuple(condition.get("predicate", "") for condition in conditions)
-        key = (item_id, predicates, kind, blank)
+        key = (item_id, predicates, kind, blank, self._lowering_truth)
         cacheable = self._built and not self._lowering_predicate
         cached = self._compiled_conditions.get(key) if cacheable else None
         if cached is None:
@@ -9007,26 +8741,30 @@ class StaticBuilder:
         else:
             formula, exact, gaps, minted = cached
             formula = self._remint(formula, minted)
-        if record_wide:
-            for idx, wide, undecided, failed, unverified in gaps:
+        if record_gaps:
+            # A condition outside the verified grammar is recorded here too, so
+            # a Textarea owner's (the build pass skips it) is never silent.
+            for idx, predicate in enumerate(predicates):
+                tree = self._parsed(predicate, "eval") if predicate else None
+                construct = None if tree is None else self._outside_grammar(predicate, tree)
+                if construct is not None and not self._reported_unsafe(predicate):
+                    self._record_coverage_gap(item_id, kind, idx, [construct], outside_grammar=construct)
+            for idx, failed, unverified in gaps:
                 if failed:
                     # A fault in the lowering is a skipped condition, never a silent one.
                     self._record_coverage_gap(item_id, kind, idx, ["Error"])
+                elif not unverified:
+                    # Left out whole without a fault: named by its cause
+                    # (the build pass names it first where it lowers the owner).
+                    self._record_unlowered(item_id, kind, idx, predicates[idx])
                 else:
                     # Recorded where exactness is decided, so every owner the
                     # classifier judges is covered, Textarea items included (the
-                    # build pass skips them): a withheld verdict is never silent
-                    # (#1815), and neither is a comparison with text left
-                    # undecided (``_note_undecided``).
-                    self._record_coverage_gap(
-                        item_id,
-                        kind,
-                        idx,
-                        [],
-                        wide_items=wide,
-                        undecided_reads=undecided,
-                        unverified_reads=unverified,
-                    )
+                    # build pass skips them). A name that resolves to nothing is
+                    # reported as one (``undefined_name``), not here again.
+                    named = [name for name in unverified if not self._is_undefined_name(name)]
+                    if named:
+                        self._record_coverage_gap(item_id, kind, idx, [], unverified_reads=named)
         return formula, exact
 
     def _mint(self, make: Callable[[], Any]) -> Any:
@@ -9057,9 +8795,9 @@ class StaticBuilder:
         self, item_id: str, predicates: tuple[str, ...], kind: ConditionKind, blank: bool
     ) -> tuple[BoolRef, bool, tuple[_ConditionGap, ...]]:
         """Lower ``item_id``'s ``predicates`` (``_compile_conditions``):
-        ``(conjunction of those that lowered, whether every one lowered exact,
-        each condition's gap: (index, wide items, undecided reads, whether its
-        lowering failed))``."""
+        ``(conjunction of those that lowered, whether every one lowered,
+        each condition's gap: (index, whether its lowering failed, its
+        unverified reads))``."""
         # After the build, an item's own conditions read the versions of its
         # submission, not the final ones (#1838, ``_enter_submission``). The
         # walk may ask the item later instead, once a later codeBlock made its
@@ -9088,13 +8826,14 @@ class StaticBuilder:
             if not late:
                 self._uncoded_gates.setdefault(item_id, self._place_gates_uncoded[item_id])
                 return formula, exact, gaps
-            later, _, _ = self._lower_conditions_at(item_id, predicates, kind, blank, late=True)
+            later, later_exact, later_gaps = self._lower_conditions_at(item_id, predicates, kind, blank, late=True)
             later = And(self._late_candidates[item_id], later)
             self._uncoded_gates.setdefault(item_id, Or(self._place_gates_uncoded[item_id], later))
             answered = self._code_answered(item_id)
             if answered is not None:
                 later = And(Not(answered), later)
-            return Or(formula, later), exact, gaps
+            # A gate the later state leaves out is wider there: no ALWAYS (#1815).
+            return Or(formula, later), exact and later_exact, _merge_gaps(gaps, later_gaps)
         if not late:
             return self._lower_conditions_at(item_id, predicates, kind, blank, late=False)
         # Asked at its place (the gate holds there), the item's other
@@ -9181,21 +8920,21 @@ class StaticBuilder:
         try:
             for idx, predicate in enumerate(predicates):
                 if predicate:
-                    compiled, wide = self._compile_predicate(predicate, item_id, kind, blank=blank)
-                    undecided, failed, unverified = self._last_compile
-                    # An undecided read leaves the condition wider than it is:
-                    # its consumers claim only what a wider formula proves. An
-                    # unverified read (#2492) does not: the condition is exact
-                    # in every world the model admits; the free Int only admits
-                    # more worlds than the walk has, which weakens no verdict
-                    # (a contradiction through it is just not found), so only
-                    # the check it could not make is reported.
-                    if compiled is None or wide or undecided:
+                    compiled = self._compile_predicate(predicate, item_id, kind, blank=blank)
+                    failed, unverified = self._last_compile
+                    # An unverified read (#2492) leaves the condition out
+                    # whole, as one outside the grammar is: nothing is claimed
+                    # through it, and its gap names what it read.
+                    if compiled is None:
                         exact = False
-                    if compiled is not None:
+                    else:
                         compiled_conditions.append(compiled)
-                    if failed or (compiled is not None and (wide or undecided or unverified)):
-                        gaps.append((idx, wide or None, list(undecided) or None, failed, list(unverified) or None))
+                    if failed or unverified:
+                        gaps.append((idx, failed, list(unverified) or None))
+                    elif compiled is None and blank:
+                        # Left out without a fault: named by its cause when
+                        # recorded (``_record_unlowered``).
+                        gaps.append((idx, False, None))
         finally:
             self._lowering_late = outer_late
             if outer_versions is not None:
@@ -9222,19 +8961,26 @@ class StaticBuilder:
 
     def _lower_predicate(
         self, tree: ast.AST, context: str, kind: ConditionKind, *, blank: bool = True
-    ) -> tuple[BoolRef | None, list[str]]:
+    ) -> BoolRef | None:
         """Lower one predicate, with the None tests it may model (``_lower_none_test``),
         the skipped items it can see (``_skippable_reads``) and, when ``blank``,
-        the items it may read blank (``_lower_kleene``): ``(formula, the items
-        whose raise on None leaves it wider than the gate)``; an empty list
-        means the formula is exact.
+        the items it may read blank (``_lower_kleene``); ``None`` when it does
+        not lower whole, or reads a variable version or an answer that is no
+        verified whole number (``_unverified_condition_reads``).
 
         Each node lowers two-sided (``_Outcome``, #1779), so a raise on a
         skipped item's None (#1775) is exact wherever it sits, and the kind
         applies once at the root: a precondition lowers to the condition being
         True (a blank leaf, like a raise, fails it); a postcondition to its
         acceptance, not False (a blank leaf, like a raise, waives it), #1784.
-        Only a raise ``_place_raises`` cannot place widens it.
+
+        Every raise of a predicate that lowers sits on a condition leaf
+        (``_place_raises``). One that cannot be placed occurs only in a
+        codeBlock ``if`` test (no ``blank`` model), which the verified
+        condition grammar does not judge: the test is then left out whole. In
+        a condition, which that grammar judged first, it is a fault
+        (``_UnplacedRaise``), reported as one and never lowered wider or
+        narrower than the runtime.
 
         Re-entrant through the helpers it calls; the state it sets is restored.
         """
@@ -9243,7 +8989,6 @@ class StaticBuilder:
             self._predicate_answered,
             self._predicate_reads_variables,
             self._predicate_skipped,
-            self._predicate_raising,
             self._lowering_predicate,
             self._predicate_slot_safe,
             self._predicate_list_none,
@@ -9257,13 +9002,17 @@ class StaticBuilder:
             self._predicate_reads_variables = bool(name_reads(tree) - outcome_reads(tree))
             self._lowering_predicate = True
             self._predicate_blank, self._model_blank = {}, blank
-            try:
-                safe, raising, parents = self._skippable_reads(tree, context)
-                list_raising, slot_raising, self._predicate_slot_safe, none_tested = self._answer_list_reads(
-                    tree, context, parents
-                )
-            except _UnmodelledAnswerRead:
-                return None, []
+            unverified = self._unverified_condition_reads(
+                tree, context, own_submitted=kind == "postcondition" or self._lowering_truth
+            )
+            if unverified:
+                if self._unverified_reads is not None:
+                    self._unverified_reads.extend(name for name in unverified if name not in self._unverified_reads)
+                return None
+            safe, raising, parents = self._skippable_reads(tree, context)
+            list_raising, slot_raising, self._predicate_slot_safe, none_tested = self._answer_list_reads(
+                tree, context, parents
+            )
             scalar_raised = {item_id for item_id, _ in raising}
             raised = sorted(scalar_raised | {item_id for item_id, _ in list_raising})
             skippable_lists = {item for item in none_tested if self._whole_answer_skippable(item, context)}
@@ -9277,39 +9026,26 @@ class StaticBuilder:
             self._predicate_list_none = {
                 item: self._answer_list_none(item, context, choices) for item in none_tested
             }
-            # A variable's ``None`` raises as a skipped item's does; an unbound
-            # one at any read, as evaluating the read raises (#2258).
-            none_reads, unbound_reads = self._variable_raising_reads(tree, context, parents, choices)
+            # An unbound variable raises at any read, as evaluating it does (#2258).
+            unbound_reads = self._unbound_reads(tree, context, parents, choices)
             placed, placed_slots, unplaced = self._place_raises(
-                raising + none_reads, list_raising + unbound_reads, slot_raising, choices, parents
+                raising, list_raising + unbound_reads, slot_raising, choices, parents
             )
             self._predicate_slot_safe = self._predicate_slot_safe | placed_slots
-            waived: list[BoolRef] = []
-            if kind == "precondition":
-                self._predicate_raising, wide = self._wrap_unplaced(unplaced, choices, parents)
-            else:
-                self._predicate_raising = {}
-                waived, wide = self._waive_unplaced(unplaced, choices)
-            loose = self._loose_leaves(unplaced, choices, parents)
-            # A variable's unplaced raise names no item: it is an undecided
-            # read of the variable instead (``inexact_condition``).
-            for read in wide:
-                if read[:1] in ("$", "!"):
-                    self._note_undecided(read[1:])
-            wide = [read for read in wide if read[:1] not in ("$", "!")]
-            lowered = self._lower_kleene(tree, context, placed, loose)
+            lowered = self._lower_kleene(tree, context, placed)
             if lowered is None:
-                return None, wide
-            if kind == "precondition":
-                return lowered.true, wide
-            return (Or(lowered.accepted, *waived) if waived else lowered.accepted), wide
+                return None
+            if unplaced:
+                if blank:
+                    raise _UnplacedRaise(context, kind)
+                return None
+            return lowered.true if kind == "precondition" else lowered.accepted
         finally:
             (
                 self._none_guarded,
                 self._predicate_answered,
                 self._predicate_reads_variables,
                 self._predicate_skipped,
-                self._predicate_raising,
                 self._lowering_predicate,
                 self._predicate_slot_safe,
                 self._predicate_list_none,
@@ -9328,35 +9064,11 @@ class StaticBuilder:
             parts.append(self._blank_choice(item_id))
         return self._disjoin(parts)
 
-    def _loose_leaves(
-        self,
-        unplaced: list[tuple[str | None, ast.AST]],
-        choices: dict[str, BoolRef],
-        parents: dict[ast.AST, ast.AST],
-    ) -> dict[int, list[BoolRef]]:
-        """The condition leaves holding a raise ``_place_raises`` could not
-        place, with the skip choices under which it may happen.
-
-        Such a raise is lowered wide only for the strict evaluation, where a
-        raise is fatal (a precondition fails, a postcondition is waived at its
-        root): any value the leaf takes there is wider than the runtime. Reached
-        after an unknown operand the runtime reads it as unknown instead, and a
-        False there could settle an ``and`` or make a later raise fatal, so
-        ``_lower_kleene`` frees the leaf's lenient outcome under these choices.
-        """
-        loose: dict[int, list[BoolRef]] = {}
-        for key, node in unplaced:
-            skips = [choices[key]] if key is not None else self._slots_a_read_may_take(node)
-            if skips:
-                loose.setdefault(id(self._condition_leaf(node, parents)), []).extend(skips)
-        return loose
-
     def _lower_kleene(
         self,
         node: ast.AST,
         context: str,
         placed: dict[int, list[tuple[int | None, bool, BoolRef]]],
-        loose: dict[int, list[BoolRef]],
     ) -> _Outcome | None:
         """Lower ``node`` to its runtime outcome (``_Outcome``) with Kleene
         semantics for blank answers (#1784) and Python's for raises (#1779).
@@ -9372,19 +9084,16 @@ class StaticBuilder:
         ``_leaf_raise``) is True on ``Not(B) ∧ Not(R) ∧ L``, accepted (not
         False) on ``B ∨ R ∨ L``, and raises on ``Not(B) ∧ R``: a blank leaf is
         unknown before anything is evaluated. Junctions combine as the runtime
-        short-circuits (``_outcome_junction``, ``_outcome_not``). A leaf
-        holding a raise that cannot be placed (``loose``, ``_loose_leaves``)
-        takes any lenient outcome where that raise may happen: fresh Bools,
-        wider, never narrower.
+        short-circuits (``_outcome_junction``, ``_outcome_not``).
         """
         if isinstance(node, ast.BoolOp):
-            parts = [self._lower_kleene(value, context, placed, loose) for value in node.values]
+            parts = [self._lower_kleene(value, context, placed) for value in node.values]
             # All operands or nothing (#1164, see ``_ast_to_z3_bool``).
             if any(part is None for part in parts):
                 return None
             return _outcome_junction(isinstance(node.op, ast.And), parts)  # type: ignore[arg-type]
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
-            operand = self._lower_kleene(node.operand, context, placed, loose)
+            operand = self._lower_kleene(node.operand, context, placed)
             return None if operand is None else _outcome_not(operand)
         leaf = self._text_leaf(node)
         if leaf is None:
@@ -9407,55 +9116,29 @@ class StaticBuilder:
         any_blank = self._disjoin(blanks) if blanks else None
         fails = [f for f in (any_blank, raises) if f is not None]
         if not fails:
-            outcome = _Outcome(leaf, leaf)
-        else:
-            if raises is not None and any_blank is not None:
-                raises = And(Not(any_blank), raises)
-            outcome = _Outcome(And(*[Not(f) for f in fails], leaf), Or(*fails, leaf), raises)
-        if id(node) not in loose:
-            return outcome
-        may_raise = self._disjoin(loose[id(node)])
-
-        def mint() -> tuple[BoolRef, BoolRef]:
-            self._loose_count += 1
-            # ``@`` cannot occur in an item id, so no item or variable shares the name.
-            return (
-                Bool(f"loose@true@{context}#{self._loose_count}", self.ctx),
-                Bool(f"loose@accepted@{context}#{self._loose_count}", self.ctx),
-            )
-
-        free_true, free_accepted = self._mint(mint)
-        lenient = (If(may_raise, free_true, outcome.true), If(may_raise, free_accepted, outcome.accepted))
-        return _Outcome(outcome.true, outcome.accepted, outcome.raises, lenient)
+            return _Outcome(leaf, leaf)
+        if raises is not None and any_blank is not None:
+            raises = And(Not(any_blank), raises)
+        return _Outcome(And(*[Not(f) for f in fails], leaf), Or(*fails, leaf), raises)
 
     def _text_leaf(self, leaf: ast.AST) -> BoolRef | None:
-        """The truth of a condition leaf that compares a Textarea's text with
-        literals (#2241), or None when ``leaf`` is not that shape.
+        """The truth of a condition leaf that compares a Textarea's answer with
+        whole numbers (#2241), or None when ``leaf`` is not that shape.
 
-        Free text has no Int (``_ast_to_z3``), so such a leaf is lowered on its
-        own and the rest of the condition still lowers: a contradiction on a
-        coded answer beside it stays provable. The shape is one ``==`` / ``!=``
-        with a literal, or ``in`` / ``not in`` a literal list, on
-        ``t.outcome`` (``_literal_values``: a negative number or a list of
-        them is a literal too): neither raises on a string or on ``None``, so
-        the leaf is True or False and nothing else. Any other leaf reading the
-        text (a call, an ordering, arithmetic, a method) is not this shape and
-        does not lower.
-
-        An answer to a Textarea is a string (``domain_validator``) and a
-        skipped one is ``None``; neither equals a number. So for a Textarea no
-        code writes, the numbers in the literals are dropped, and a leaf with
-        none left is decided: ``t.outcome == 1`` and ``t.outcome in [1, 2]``
-        are False, ``!=`` / ``not in`` True (so is ``in []`` whatever writes
-        it). What is left is one Bool per (Textarea, literal set),
-        ``_text_choice``, shared by every condition, and ``!=`` / ``not in``
-        is its negation: the same comparison in two gates (a block's
-        precondition composed into each member) is one fact, and
-        ``t == "a" or t != "a"`` always holds. A blank answer still makes the
-        leaf unknown (``_lower_kleene``). A Textarea a codeBlock or codeInit
-        stores into gets a fresh Bool per leaf instead, since the write can
-        change it between two conditions (as ``_skipped_choice`` does), and
-        is never decided by the numbers.
+        Free text has no Int (``_ast_to_z3``), so such a leaf is decided on
+        its own and the rest of the condition still lowers: a contradiction on
+        a coded answer beside it stays provable. The shape is one ``==`` /
+        ``!=`` with a whole-number literal, or ``in`` / ``not in`` a literal
+        list of them, on ``t.outcome`` (``_literal_values``: a negative
+        number counts). An answer to a Textarea is a string
+        (``domain_validator``) and a skipped one is ``None``; neither equals
+        a number and neither raises here, so ``t.outcome == 1`` and
+        ``t.outcome in [1, 2]`` are False, ``!=`` / ``not in`` True (so is
+        ``in []`` whatever writes it). A blank answer still makes the leaf
+        unknown (``_lower_kleene``). A Textarea a codeBlock or codeInit stores
+        into may hold a number, so there the leaf is not decided and does not
+        lower. A comparison of the text with text is outside the verified
+        grammar and never reaches the lowering (``_outside_grammar``).
         """
         if not (isinstance(leaf, ast.Compare) and len(leaf.ops) == 1):
             return None
@@ -9466,32 +9149,18 @@ class StaticBuilder:
             if item_id is None:
                 item_id, other = self._is_textarea_outcome_ref(right), left
             values = self._literal_values(other, scalar=True) if item_id is not None else None
-            # ``t.outcome == None`` is a None test (``_lower_none_test``).
-            if values is None or values == [None]:
-                return None
         elif isinstance(op, (ast.In, ast.NotIn)):
             item_id = self._is_textarea_outcome_ref(left)
             values = self._literal_values(right, scalar=False) if item_id is not None else None
-            if values is None:
-                return None
         else:
             return None
+        # ``t.outcome == None`` is a None test (``_lower_none_test``).
+        if values is None or not all(type(value) is int for value in values):
+            return None
         negated = isinstance(op, (ast.NotEq, ast.NotIn))
-        if not values:
-            return BoolVal(negated, self.ctx)
-        if item_id in self._code_written_items():
-            def mint() -> BoolRef:
-                self._text_count += 1
-                # ``@`` cannot occur in an item id, so no item or variable shares the name.
-                return Bool(f"text@{item_id}#{self._text_count}", self.ctx)
-
-            fresh = self._mint(mint)
-            return Not(fresh) if negated else fresh
-        texts = frozenset(v for v in values if v is None or isinstance(v, str))
-        if not texts:
-            return BoolVal(negated, self.ctx)
-        choice = self._text_choice(item_id, texts)  # type: ignore[arg-type]
-        return Not(choice) if negated else choice
+        if values and item_id in self._code_written_items():
+            return None
+        return BoolVal(negated, self.ctx)
 
     @staticmethod
     def _literal_values(node: ast.AST, *, scalar: bool) -> list[Any] | None:
@@ -9511,18 +9180,6 @@ class StaticBuilder:
             return None
         return members
 
-    def _text_choice(self, item_id: str, texts: frozenset[str | None]) -> BoolRef:
-        """Whether Textarea ``item_id``'s outcome is one of ``texts``: one Bool
-        per (item, literal set) for the whole questionnaire (``_text_leaf``),
-        like an answer's one Int."""
-        choices = self._text_choices.setdefault(item_id, {})
-        choice = choices.get(texts)
-        if choice is None:
-            # ``@`` cannot occur in an item id, so no item or variable shares
-            # the name; no ``#``, since one Bool serves every lowering.
-            choice = choices[texts] = Bool(f"text@{item_id}@{len(choices)}", self.ctx)
-        return choice
-
     def _blank_operands(self, leaf: ast.AST, context: str) -> set[str]:
         """The items whose blank answer makes ``leaf`` unknown (#1784): what it
         reads as ``X.outcome`` (``FlowProcessor``'s leaf operands), less what
@@ -9537,42 +9194,41 @@ class StaticBuilder:
 
     def _compile_predicate(
         self, predicate: str, context: str, kind: ConditionKind, *, blank: bool = True
-    ) -> tuple[BoolRef | None, list[str]]:
-        """Compile a predicate string: ``(Z3 formula or None, the items that leave it
-        wider than the condition)`` (``_lower_predicate``).
+    ) -> BoolRef | None:
+        """Compile a predicate string to its Z3 formula, or ``None`` when it does
+        not lower whole (``_lower_predicate``).
 
-        What it reads undecided and whether it failed are its own, left in
-        ``_last_compile``: a compile nested in another (a postcondition's
-        blank acceptance, ``_blank_acceptance``) restores the outer one's on
-        the way out, adding its undecided reads to them, since its formula is
-        part of the outer one, but never its failure. The variables it read at
-        a version the model does not lower (``_note_unverified``, #2492) are
-        its own the same way."""
-        outer_reads, outer_failed = self._undecided_reads, self._compile_failed
+        Whether it failed is its own, left in ``_last_compile``: a compile
+        nested in another (a postcondition's blank acceptance,
+        ``_blank_acceptance``) restores the outer one's on the way out. What it
+        read that is no verified whole number (``_unverified_condition_reads``,
+        #2492) is its own too, and is added to the outer compile's, since its
+        formula is part of the outer one."""
+        outer_failed = self._compile_failed
         outer_unverified, self._unverified_reads = self._unverified_reads, []
-        self._undecided_reads, self._compile_failed = [], False
+        self._compile_failed = False
         try:
             tree = self._parsed(predicate, "eval")
             if tree is None:
                 # ``unsafe_code`` reports a predicate that does not parse.
-                return None, []
+                return None
+            if blank and self._outside_grammar(predicate, tree) is not None:
+                # The build reported it (``_build_condition_constraint``). A
+                # compile without blanks is a codeBlock ``if`` test
+                # (``compile_conditions(code_guard=True)``): the codeBlock
+                # grammar, which the lowering holds, judges it, not this one.
+                return None
             return self._lower_predicate(tree.body, context, kind, blank=blank)
         except Exception as e:
             self.logger.error(f"Error compiling a predicate in context {context}: {type(e).__name__}")
             self._compile_failed = not self._reported_unsafe(predicate)
-            return None, []
+            return None
         finally:
-            # The build already reported this condition's refusals (#1799, #1867).
-            self._distinct_refusals.pop(context, None)
-            self._ternary_refusals.pop(context, None)
-            reads, failed = self._undecided_reads or [], self._compile_failed
-            unverified = self._unverified_reads or []
-            self._last_compile = (reads, failed, unverified)
-            if outer_reads is not None:
-                outer_reads.extend(name for name in reads if name not in outer_reads)
+            failed, unverified = self._compile_failed, self._unverified_reads or []
+            self._last_compile = (failed, unverified)
             if outer_unverified is not None:
                 outer_unverified.extend(name for name in unverified if name not in outer_unverified)
-            self._undecided_reads, self._compile_failed = outer_reads, outer_failed
+            self._compile_failed = outer_failed
             self._unverified_reads = outer_unverified
 
     def debug_dump(self) -> str:
