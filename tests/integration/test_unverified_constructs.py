@@ -576,6 +576,70 @@ RAISE_BESIDE_AN_UNTRACKED_READ: dict[str, tuple[list[dict], dict[str, list], str
         {"q": [1, 2], "g": [1]},
         "bad = {[]}\nn = 1\n",
     ),
+    "an_answer_another_block_read_before_it_was_asked": (
+        [
+            _radio_item("a", codeBlock="if q.outcome != 1:\n    v = 1\n"),
+            _radio_item("q", codeBlock="if q.outcome > 1:\n    v = 0\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"a": [1], "q": [1, 2], "g": [1]},
+        "v = 0\n",
+    ),
+    "a_name_a_stopped_code_init_left_unbound_read_by_a_condition": (
+        [
+            _radio_item("q", codeBlock="v = 0\nif q.outcome < 0:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "g.outcome == 1 and n == n and v == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "g": [1]},
+        "v = 0\nbad = {[]}\nn = 1\n",
+    ),
+    "a_comment_whose_block_tests_its_own_answer": (
+        [
+            {"id": "c", "kind": "Comment", "title": "c", "codeBlock": "if not c.outcome and c.outcome != 0:\n    v = 1\n"},
+            _radio_item("q", codeBlock="if q.outcome < 0:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "g.outcome == 1 and v == 1", "hint": "h"}]),
+        ],
+        {"c": [None], "q": [1, 2], "g": [1]},
+        "v = 0\n",
+    ),
+    "a_dunder_name_code_init_binds_read_by_a_condition": (
+        [
+            _radio_item("q", codeBlock="if q.outcome < 0:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item(
+                "g",
+                postcondition=[{"predicate": "g.outcome == 1 and __conditional_annotations__ == 1 and v == 1", "hint": "h"}],
+            ),
+        ],
+        {"q": [1, 2], "g": [1]},
+        "v = 0\n__conditional_annotations__ = 1\n",
+    ),
+    "an_answer_a_condition_changes_through_a_method": (
+        [
+            _radio_item("q", codeBlock="if q.outcome > 1:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("m", postcondition=[{"predicate": "q.from_outcome(2) is None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "q.outcome == 2 and v == 0", "hint": "h"}]),
+        ],
+        {"q": [1], "m": [1], "g": [1]},
+        "v = 0\n",
+    ),
+    "an_answer_a_condition_stores_through_a_comprehension": (
+        [
+            _radio_item("q", codeBlock="if q.outcome > 1:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("m", postcondition=[{"predicate": "[1 for p in [q] for p.outcome in [2]]", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "q.outcome == 2 and v == 0", "hint": "h"}]),
+        ],
+        {"q": [1], "m": [1], "g": [1]},
+        "v = 0\n",
+    ),
+    "a_comment_read_by_a_condition": (
+        [
+            _radio_item("q", codeBlock="if q.outcome < 0:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            {"id": "c", "kind": "Comment", "title": "c"},
+            _radio_item("g", postcondition=[{"predicate": "g.outcome == 1 and v + 0 * c.outcome == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "c": [None], "g": [1]},
+        "v = 0\n",
+    ),
     "a_copy_assigned_again_before_the_test": (
         [
             _radio_item("q"),

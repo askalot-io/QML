@@ -746,9 +746,8 @@ class _CodeReads:
         one that may hold a ``None`` or no whole number
         (``StaticBuilder._possibly_none_names``, ``_non_number_variables``), one
         another item's code binds (read at a version the walk may not hold,
-        ``_binding_units``), one the sandbox or the runner binds, one codeInit
-        binds unless codeInit certainly runs whole
-        (``StaticBuilder._unbound_init_names``), and, to a fixed point, one a
+        ``_binding_units``), one the sandbox or the runner binds, and, to a
+        fixed point, one a
         top-level assignment computes from anything but whole-number
         literals, arithmetic and variables outside this set."""
         if self._untrusted is None:
@@ -762,7 +761,6 @@ class _CodeReads:
                 # A name the sandbox or the runner binds is theirs, whatever code assigns it.
                 | _sandbox_names()
                 | _RUNNER_NAMES
-                | builder._unbound_init_names()
             )
             plain = (ast.Constant, ast.Name, ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop, ast.expr_context)
             changed = True
@@ -799,11 +797,21 @@ class _CodeReads:
         otherwise than the runtime claims nothing through it: what the
         branch does, a test around it, a statement before it that stops the
         block where the model does not. Only a block held whole may lose
-        that cover; and none at all while some code of the questionnaire
-        does not compile (``StaticBuilder._code_compiles``), since a unit Python
-        refuses binds nothing at runtime, whatever it parses to."""
+        that cover. None may while some code of the questionnaire does not
+        compile (``StaticBuilder._code_compiles``: a unit Python refuses binds
+        nothing at runtime, whatever it parses to) or codeInit may stop
+        before its end (``_unbound_init_names``: a name it leaves unbound is
+        read as bound by any condition) or some codeBlock of the
+        questionnaire is not simple (``_all_code_simple``: a variable carries
+        what another block read otherwise than the runtime into this one)."""
         if self._held is None:
-            self._held = self._builder._code_compiles() and self._held_body(self._tree.body)
+            builder = self._builder
+            self._held = (
+                builder._code_compiles()
+                and not builder._unbound_init_names()
+                and builder._all_code_simple()
+                and self._held_body(self._tree.body)
+            )
         return self._held
 
     def _held_body(self, statements: list[ast.stmt]) -> bool:
@@ -1494,6 +1502,7 @@ class StaticBuilder:
         self._whole_number_items: frozenset[str] | None = None
         self._compiles: bool | None = None
         self._init_unbound: frozenset[str] | None = None
+        self._code_simple: bool | None = None
         self._bound_by: dict[str, set[str | None]] | None = None
         self._reset_build_state()
         self._build()
@@ -3417,6 +3426,67 @@ class StaticBuilder:
                     break
         return self._compiles
 
+    def _all_code_simple(self) -> bool:
+        """Whether every codeBlock of the questionnaire is simple: only
+        ``pass``, assignments to variables and ``if``s, over comparisons,
+        ``and`` / ``or`` / ``not``, arithmetic, whole-number literals, variables
+        and the answer of the block's own item, which is a whole-number
+        Question; no other item's name and no dunder name anywhere. Any
+        other block may hold what the model reads otherwise than the
+        runtime (another item's answer before it is asked, a Comment's
+        answer, a name the runner drops), and a variable carries that into
+        every block after it. No condition may reach into an item past its
+        answer, store into one or name a Comment either."""
+        if self._code_simple is None:
+            plain = (
+                ast.Module, ast.Pass, ast.If, ast.Assign, ast.AugAssign, ast.Name, ast.Attribute, ast.Constant,
+                ast.BoolOp, ast.UnaryOp, ast.BinOp, ast.Compare, ast.List, ast.Tuple,
+                ast.boolop, ast.unaryop, ast.operator, ast.cmpop, ast.expr_context,
+            )
+            whole = self._whole_number_questions()
+            simple = True
+            for item in self.state.get_all_items():
+                code, owner = item.get("codeBlock"), item.get("id")
+                tree = self._parsed(code, "exec") if code else None
+                if not code:
+                    continue
+                if tree is None:
+                    simple = False
+                    break
+                own_reads: set[int] = set()
+                for node in ast.walk(tree):
+                    if not isinstance(node, plain):
+                        simple = False
+                    elif isinstance(node, ast.Attribute):
+                        own = isinstance(node.value, ast.Name) and node.value.id == owner
+                        if not (own and node.attr == "outcome" and isinstance(node.ctx, ast.Load) and owner in whole):
+                            simple = False
+                        own_reads.add(id(node.value))
+                    elif isinstance(node, ast.Constant) and type(node.value) is not int:
+                        simple = False
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Name) and id(node) not in own_reads:
+                        if node.id in self.item_details or node.id.startswith("__"):
+                            simple = False
+                if not simple:
+                    break
+            # A condition that reaches into an item past its answer, or stores
+            # into one (a comprehension target), may change it with no code
+            # store; a Comment has no answer, which the model reads as a number.
+            comments = {item.get("id") for item in self.state.get_all_items() if item.get("kind") == "Comment"}
+            for details in self.item_details.values():
+                for condition in [*details["preconditions"], *details["postconditions"]]:
+                    predicate = condition.get("predicate") if isinstance(condition, dict) else None
+                    tree = self._parsed(predicate, "eval") if isinstance(predicate, str) else None
+                    if tree is None or any(
+                        (isinstance(node, ast.Attribute) and (node.attr != "outcome" or not isinstance(node.ctx, ast.Load)))
+                        or (isinstance(node, ast.Name) and node.id in comments)
+                        for node in ast.walk(tree)
+                    ):
+                        simple = False
+            self._code_simple = simple
+        return self._code_simple
+
     def _unbound_init_names(self) -> frozenset[str]:
         """The names codeInit binds that may be unbound afterwards: none
         when every statement of it is a plain assignment of whole-number
@@ -3432,7 +3502,9 @@ class StaticBuilder:
             for statement in tree.body if tree is not None else []:
                 safe = (
                     isinstance(statement, ast.Assign)
-                    and all(isinstance(target, ast.Name) for target in statement.targets)
+                    and all(
+                        isinstance(target, ast.Name) and not target.id.startswith("__") for target in statement.targets
+                    )
                     and all(
                         (isinstance(node, ast.Constant) and type(node.value) is int)
                         or (isinstance(node, ast.Name) and node.id in bound)
