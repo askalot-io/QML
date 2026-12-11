@@ -415,6 +415,13 @@ class _CodeReads:
         self._unmarked_vars: set[str] = set()
         # id(nested marking statement) -> the Bool its branch path is tied to.
         self._mark_ran: dict[int, BoolRef] = {}
+        # The reads of a variable holding exactly a top-level copy of one
+        # answer (``k = q.outcome``, not assigned again since): ``None``
+        # exactly where the answer is (``raises_exactly``).
+        self.exact_copy_reads: set[int] = set()
+        self._tree = tree
+        self._untrusted: set[str] | None = None
+        self._held: bool | None = None
         self._top: dict[int, int] = {}
         self._raised: dict[int, BoolRef | None] = {}
         # id(compound statement) -> whether it raised (``_top_level_raise``).
@@ -612,11 +619,19 @@ class _CodeReads:
         carries no ``None`` clears the mark (it always runs once reached, and a
         block that raised before it runs nothing later); one nested in a
         branch or loop keeps it, since which branch ran is not tracked here.
-        An augmented assignment reads its target: a raise where it may be
-        ``None``, and the mark stays."""
+        A marked variable assigned again without clearing the mark (``stale``)
+        may hold a number where the mark still says ``None`` (``if not
+        q.outcome: k = 0``), so a later read of it is not certain to raise
+        there: its raise is bounded by the mark, never exact
+        (``_statement_raise``). An augmented assignment reads its target: a
+        raise where it may be ``None``, and the mark stays."""
         statements = sorted(
             (n for n in ast.walk(tree) if isinstance(n, ast.stmt)), key=lambda n: (n.lineno, n.col_offset)
         )
+        stale: set[str] = set()
+        # The variables holding exactly a top-level copy of one answer
+        # (``exact_copy_reads``).
+        exact: set[str] = set()
         for statement in statements:
             if self._none_vars:
                 for node in ast.walk(statement):
@@ -628,17 +643,34 @@ class _CodeReads:
                         and self._statement_of(node) is statement
                         and not self._in_annotation(node)
                     ):
+                        if node.id in exact:
+                            self.exact_copy_reads.add(id(node))
                         effect = self._effect(node)
                         self._reads.setdefault(id(statement), []).append(
                             (
                                 node,
                                 "flow" if effect == "safe" else effect,
-                                self._certainly_evaluated(node),
+                                node.id not in stale and self._certainly_evaluated(node),
                                 self._none_vars[node.id],
                             )
                         )
                         if node.id in self._unmarked_vars:
                             self._unmarked.add(id(node))
+            bound = {
+                node.id
+                for node in ast.walk(statement)
+                if isinstance(node, ast.Name)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and self._statement_of(node) is statement
+            }
+            exact -= bound
+            if (
+                isinstance(statement, ast.Assign)
+                and id(statement) in self._top_level
+                and all(isinstance(target, ast.Name) for target in statement.targets)
+                and self.exactly_none_under_its_choice(statement.value)
+            ):
+                exact |= bound
             if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or statement.value is None:
                 continue
             if isinstance(statement, ast.AugAssign):
@@ -648,7 +680,7 @@ class _CodeReads:
                 target = statement.target
                 if isinstance(target, ast.Name) and target.id in self._none_vars:
                     self._reads.setdefault(id(statement), []).append(
-                        (target, "raise", True, self._none_vars[target.id])
+                        (target, "raise", target.id not in stale, self._none_vars[target.id])
                     )
                 continue
             carried = [
@@ -663,6 +695,9 @@ class _CodeReads:
                     for name in names:
                         self._none_vars.pop(name, None)
                         self._unmarked_vars.discard(name)
+                        stale.discard(name)
+                else:
+                    stale.update(name for name in names if name in self._none_vars)
                 continue
             mark = self._builder._disjoin([choice for _, choice in carried])
             if any(id(node) in self._unmarked for node, _ in carried):
@@ -678,7 +713,172 @@ class _CodeReads:
                 mark = And(ran, mark)
             for name in names:
                 earlier = self._none_vars.get(name)
+                if earlier is not None:
+                    # The earlier mark outlives a value this assignment replaced.
+                    stale.add(name)
                 self._none_vars[name] = mark if earlier is None else Or(earlier, mark)
+
+    def exactly_none_under_its_choice(self, node: ast.AST) -> bool:
+        """Whether ``node`` is a read ``X.outcome`` of one answer that is a whole
+        number or, exactly where its choice says (``_none_choice``), ``None``,
+        whenever this block runs: a Question with a whole-number control
+        (``StaticBuilder._whole_number_questions``; no Comment, Textarea, Range,
+        Checkbox, Switch or answer list), that no code stores into anywhere
+        (a block that writes an answer reads its own write, and one another
+        block writes is read at a version the walk may not hold), and that
+        is the block's own item: the block runs right after its submission,
+        while another item may be asked later in the walk than the build
+        passes it (a condition reading a later answer moves it), and is then
+        ``None`` here whatever it is answered."""
+        builder = self._builder
+        item_id = outcome_ref_name(node)
+        return (
+            item_id is not None
+            and item_id in builder._whole_number_questions()
+            and item_id in builder.item_vars
+            and item_id not in builder._unverified_answers
+            and item_id not in builder._code_written_items()
+            and item_id == self._context
+        )
+
+    def _untrusted_names(self) -> set[str]:
+        """The variables whose value in this block the model may not hold:
+        one that may hold a ``None`` or no whole number
+        (``StaticBuilder._possibly_none_names``, ``_non_number_variables``), one
+        another item's code binds (read at a version the walk may not hold,
+        ``_binding_units``), one the sandbox or the runner binds, one codeInit
+        binds unless codeInit certainly runs whole
+        (``StaticBuilder._unbound_init_names``), and, to a fixed point, one a
+        top-level assignment computes from anything but whole-number
+        literals, arithmetic and variables outside this set."""
+        if self._untrusted is None:
+            builder = self._builder
+            none_names, other_names = builder._non_number_variables()
+            untrusted = (
+                set(builder._possibly_none_names())
+                | set(none_names)
+                | set(other_names)
+                | {name for name, units in builder._binding_units().items() if not units <= {None, self._context}}
+                # A name the sandbox or the runner binds is theirs, whatever code assigns it.
+                | _sandbox_names()
+                | _RUNNER_NAMES
+                | builder._unbound_init_names()
+            )
+            plain = (ast.Constant, ast.Name, ast.BinOp, ast.UnaryOp, ast.operator, ast.unaryop, ast.expr_context)
+            changed = True
+            while changed:
+                changed = False
+                for statement in self._tree.body:
+                    if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or statement.value is None:
+                        continue
+                    targets = {
+                        node.id
+                        for node in ast.walk(statement)
+                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)
+                    }
+                    if targets <= untrusted:
+                        continue
+                    if any(
+                        not isinstance(node, plain)
+                        or (isinstance(node, ast.Constant) and type(node.value) is not int)
+                        or (isinstance(node, ast.Name) and (node.id in untrusted or node.id in builder.item_details))
+                        for node in ast.walk(statement.value)
+                    ):
+                        untrusted |= targets
+                        changed = True
+            self._untrusted = untrusted
+        return self._untrusted
+
+    def raises_exactly(self) -> bool:
+        """Whether an ``if`` test of this block that holds a read that may
+        raise lowers exactly beside that raise
+        (``StaticBuilder._code_branch_test``): the model holds every
+        statement of the block (``_held_body``). The free Bool such a test
+        otherwise gets covers more than the test. It keeps the branch from
+        being taken for certain, so anything in the block the model reads
+        otherwise than the runtime claims nothing through it: what the
+        branch does, a test around it, a statement before it that stops the
+        block where the model does not. Only a block held whole may lose
+        that cover; and none at all while some code of the questionnaire
+        does not compile (``StaticBuilder._code_compiles``), since a unit Python
+        refuses binds nothing at runtime, whatever it parses to."""
+        if self._held is None:
+            self._held = self._builder._code_compiles() and self._held_body(self._tree.body)
+        return self._held
+
+    def _held_body(self, statements: list[ast.stmt]) -> bool:
+        """Whether the model holds every one of ``statements`` whole: each is
+        inside the code grammar and is ``pass``, a plain or augmented
+        assignment of a held expression (``_held_expression``) to variables
+        (never into an answer), or an ``if`` whose test is a held expression
+        and whose branches are held in turn."""
+        builder = self._builder
+        for statement in statements:
+            if builder._code_outside(statement) is not None:
+                return False
+            # A dunder name may be the interpreter's own (dropped between
+            # blocks, or not assignable at all), wherever it stands.
+            if any(isinstance(node, ast.Name) and node.id.startswith("__") for node in ast.walk(statement)):
+                return False
+            if isinstance(statement, ast.Pass):
+                continue
+            if isinstance(statement, ast.If):
+                if not (
+                    self._held_expression(statement.test)
+                    and self._held_body(statement.body)
+                    and self._held_body(statement.orelse)
+                ):
+                    return False
+            elif isinstance(statement, ast.Assign):
+                if not all(isinstance(target, ast.Name) for target in statement.targets):
+                    return False
+                if not self._held_expression(statement.value):
+                    return False
+            elif isinstance(statement, ast.AugAssign):
+                if not isinstance(statement.target, ast.Name) or statement.target.id in self._untrusted_names():
+                    return False
+                if not self._held_expression(statement.value):
+                    return False
+            else:
+                return False
+        return True
+
+    def _held_expression(self, expression: ast.expr) -> bool:
+        """Whether every read in ``expression`` is a number wherever its
+        statement does not raise: it is built only of comparisons, ``and`` /
+        ``or`` / ``not``, arithmetic and whole-number literals over the block's
+        own answer where that is ``None`` exactly under its choice
+        (``exactly_none_under_its_choice``), variables that hold exactly a
+        copy of it (``exact_copy_reads``), and variables the model holds for
+        certain (none of ``_untrusted_names``). Anything else (a cell, a
+        call, a ternary, another item's answer, an answer code writes, a
+        variable another block binds) may be read as a number the runtime
+        does not hold there."""
+        builder = self._builder
+        answers: set[int] = set()
+        for node in ast.walk(expression):
+            if isinstance(node, ast.Attribute):
+                if not self.exactly_none_under_its_choice(node):
+                    return False
+                answers.add(id(node.value))
+            elif isinstance(node, ast.Name):
+                if id(node) in answers or id(node) in self.exact_copy_reads:
+                    continue
+                # A dunder name may be the interpreter's own, dropped between blocks.
+                if node.id in builder.item_details or node.id in self._untrusted_names() or node.id.startswith("__"):
+                    return False
+            elif isinstance(node, ast.Constant):
+                if type(node.value) is not int:
+                    return False
+            elif not isinstance(
+                node,
+                (
+                    ast.BoolOp, ast.UnaryOp, ast.BinOp, ast.Compare, ast.List, ast.Tuple,
+                    ast.boolop, ast.unaryop, ast.operator, ast.cmpop, ast.expr_context,
+                ),
+            ):
+                return False
+        return True
 
     def mark_ran(self, statement: ast.stmt, path: BoolRef | None) -> None:
         """Tie a nested statement's ``None`` mark to the path it ran on
@@ -847,8 +1047,8 @@ class _CodeReads:
         compound statements holding it: its earlier siblings in each enclosing
         body (a raise aborts the whole block, ``CodeExecutionError``, so a
         statement after a raising one in the same branch does not run). The
-        enclosing ``if`` test's own raise needs nothing here: a test that may
-        raise is a free branch Bool (``_code_branch_test``)."""
+        enclosing ``if`` test's own raise needs nothing here: the branch
+        paths exclude it (``_lower_code_statements``)."""
         raises: list[BoolRef] = []
         child, parent = statement, self._parents.get(statement)
         while isinstance(parent, ast.stmt):
@@ -1290,6 +1490,11 @@ class StaticBuilder:
         self._outside_stores: dict[str, frozenset[str]] = {}
         self._aliased_items: frozenset[str] = frozenset()
         self._unverified_answers: dict[str, str] = self._unfollowed_answer_stores()
+        self._possibly_none: frozenset[str] | None = None
+        self._whole_number_items: frozenset[str] | None = None
+        self._compiles: bool | None = None
+        self._init_unbound: frozenset[str] | None = None
+        self._bound_by: dict[str, set[str | None]] | None = None
         self._reset_build_state()
         self._build()
 
@@ -3195,6 +3400,151 @@ class StaticBuilder:
             held = self._code_verdicts[id(statement)] = (statement, verdict)
         return held[1]
 
+    def _code_compiles(self) -> bool:
+        """Whether Python compiles codeInit and every codeBlock. A unit can
+        parse and still be refused whole when it runs (a top-level
+        ``return``, an assignment to ``__debug__``): the build follows its
+        statements, the runtime runs none of them."""
+        if self._compiles is None:
+            self._compiles = True
+            for code in [self.state.get_code_init(), *(item.get("codeBlock") for item in self.state.get_all_items())]:
+                if not code:
+                    continue
+                try:
+                    compile(code, "<code>", "exec", dont_inherit=True)
+                except (SyntaxError, ValueError, OverflowError, RecursionError):
+                    self._compiles = False
+                    break
+        return self._compiles
+
+    def _unbound_init_names(self) -> frozenset[str]:
+        """The names codeInit binds that may be unbound afterwards: none
+        when every statement of it is a plain assignment of whole-number
+        literals, ``+`` / ``-`` / ``*`` and names it bound before to names, which
+        the sandbox admits and Python cannot stop; every name it binds
+        otherwise (the sandbox refuses a unit whole for one statement, and
+        a statement that raises leaves the later ones unrun)."""
+        if self._init_unbound is None:
+            code = self.state.get_code_init()
+            tree = self._parsed(code, "exec") if code else None
+            bound: set[str] = set()
+            plain = tree is not None
+            for statement in tree.body if tree is not None else []:
+                safe = (
+                    isinstance(statement, ast.Assign)
+                    and all(isinstance(target, ast.Name) for target in statement.targets)
+                    and all(
+                        (isinstance(node, ast.Constant) and type(node.value) is int)
+                        or (isinstance(node, ast.Name) and node.id in bound)
+                        or (isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)))
+                        or (isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)))
+                        or isinstance(node, (ast.operator, ast.unaryop, ast.expr_context))
+                        for node in ast.walk(statement.value)
+                    )
+                )
+                if not safe:
+                    plain = False
+                    break
+                bound |= {target.id for target in statement.targets}
+            self._init_unbound = (
+                frozenset()
+                if plain or tree is None and not code
+                else frozenset(name for name, units in self._binding_units().items() if None in units)
+            )
+        return self._init_unbound
+
+    def _whole_number_questions(self) -> frozenset[str]:
+        """The Questions whose answer is one whole number at runtime: a
+        Radio, Dropdown, Editbox or Slider (``_CodeReads.raises_exactly``)."""
+        if self._whole_number_items is None:
+            self._whole_number_items = frozenset(
+                item["id"]
+                for item in self.state.get_all_items()
+                if item.get("id")
+                and item.get("kind") == "Question"
+                and (item.get("input") or {}).get("control") in ("Radio", "Dropdown", "Editbox", "Slider")
+            )
+        return self._whole_number_items
+
+    def _binding_units(self) -> dict[str, set[str | None]]:
+        """Per name, the code units that bind it in any form
+        (``_bound_identifiers``): the item whose codeBlock does, ``None`` for
+        codeInit. Read off the code once."""
+        if self._bound_by is None:
+            bound_by: dict[str, set[str | None]] = {}
+            units = [(None, self.state.get_code_init()), *((item.get("id"), item.get("codeBlock")) for item in self.state.get_all_items())]
+            for unit, code in units:
+                tree = self._parsed(code, "exec") if code else None
+                if tree is not None:
+                    for name in self._bound_identifiers(tree):
+                        bound_by.setdefault(name, set()).add(unit)
+            self._bound_by = bound_by
+        return self._bound_by
+
+    def _possibly_none_names(self) -> frozenset[str]:
+        """The variables some codeInit or codeBlock may leave holding a
+        ``None`` an answer gave it, read off the code once, wider than any
+        walk: a name assigned from a value that reads an answer or another
+        such name in any form (``x = q.outcome``, ``y = x if c else 1``), and
+        a name bound in any way but a plain, annotated or augmented
+        assignment to it (a loop or ``with`` target, an unpacking, a walrus,
+        a ``match`` capture, a parameter). A blank answer copied this way is
+        Python's ``None`` to every later codeBlock, whatever mark the runtime
+        puts on the variable for conditions (``_CodeReads.raises_exactly``)."""
+        if self._possibly_none is None:
+            assigned: list[tuple[set[str], ast.expr]] = []
+            names: set[str] = set()
+            for code in [self.state.get_code_init(), *(item.get("codeBlock") for item in self.state.get_all_items())]:
+                tree = self._parsed(code, "exec") if code else None
+                if tree is None:
+                    continue
+                plain: set[int] = set()
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Assign):
+                        targets = [target for target in node.targets if isinstance(target, ast.Name)]
+                    elif isinstance(node, (ast.AnnAssign, ast.AugAssign)) and node.value is not None:
+                        targets = [node.target] if isinstance(node.target, ast.Name) else []
+                    else:
+                        continue
+                    plain.update(id(target) for target in targets)
+                    assigned.append(({target.id for target in targets}, node.value))
+                names |= {
+                    node.id
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)) and id(node) not in plain
+                }
+                names |= {
+                    arg.arg
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.arguments)
+                    for arg in [*node.posonlyargs, *node.args, *node.kwonlyargs, node.vararg, node.kwarg]
+                    if arg is not None
+                }
+                names |= {
+                    name
+                    for node in ast.walk(tree)
+                    for name in (
+                        [node.name] if isinstance(node, (ast.MatchAs, ast.MatchStar, ast.ExceptHandler, ast.FunctionDef)) and node.name
+                        else [node.rest] if isinstance(node, ast.MatchMapping) and node.rest
+                        else []
+                    )
+                }
+            changed = True
+            while changed:
+                changed = False
+                for targets, value in assigned:
+                    if targets <= names:
+                        continue
+                    if any(
+                        outcome_ref_name(node) is not None
+                        or (isinstance(node, ast.Name) and (node.id in names or node.id in self.item_details))
+                        for node in ast.walk(value)
+                    ):
+                        names |= targets
+                        changed = True
+            self._possibly_none = frozenset(names)
+        return self._possibly_none
+
     def _rebound_builtins(self) -> frozenset[str]:
         """The names the sandbox binds that some codeInit or codeBlock binds
         too, in any form and any scope (``_bound_identifiers``): a call of one
@@ -3330,14 +3680,24 @@ class StaticBuilder:
         form (``outside``, the construct of it outside the code grammar, else
         ``_unverified_test``; ``None`` when it is one): lowered with the
         items' None choices (``_skip_aware_equality``), so ``if q.outcome !=
-        1:`` is taken for everyone who skipped ``q``. A free Bool where it is
-        no verified form, or where a read in it may raise or carries a
-        ``None`` the lowering does not hold (``_CodeReads``: ``raise`` /
-        ``other`` / ``flow``): either branch may then be taken, wider than
-        the runtime."""
-        unheld = any(
-            effect in ("raise", "other", "flow") and reads._within(node, statement.test)
-            for node, effect, _, _ in reads._reads.get(id(statement), [])
+        1:`` is taken for everyone who skipped ``q``. A read in it that only
+        may raise on a ``None`` (``_CodeReads``: ``raise``) leaves the test
+        exact where the model holds every statement
+        of the block (``_CodeReads.raises_exactly``): where it raises the
+        block stops and
+        neither branch runs, which the caller's paths say
+        (``_statement_raise``, D188). A free Bool where the test is no
+        verified form, where a read in it carries a ``None`` the lowering
+        does not hold (``other`` / ``flow``), or where a read that may raise
+        sits beside one the model may read as a number while it is ``None``
+        (a cell, an answer this block writes, a variable another block may
+        have left ``None``): either branch may then be taken, wider than the
+        runtime."""
+        effects = {
+            effect for node, effect, _, _ in reads._reads.get(id(statement), []) if reads._within(node, statement.test)
+        }
+        unheld = bool(effects & {"other", "flow"}) or (
+            "raise" in effects and not reads.raises_exactly()
         )
         unverified = outside or self._unverified_test(statement.test, context_id, reads, held=not unheld)
         test = None
@@ -3345,6 +3705,9 @@ class StaticBuilder:
             self._predicate_skipped = reads.choices
             try:
                 test = self._ast_to_z3_bool(statement.test, context_id)
+            except Exception:
+                # A test the lowering faults on is one it does not hold.
+                test = None
             finally:
                 self._predicate_skipped = {}
             if test is None:
@@ -6539,7 +6902,9 @@ class StaticBuilder:
             if value is None:
                 return None
             parts.append(self._skip_aware_equality(lhs == value, lhs_node, elt, local_bindings))
-        return Or(*parts)
+        # ``in`` an empty list is False; a bare ``Or()`` would be built in Z3's
+        # default context, not this build's.
+        return Or(*parts) if parts else BoolVal(False, self.ctx)
 
     def _skipped_operand(self, node: ast.AST, local_bindings: dict[str, int] | None = None) -> BoolRef | None:
         """The Bool under which ``node`` reads ``None``, iff it is ``Y.outcome``

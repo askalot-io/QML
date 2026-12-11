@@ -37,6 +37,17 @@ when a codeBlock computes ``v`` with each construct:
   lambda's default value) but one it only reads a whole number of; a
   comprehension binds only the names its targets store, and the runner's own
   ``__output__`` is a name the sandbox binds
+- an ``if`` test that only may raise on a blank answer is modelled exactly: the
+  raise stops the block and neither branch runs, so a check only the ruled-out
+  branch could satisfy is refused, and no claim contradicts a walk of the
+  runtime; the exact reading holds only where every read in the test is a
+  number whenever the test does not raise, so beside an answer the block
+  itself writes, a cell, or a variable another block may have left ``None``
+  the test stays a free choice and every verdict agrees with every walk,
+  blanks included; a variable a branch gives a number after it copied a blank answer
+  is not taken to raise when read; a test that does not lower leaves what
+  either branch writes unverified, and so is an answer code stores through an
+  unlowered construct (#2643)
 - a warning never becomes a refusal
 - each condition form inside the verified grammar finds a precondition no
   answer can satisfy (``unreachable_item``); each form outside it is left
@@ -83,6 +94,7 @@ import json
 import logging
 
 import pytest
+import yaml
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_engine import QMLEngine
@@ -91,6 +103,8 @@ from askalot_qml.models.qml_state import SOURCE_RESPONDENT, QMLState
 from askalot_qml.z3 import ItemClassifier
 from askalot_qml.z3.static_builder import UNMODELLED_FORM
 from z3 import Solver, sat, unsat
+
+from tests.helpers.soundness_fuzz import Case, explore, violations
 
 #: codeBlock lines computing ``v`` from ``k`` (``q_a``'s answer, 0 to 5) that
 #: the static model lowers: an impossible check through ``v`` is found.
@@ -226,6 +240,418 @@ def test_condition_reading_an_unlowered_variable_is_flagged(code: str, construct
     assert construct in warnings[0]["message"]
     assert _degraded(result) > 0
 
+
+#: An ``if`` whose test only may raise on a blank answer is modelled exactly
+#: (D188, #2643): the branch the test rules out would satisfy ``v > 100``, so
+#: the check is impossible only because the test is read as written.
+EXACT_BRANCH_TESTS: dict[str, str] = {
+    "if_else": "if k >= 0:\n    v = 0\nelse:\n    v = 200",
+    "if_elif_else": "if k > 5:\n    v = 200\nelif k >= 0:\n    v = 1\nelse:\n    v = 300",
+    "arithmetic_in_the_test": "if k + 1 > 0:\n    v = 0\nelse:\n    v = 200",
+    "nested": "if k >= 0:\n    if k > 5:\n        v = 200\n    else:\n        v = 0\nelse:\n    v = 200",
+}
+
+#: An ``if`` test the model does not lower: which branch ran is unknown, so
+#: what either branch writes is unverified, named by the test's construct.
+UNMODELLED_BRANCH_TESTS: dict[str, tuple[str, str]] = {
+    "len": ("if len([k]) > 0:\n    v = 0\nelse:\n    v = 200", "len()"),
+    "bool": ("if bool(k):\n    v = 0\nelse:\n    v = 200", "bool()"),
+    "else_only": ("v = 0\nif max(k, 1) > 0:\n    pass\nelse:\n    v = 200", "max()"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize("code", list(EXACT_BRANCH_TESTS.values()), ids=list(EXACT_BRANCH_TESTS))
+def test_a_branch_test_that_only_may_raise_is_modelled_exactly(code: str) -> None:
+    result = evaluate_publish_gate_content(_document(code))
+
+    assert not result.ok
+    assert _issues(result, "infeasible_postcondition"), result.issues
+    assert not _issues(result, "inexact_condition"), result.issues
+    assert _degraded(result) == 0
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("code", "construct"), list(UNMODELLED_BRANCH_TESTS.values()), ids=list(UNMODELLED_BRANCH_TESTS)
+)
+def test_a_condition_under_an_unmodelled_branch_test_is_flagged(code: str, construct: str) -> None:
+    result = evaluate_publish_gate_content(_document(code))
+
+    assert result.ok, result.errors
+    assert not _issues(result, "infeasible_postcondition")
+    warnings = _issues(result, "inexact_condition")
+    assert len(warnings) == 1, result.issues
+    assert warnings[0]["severity"] == "warning"
+    assert "'v'" in warnings[0]["message"]
+    assert construct in warnings[0]["message"]
+    assert _degraded(result) > 0
+
+
+def _blankable_document(code: str, predicate: str) -> str:
+    """``_document`` with ``q_a`` free to be left blank and ``q_b``'s check ``predicate``."""
+    return (
+        _document(code)
+        .replace(
+            "          postcondition:\n            - predicate: q_a.outcome is not None\n"
+            "              hint: Please answer\n",
+            "",
+        )
+        .replace("predicate: v > 100", f"predicate: {predicate}")
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("code", "predicate"),
+    [
+        ("if k >= 0:\n    v = 0\nelse:\n    v = 200", "v > 100"),
+        ("if k > 2:\n    v = 200\nelse:\n    v = 300", "v < 100"),
+        ("w = 0\nif k > 2:\n    v = 200\nw = 200", "w > 100"),
+        ("if k > 2:\n    v = 200\nelse:\n    if k + 1 > 9:\n        v = 0\n    else:\n        v = 300", "v < 100"),
+    ],
+    ids=["either_branch_low", "both_branches_high", "a_write_after_the_if", "nested_test"],
+)
+def test_a_branch_test_that_raises_on_a_blank_claims_nothing_the_walk_refutes(
+    code: str, predicate: str
+) -> None:
+    """A blank ``q_a`` makes the test raise: the block stops, neither branch
+    runs, and the runtime marks what the test guards unknown. The gate may
+    call ``q_b``'s check impossible only when no respondent gets an answer to
+    ``q_b`` accepted."""
+    document = _blankable_document(code, predicate)
+    result = evaluate_publish_gate_content(document)
+
+    accepted = [
+        answer
+        for answer in (None, 0, 3, 5)
+        if "q_b" in _walk(document, {"q_a": answer, "q_b": 5})[1]
+    ]
+    if _issues(result, "infeasible_postcondition"):
+        assert not accepted, (accepted, result.issues)
+    # The test is inside the grammar, so nothing here is left unverified.
+    assert not _issues(result, "inexact_condition"), result.issues
+
+
+#: ``k`` copies ``q_a``, a branch then gives it a number where ``q_a`` is blank,
+#: and a later ordering or arithmetic read of it guards a store of 3 into
+#: ``q_w``: with a blank ``q_a`` the read does not raise and the store runs.
+RENUMBERED_AFTER_A_BLANK_COPY: dict[str, str] = {
+    "branch_test": (
+        "k = q_a.outcome\nq_w.outcome = 1\nif not q_a.outcome:\n    k = 5\n"
+        "if k >= 5:\n    q_w.outcome = 3\nelse:\n    q_w.outcome = 0"
+    ),
+    "simple_statement": "k = q_a.outcome\nq_w.outcome = 1\nif not q_a.outcome:\n    k = 5\nq_w.outcome = k - 2",
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    "code", list(RENUMBERED_AFTER_A_BLANK_COPY.values()), ids=list(RENUMBERED_AFTER_A_BLANK_COPY)
+)
+def test_a_variable_given_a_number_after_a_blank_copy_is_not_taken_to_raise(code: str) -> None:
+    """The ``None`` mark of a copy outlives a nested reassignment, so a read
+    of the variable after one is no certain raise. An answer store carries no
+    unknown mark, so the check on ``q_w`` is judged on its value: the gate
+    may not call it impossible while a walk gets ``q_b`` accepted."""
+    editbox = (
+        '        - id: {0}\n          kind: Question\n          title: "{0}?"\n'
+        "          input: {{control: Editbox, min: {1}, max: 3}}\n"
+    )
+    document = _items_document(
+        editbox.format("q_a", 1)
+        + editbox.format("q_w", 0)
+        + _answered("q_w")
+        + _radio("q_x", _answered("q_x"), _code(code))
+        + _radio("q_b", _post("q_w.outcome == 3"))
+    )
+    assert "q_b" in _walk(document, {"q_a": None, "q_w": 0, "q_x": 1, "q_b": 1})[1]
+
+    result = evaluate_publish_gate_content(document)
+
+    assert not _issues(result, "infeasible_postcondition"), result.issues
+
+
+def _question(item: str, control: dict, **fields) -> dict:
+    return {"id": item, "kind": "Question", "title": item, "input": control, **fields}
+
+
+def _radio_item(item: str, codes: tuple[int, ...] = (1, 2), **fields) -> dict:
+    return _question(item, {"control": "Radio", "labels": {code: str(code) for code in codes}}, **fields)
+
+
+def _editbox_item(item: str, **fields) -> dict:
+    return _question(item, {"control": "Editbox", "min": 0, "max": 3}, **fields)
+
+
+_GATE_MATRIX = {
+    "id": "m",
+    "kind": "MatrixQuestion",
+    "title": "m",
+    "rows": ["r1", "r2"],
+    "columns": ["c1"],
+    "input": {"control": "Radio", "labels": {1: "a", 2: "b"}},
+}
+
+#: An ``if`` test holding a read that may raise beside a read the model may
+#: take for a number while the runtime holds ``None`` or another value: the
+#: items, the answers each walk tries (a blank among them) and codeInit. In
+#: each, a walk reaches ``g`` only through the branch the test guards, so a
+#: test lowered as written over those reads would call ``g`` never asked.
+RAISE_BESIDE_AN_UNTRACKED_READ: dict[str, tuple[list[dict], dict[str, list], str]] = {
+    "an_answer_the_block_wrote_before_the_test": (
+        [
+            _radio_item("q", (1, 2, 3), codeBlock="q.outcome = 1 if q.outcome else 2\nif q.outcome > 1:\n    q.outcome = 3\n"),
+            _radio_item("g", precondition=[{"predicate": "q.outcome == 3"}]),
+        ],
+        {"q": [None, 1, 2, 3], "g": [1]},
+        "",
+    ),
+    "a_variable_another_block_left_none": (
+        [
+            _radio_item("q", codeBlock="x = q.outcome\n"),
+            _radio_item("c"),
+            _editbox_item("b", codeBlock="b.outcome = 1\nif c.outcome > 0 and not x and x != 0:\n    b.outcome = 2\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 2"}]),
+        ],
+        {"q": [None, 1, 2], "c": [None, 1], "b": [0, 1], "g": [1]},
+        "x = 0\n",
+    ),
+    "a_cell_the_block_writes_after_the_test": (
+        [
+            _GATE_MATRIX,
+            _editbox_item("b", codeBlock="b.outcome = 1\nif not m.outcome[1][0]:\n    b.outcome = 2\nm.outcome[1][0] = 1\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 2"}]),
+        ],
+        {"m": [[[1], [None]], [[1], [2]]], "b": [0, 1], "g": [1]},
+        "",
+    ),
+    "an_answer_not_asked_yet": (
+        [
+            _radio_item("a", codeBlock="if a.outcome > 0 and not q.outcome:\n    v = 1\n", postcondition=[{"predicate": "a.outcome is not None", "hint": "h"}]),
+            _radio_item("q", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"a": [1, 2], "q": [1, 2], "g": [1]},
+        "v = 0\n",
+    ),
+    "an_answer_another_block_wrote": (
+        [
+            _radio_item("q", (1, 2, 3), codeBlock="q.outcome = 1 if q.outcome else 2\nq.outcome = q.outcome + 1\n"),
+            _editbox_item("b", codeBlock="if q.outcome > 2:\n    b.outcome = 3\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 3"}]),
+        ],
+        {"q": [None, 1, 2, 3], "b": [0, 1], "g": [1]},
+        "",
+    ),
+    "a_comment_read_beside_the_raising_read": (
+        [
+            {"id": "c", "kind": "Comment", "title": "c"},
+            _radio_item("q"),
+            _editbox_item("b", codeBlock="if q.outcome > 0 and not c.outcome and c.outcome != 0:\n    b.outcome = 3\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 3"}]),
+        ],
+        {"c": [None], "q": [1, 2], "b": [0, 1], "g": [1]},
+        "",
+    ),
+    "a_variable_another_block_binds": (
+        [
+            _radio_item("q", codeBlock="n = 5\n"),
+            _radio_item("s", precondition=[{"predicate": "q.outcome == 1"}], codeBlock="n = 0\n"),
+            _editbox_item("b", codeBlock="if q.outcome + n > 5:\n    b.outcome = 3\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 3"}]),
+        ],
+        {"q": [None, 1, 2], "s": [1], "b": [0, 1], "g": [1]},
+        "n = 0\n",
+    ),
+    "a_variable_a_branch_set_under_an_untracked_test": (
+        [
+            _radio_item("a", codeBlock="x = a.outcome\n"),
+            _radio_item(
+                "b",
+                codeBlock="b.outcome = 1\nt = 0\nif not x and x != 0:\n    t = 1\nif t or a.outcome > 2:\n    b.outcome = 2\n",
+                postcondition=[{"predicate": "b.outcome is not None", "hint": "h"}],
+            ),
+            _radio_item("g", postcondition=[{"predicate": "b.outcome == 2", "hint": "h"}]),
+        ],
+        {"a": [None, 1, 2], "b": [1], "g": [1]},
+        "x = 0\n",
+    ),
+    "an_answer_a_condition_moves_later_in_the_walk": (
+        [
+            _radio_item(
+                "q",
+                postcondition=[
+                    {"predicate": "q.outcome is not None", "hint": "h"},
+                    {"predicate": "a.outcome == 1", "hint": "h"},
+                ],
+            ),
+            _radio_item("a", codeBlock="if a.outcome > 0 and not q.outcome:\n    v = 1\n", postcondition=[{"predicate": "a.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "a": [1, 2], "g": [1]},
+        "v = 0\n",
+    ),
+    "a_copy_of_a_variable_a_branch_set": (
+        [
+            _radio_item(
+                "a",
+                codeBlock="t = 0\nif not q.outcome:\n    t = 1\nu = t\nif a.outcome > 0 and u:\n    v = 1\n",
+                postcondition=[{"predicate": "a.outcome is not None", "hint": "h"}],
+            ),
+            _radio_item("q", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"a": [1, 2], "q": [1, 2], "g": [1]},
+        "v = 0\n",
+    ),
+    "a_branch_that_reads_an_answer_asked_later": (
+        [
+            _radio_item("a", codeBlock="if a.outcome > 0:\n    if q.outcome:\n        v = 0\n", postcondition=[{"predicate": "a.outcome is not None", "hint": "h"}]),
+            _radio_item("q", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"a": [1, 2], "q": [1, 2], "g": [1]},
+        "v = 1\n",
+    ),
+    "a_name_the_interpreter_drops_between_blocks": (
+        [
+            _radio_item("q", codeBlock="if q.outcome > 0 and __conditional_annotations__ == 1:\n    v = 0\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "g": [1]},
+        "v = 1\n__conditional_annotations__ = 1\n",
+    ),
+    "an_enclosing_test_on_an_answer_asked_later": (
+        [
+            _radio_item("a", codeBlock="if b.outcome:\n    if a.outcome > 0:\n        v = 0\n", postcondition=[{"predicate": "a.outcome is not None", "hint": "h"}]),
+            _radio_item("b", postcondition=[{"predicate": "b.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"a": [1, 2], "b": [1, 2], "g": [1]},
+        "v = 1\n",
+    ),
+    "a_statement_before_the_test_that_stops_the_block": (
+        [
+            _radio_item("a", codeBlock="x = b.outcome + 1\nif a.outcome > 0:\n    v = 0\n", postcondition=[{"predicate": "a.outcome is not None", "hint": "h"}]),
+            _radio_item("b", postcondition=[{"predicate": "b.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"a": [1, 2], "b": [1, 2], "g": [1]},
+        "v = 1\nx = 0\n",
+    ),
+    "a_copy_of_a_name_the_interpreter_drops": (
+        [
+            _radio_item("q", codeBlock="t = __conditional_annotations__\nif q.outcome > 0 and t == 1:\n    v = 0\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "g": [1]},
+        "v = 1\nt = 0\n__conditional_annotations__ = 1\n",
+    ),
+    "a_dunder_name_updated_before_the_test": (
+        [
+            _radio_item("q", codeBlock="__conditional_annotations__ += 1\nif q.outcome > 0:\n    v = 0\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "g": [1]},
+        "v = 1\n__conditional_annotations__ = 0\n",
+    ),
+    "a_code_init_python_refuses_to_run": (
+        [
+            _radio_item("q", codeBlock="v = 1\nif q.outcome > 0 and n:\n    v = 0\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "g": [1]},
+        "n = 1\nreturn\n",
+    ),
+    "a_code_init_that_stops_before_it_binds": (
+        [
+            _radio_item("q", codeBlock="v = 1\nif q.outcome > 0 and n == n:\n    v = 0\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "g": [1]},
+        "bad = {[]}\nn = 1\n",
+    ),
+    "a_copy_assigned_again_before_the_test": (
+        [
+            _radio_item("q"),
+            _editbox_item("b", codeBlock="b.outcome = 0\nk = q.outcome\nk = q.outcome if q.outcome else 3\nif k > 2:\n    b.outcome = 1\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 1"}]),
+        ],
+        {"q": [None, 1, 2], "b": [0, 1], "g": [1]},
+        "k = 0\n",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("items", "answers", "init"),
+    list(RAISE_BESIDE_AN_UNTRACKED_READ.values()),
+    ids=list(RAISE_BESIDE_AN_UNTRACKED_READ),
+)
+def test_a_raising_test_beside_an_untracked_read_claims_nothing_the_walks_refute(
+    items: list[dict], answers: dict[str, list], init: str
+) -> None:
+    """The exact reading of a test that may raise (D188) holds only in a
+    codeBlock the model holds whole (``_CodeReads.raises_exactly``): the free
+    choice such a test otherwise gets also covers whatever else in the block
+    the model reads otherwise than the runtime. In any other block the test
+    stays a free choice, as it was: every answer combination is walked
+    through the runtime, blanks included, and no verdict may contradict a
+    walk."""
+    questionnaire: dict = {"title": "t", "blocks": [{"id": "b0", "title": "B", "items": copy.deepcopy(items)}]}
+    if init:
+        questionnaire["codeInit"] = init
+    document = QMLLoader(schema_path=None).load_from_string(
+        yaml.safe_dump({"qmlVersion": "2.0", "questionnaire": questionnaire}, sort_keys=False)
+    )
+    case = Case(-1, document, answers)
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        facts = explore(case)
+        found = violations(case, facts)
+    finally:
+        logging.disable(previous)
+
+    assert "g" in facts.reached and "g" in facts.accepted
+    assert not found, found
+
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_an_outcome_stored_through_an_unlowered_construct_is_flagged() -> None:
+    document = _items_document(
+        _radio("q_a")
+        + """        - id: q_c
+          kind: Question
+          title: "C?"
+          input: {control: Editbox, min: 0, max: 300}
+          codeBlock: |
+            q_c.outcome = max(1, 2) * 100
+        - id: q_d
+          kind: Question
+          title: "D?"
+          input: {control: Editbox, min: 0, max: 10}
+          postcondition:
+            - predicate: q_c.outcome < 50
+              hint: Too big
+"""
+    )
+    result = evaluate_publish_gate_content(document)
+
+    assert result.ok, result.errors
+    warnings = [i for i in result.issues if i["type"] == "inexact_condition" and i["item_id"] == "q_d"]
+    assert len(warnings) == 1, result.issues
+    assert "'q_c.outcome'" in warnings[0]["message"]
+    assert "max()" in warnings[0]["message"]
 
 @pytest.mark.integration
 @pytest.mark.z3
