@@ -231,6 +231,40 @@ class TestPreExistingDenialsStillHold:
 
 
 @pytest.mark.unit
+class TestConditionsArePure:
+    """#2779: ``eval_expr`` and ``eval_value`` refuse a condition or an
+    ``iterateOver`` that could change an answer, the backstop under the
+    loader's refusal; a sandbox module member still runs."""
+
+    def test_a_method_called_on_an_item_is_refused(self):
+        from askalot_qml.core.python_runner import CodeRefused
+        from askalot_qml.models.item_proxy import ItemProxy
+
+        proxy = ItemProxy({"id": "q", "kind": "Question", "input": {"control": "Radio", "labels": {1: "a", 2: "b"}}, "outcome": 1})
+        with pytest.raises(CodeRefused):
+            PythonRunner().eval_expr("q.from_outcome(2) is None", q=proxy)
+        assert proxy.outcome == 1
+
+    def test_an_iterate_over_that_changes_an_answer_is_refused(self):
+        from askalot_qml.core.python_runner import CodeRefused
+
+        answer = [1, 2]
+        with pytest.raises(CodeRefused):
+            PythonRunner().eval_value("answer.clear() or 1", answer=answer)
+        assert answer == [1, 2]
+
+    def test_a_module_member_that_writes_through_its_argument_is_refused(self):
+        from askalot_qml.core.python_runner import CodeRefused
+
+        answer = [1, 2, 3]
+        with pytest.raises(CodeRefused):
+            PythonRunner().eval_expr("random.shuffle(answer) or True", answer=answer)
+        assert answer == [1, 2, 3]
+
+    def test_a_module_member_still_runs(self):
+        assert PythonRunner().eval_expr("math.floor(x) == 1", x=1) is True
+
+
 class TestInterpreterAddedSurfaceOnAllowlistedModules:
     """3.14 widened what allowlisted modules expose, with no grammar change.
 

@@ -7,8 +7,9 @@ external-item enumerator, the Z3 Checkbox domain), so a regression in any would
 otherwise only surface indirectly via unrelated test files. These direct tests
 pin their edge behavior:
 
-- coerce_scalar: string→int/float for non-text controls, Textarea preserves
-  strings, non-strings pass through, unparseable strings stay strings.
+- coerce_scalar: string→int/float for non-text controls, a whole-valued float
+  →int, Textarea preserves strings, other non-strings pass through,
+  unparseable strings stay strings.
 - label_keys: int keys kept, string keys coerced, bool keys skipped, missing /
   non-dict labels yield [].
 - checkbox_mask: ORs the declared keys (string keys coerced); 0 with no keys.
@@ -36,6 +37,25 @@ class TestCoerceScalar:
         assert coerce_scalar(7, "Radio") == 7
         assert coerce_scalar(True, "Switch") is True
         assert coerce_scalar(None, "Radio") is None
+
+    def test_a_whole_valued_float_answer_is_stored_as_an_int(self):
+        """#2776: ``1.0`` from a JSON client is the int ``1`` every answer is
+        modelled as; a fraction, infinity and a Textarea's value are kept."""
+        for control in ("Editbox", "Slider", "Radio", "Dropdown", None):
+            coerced = coerce_scalar(1.0, control)
+            assert coerced == 1 and type(coerced) is int
+        assert coerce_scalar(2.5, "Editbox") == 2.5
+        assert coerce_scalar(float("inf"), "Editbox") == float("inf")
+        assert type(coerce_scalar(1.0, "Textarea")) is float
+
+    def test_a_float_past_the_safe_integers_is_kept(self):
+        """#2776 (Codex): past ``MAX_SAFE_INTEGER`` decoding may already have
+        rounded the number, so it is not taken for an int."""
+        assert type(coerce_scalar(2.0**53 + 2, "Checkbox")) is float
+        assert type(coerce_scalar(float(2**53 - 1), "Checkbox")) is int
+
+    def test_a_control_that_is_no_string_is_not_text(self):
+        assert coerce_scalar(1.0, 1) == 1
 
     def test_unparseable_string_stays_string(self):
         assert coerce_scalar("hello", "Editbox") == "hello"

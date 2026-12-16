@@ -1,224 +1,61 @@
 """
-QMLTopology - Dependency Analysis and Topological Sorting
+QMLTopology - the asking order and the dependency graph behind it.
 
-This module uses StaticBuilder's dependency graph to build topology:
-- Dependency chains resolved transitively through variables
-- Cycle detection via Kahn's algorithm (O(V+E))
-- Cycle path discovery via DFS (for diagram visualization)
-- Topological ordering with stable priority queue for deterministic output
+The interview's order is the one ``asking_order`` computes from the
+questionnaire text alone (a census of what each condition and codeBlock reads
+and may bind, the D91 accumulator rule, a stable cycle-tolerant Kahn order
+that breaks a cycle only at one of its own edges). This class is the one
+surface every reader of the order uses: ``FlowProcessor`` freezes
+``topological_order`` into a survey's navigation path, ``StaticBuilder``
+lowers its conditions and codeBlocks in it, and the diagram IR, guard tree,
+path-based validation and scorecard read it. It needs no solver model, so the
+builder reads it before it lowers anything, and the model and the walk agree
+on the order by construction.
 """
 
-import heapq
 import logging
 from collections import deque
 
+from askalot_qml.core.asking_order import AskingOrder, asking_order
 from askalot_qml.models.qml_state import QMLState
-from askalot_qml.z3.static_builder import StaticBuilder
 
 
 class QMLTopology:
     """
-    Topology analysis for questionnaire items.
+    Topology analysis for questionnaire items, from the text alone.
 
-    Uses StaticBuilder's SSA-based dependency graph to:
-    1. Build item-to-item dependency graph (variables resolved transitively)
-    2. Compute topological ordering with cycle-tolerant Kahn's algorithm
-    3. Detect all cycles incrementally (find cycle, break backward edge, resume)
+    ``dependencies`` maps each item to the items it waits for (variables
+    resolved through every binder, accumulators read in file order),
+    ``topological_order`` is the asking order (always total: cycle members
+    keep file order at their natural place), and ``cycles`` holds one closed
+    path per cycle the order broke.
     """
 
-    def __init__(self, questionnaire_state: QMLState, static_builder: StaticBuilder):
-        """
-        Initialize topology analysis with Z3.
-
-        Args:
-            questionnaire_state: The questionnaire to analyze
-            static_builder: Pre-built StaticBuilder with Z3 constraints
-        """
+    def __init__(self, questionnaire_state: QMLState):
         self.logger = logging.getLogger(__name__)
         self.state = questionnaire_state
-        self.static_builder = static_builder
-
-        # Get item list for ordering
-        self.items = [item["id"] for item in self.state.get_all_items() if item.get("id")]
-
-        # Dependency graph from SSA analysis
-        self.dependencies: dict[str, set[str]] = {}
-
-        # Reverse dependency graph
-        self.reverse_dependencies: dict[str, set[str]] = {}
-
-        # Topological order — always populated. When cycles exist, cycle
-        # members are linearized in QML file order at their natural position.
-        self.topological_order: list[str] = []
-
-        # Cycle detection results
-        self.cycles: list[list[str]] = []
-        self.has_cycles: bool = False
-
-        # Build topology — cycle detection is integrated into Kahn's algorithm
-        self._build_dependency_graph()
-        self._compute_topological_order()
-
-    def _build_dependency_graph(self):
-        """Build dependency graph from Z3 constraint analysis."""
-        # Initialize dependency sets
-        for item_id in self.items:
-            self.dependencies[item_id] = set()
-            self.reverse_dependencies[item_id] = set()
-
-        # Get dependencies discovered by SSA builder
-        item_deps = self.static_builder.get_item_dependencies()
-
-        # Build both forward and reverse dependency graphs
-        for item_id, deps in item_deps.items():
-            self.dependencies[item_id] = deps.copy()
-            for dep_id in deps:
-                if dep_id in self.reverse_dependencies:
-                    self.reverse_dependencies[dep_id].add(item_id)
-
-        self.logger.debug(f"Built dependency graph with {len(self.dependencies)} items")
+        self.asking: AskingOrder = asking_order(questionnaire_state)
+        self.items = list(self.asking.census.items)
+        self.dependencies: dict[str, set[str]] = {item: set(self.asking.dependencies.get(item, ())) for item in self.items}
+        self.reverse_dependencies: dict[str, set[str]] = {item: set() for item in self.items}
         for item_id, deps in self.dependencies.items():
-            if deps:
-                self.logger.debug(f"  {item_id} depends on: {', '.join(sorted(deps))}")
+            for dep in deps:
+                if dep in self.reverse_dependencies:
+                    self.reverse_dependencies[dep].add(item_id)
+        self.topological_order: list[str] = list(self.asking.order)
+        self.cycles: list[list[str]] = [list(cycle) for cycle in self.asking.cycles]
+        self.has_cycles: bool = self.asking.has_cycles
+        for number, cycle in enumerate(self.cycles, 1):
+            self.logger.warning(f"  Cycle {number}: {' -> '.join(cycle)}")
 
-    def _find_cycle_among(
-        self, remaining: set[str], working_deps: dict[str, set[str]]
-    ) -> list[str] | None:
-        """Find one cycle among the stuck items using DFS.
-
-        All items in `remaining` have non-zero in-degree within the
-        remaining subgraph, so following dependency edges from any
-        starting node will always find a cycle.
-
-        Returns:
-            Cycle as list of item IDs (without closing duplicate), or None.
-        """
-        visited: set[str] = set()
-        rec_stack: set[str] = set()
-
-        def dfs(node: str, path: list[str]) -> list[str] | None:
-            visited.add(node)
-            rec_stack.add(node)
-            path.append(node)
-
-            for neighbor in sorted(working_deps.get(node, set())):
-                if neighbor not in remaining:
-                    continue
-                if neighbor not in visited:
-                    result = dfs(neighbor, path)
-                    if result is not None:
-                        return result
-                elif neighbor in rec_stack:
-                    cycle_start = path.index(neighbor)
-                    return path[cycle_start:]
-
-            rec_stack.remove(node)
-            path.pop()
-            return None
-
-        # Start from the first remaining item in file order for determinism
-        for item_id in self.items:
-            if item_id in remaining and item_id not in visited:
-                cycle = dfs(item_id, [])
-                if cycle is not None:
-                    return cycle
-
-        return None
-
-    def _compute_topological_order(self):
-        """Compute topological order using cycle-tolerant Kahn's algorithm.
-
-        Uses a min-heap keyed by original QML file order to ensure that when
-        multiple items are available (in_degree = 0), the one appearing first
-        in the original QML file is processed first.
-
-        When Kahn's gets stuck (all remaining items have non-zero in-degree),
-        a cycle is found via DFS. The backward edge (last→first in file order)
-        is removed to break the cycle, and Kahn's resumes. This repeats until
-        all items are processed, producing a complete topological order where
-        cycle members are linearized in QML file order.
-        """
-        item_index = {item_id: idx for idx, item_id in enumerate(self.items)}
-
-        # Working copies — mutated during cycle breaking.
-        # Original self.dependencies/self.reverse_dependencies stay intact.
-        working_deps = {item_id: deps.copy() for item_id, deps in self.dependencies.items()}
-        working_rev = {item_id: deps.copy() for item_id, deps in self.reverse_dependencies.items()}
-        in_degree = {item_id: len(working_deps[item_id]) for item_id in self.items}
-
-        result = []
-        remaining = set(self.items)
-
-        # Safety limit: each iteration either processes items or breaks a cycle
-        # (removing an edge). Total iterations bounded by items + edges.
-        max_iterations = len(self.items) + sum(len(d) for d in self.dependencies.values()) + 1
-
-        # Seed the heap with all initial zero-in-degree items
-        heap = []
-        for item_id in self.items:
-            if in_degree[item_id] == 0:
-                heapq.heappush(heap, (item_index[item_id], item_id))
-
-        for _ in range(max_iterations):
-            if not remaining:
-                break
-
-            # Phase 1: Drain the heap — process all items with zero in-degree
-            while heap:
-                _, current = heapq.heappop(heap)
-                if current not in remaining:
-                    continue
-                result.append(current)
-                remaining.remove(current)
-
-                for dependent in working_rev.get(current, set()):
-                    if dependent in remaining:
-                        in_degree[dependent] -= 1
-                        if in_degree[dependent] == 0:
-                            heapq.heappush(heap, (item_index[dependent], dependent))
-
-            if not remaining:
-                break
-
-            # Phase 2: Stuck — find and break a cycle
-            cycle = self._find_cycle_among(remaining, working_deps)
-            if cycle is None:
-                self.logger.error(f"No cycle found among {len(remaining)} stuck items — aborting")
-                break
-
-            # Record the cycle (closed path: [..., first_item])
-            self.cycles.append(cycle + [cycle[0]])
-            self.logger.warning(f"  Cycle {len(self.cycles)}: {' -> '.join(cycle + [cycle[0]])}")
-
-            # Break the backward edge: last → first in file order
-            sorted_cycle = sorted(cycle, key=lambda x: item_index[x])
-            back_src = sorted_cycle[-1]
-            back_tgt = sorted_cycle[0]
-
-            working_deps[back_tgt].discard(back_src)
-            working_rev[back_src].discard(back_tgt)
-            in_degree[back_tgt] -= 1
-            if in_degree[back_tgt] == 0:
-                heapq.heappush(heap, (item_index[back_tgt], back_tgt))
-
-        self.topological_order = result
-        self.has_cycles = len(self.cycles) > 0
-
-        if self.has_cycles:
-            self.logger.warning(
-                f"Found {len(self.cycles)} cycle(s), topological order computed "
-                f"for all {len(result)}/{len(self.items)} items"
-            )
-        else:
-            self.logger.info(f"Computed topological order for {len(result)} items")
+    @property
+    def accumulators(self) -> frozenset[str]:
+        """The variables read in file order (D91)."""
+        return self.asking.accumulators
 
     def get_topological_order(self) -> list[str]:
-        """Get the topological order of items.
-
-        Always returns an ordering. When cycles exist, cycle members are
-        linearized in QML file order. Check has_cycles to know if the
-        ordering is exact or approximate.
-        """
+        """The asking order: always total, cycle members in file order at
+        their natural place (``has_cycles`` says whether a cycle was broken)."""
         return self.topological_order.copy()
 
     def get_cycles(self) -> list[list[str]]:
@@ -353,7 +190,7 @@ class QMLTopology:
         return layers
 
     def can_reach(self, from_item: str, to_item: str) -> bool:
-        """Check if one item can reach another through dependencies using Z3."""
+        """Whether ``from_item`` depends, directly or not, on ``to_item``."""
         if from_item == to_item:
             return True
 
@@ -389,14 +226,13 @@ class QMLTopology:
         lines.append(f"  Total items: {len(self.items)}")
         lines.append(f"  Has cycles: {self.has_cycles}")
         lines.append(f"  Number of cycles: {len(self.cycles)}")
-        lines.append(f"  Z3 constraints: {len(self.static_builder.get_constraints())}")
 
         if self.cycles:
-            lines.append("\n⚠️  Cycles Detected by Z3:")
+            lines.append("\n⚠️  Cycles Detected:")
             for i, cycle in enumerate(self.cycles):
                 lines.append(f"  Cycle {i + 1}: {' -> '.join(cycle)}")
 
-        lines.append("\n🔗 Dependencies (from Z3 analysis):")
+        lines.append("\n🔗 Dependencies (from the text census):")
         for item_id in self.items:
             deps = self.dependencies.get(item_id, set())
             if deps:
@@ -417,8 +253,5 @@ class QMLTopology:
         lines.append(f"\n🏝️  Connected Components ({len(components)}):")
         for i, component in enumerate(components):
             lines.append(f"  Component {i + 1}: {', '.join(sorted(component))}")
-
-        # SSA information
-        lines.append("\n" + self.static_builder.debug_dump())
 
         return "\n".join(lines)

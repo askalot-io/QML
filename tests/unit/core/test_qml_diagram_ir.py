@@ -58,7 +58,7 @@ def _make_state(items_data, code_init="", blocks_data=None):
 
 def _build_ir(state):
     engine = QMLEngine(state)
-    return QMLDiagramIR(engine.topology, state).generate_base_graph()
+    return QMLDiagramIR(engine.topology, engine.static_builder, state).generate_base_graph()
 
 
 class TestIRShape:
@@ -362,7 +362,7 @@ class TestValidationColoringInlined:
     def test_classification_added_to_items_not_as_separate_map(self):
         state = _make_state([{"id": "q1"}])
         engine = QMLEngine(state)
-        diagram = QMLDiagramIR(engine.topology, state)
+        diagram = QMLDiagramIR(engine.topology, engine.static_builder, state)
         base = diagram.generate_base_graph()
         classifications = {
             "q1": {
@@ -378,7 +378,7 @@ class TestValidationColoringInlined:
     def test_items_without_classifications_get_pending(self):
         state = _make_state([{"id": "q1"}])
         engine = QMLEngine(state)
-        diagram = QMLDiagramIR(engine.topology, state)
+        diagram = QMLDiagramIR(engine.topology, engine.static_builder, state)
         base = diagram.generate_base_graph()
         colored = diagram.apply_validation_coloring(base, classifications=None)
         q1 = next(i for i in colored["items"] if i["id"] == "q1")
@@ -395,7 +395,7 @@ class TestValidationColoringInlined:
         and fill (post) independently."""
         state = _make_state([{"id": "q1"}, {"id": "q2"}])
         engine = QMLEngine(state)
-        diagram = QMLDiagramIR(engine.topology, state)
+        diagram = QMLDiagramIR(engine.topology, engine.static_builder, state)
         base = diagram.generate_base_graph()
         classifications = {
             "q1": {
@@ -499,9 +499,9 @@ class TestCycleGroups:
     def test_the_index_does_not_follow_the_order_cycles_are_listed_in(self):
         state = self._two_rings()
         engine = QMLEngine(state)
-        forward = QMLDiagramIR(engine.topology, state).generate_base_graph()
+        forward = QMLDiagramIR(engine.topology, engine.static_builder, state).generate_base_graph()
         engine.topology.cycles = list(reversed(engine.topology.cycles))
-        reversed_ir = QMLDiagramIR(engine.topology, state).generate_base_graph()
+        reversed_ir = QMLDiagramIR(engine.topology, engine.static_builder, state).generate_base_graph()
 
         def groups(ir):
             return sorted((e["source"], e["target"], e["cycle_group"]) for e in ir["edges"] if e["kind"] == "cycle")

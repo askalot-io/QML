@@ -40,6 +40,10 @@ msgid "A 'none' option that can be ticked with others"
 msgstr "Option « aucun » cochable avec d'autres options"
 
 #, python-format
+msgid "A condition must not change an answer: %(construct)s"
+msgstr "Une condition ne doit pas modifier une réponse : %(construct)s"
+
+#, python-format
 msgid ""
 "A precondition reads answers as never given, because a backward edit took"
 " them off the current path: %(items)s"
@@ -119,6 +123,9 @@ msgstr "Impossible d'accéder à cet élément"
 
 msgid "Code block error"
 msgstr "Erreur dans un bloc de code"
+
+msgid "Code reads a value set later"
+msgstr "Le code lit une valeur définie plus loin"
 
 msgid "Code that is not allowed"
 msgstr "Code non autorisé"

@@ -109,6 +109,62 @@ def _pow_call_argument(node: ast.Call, position: int, keyword: str) -> ast.AST |
     return next((kw.value for kw in node.keywords if kw.arg == keyword), None)
 
 
+#: The attributes a condition may read off a value (#2779): an item's answer,
+#: a Range end, the data an item carries from its definition, and the
+#: mapping reads a Roster's ``outcomes`` is documented with
+#: (``q.outcomes.get(4, 0)``: ``get``, ``keys``, ``values``, ``items`` write
+#: nothing on any value a condition can reach). Every other attribute, a
+#: method above all, may be the way to a write.
+_CONDITION_ATTRIBUTES = frozenset(
+    {
+        "outcome", "outcomes", "low", "high", "rows", "columns", "questions",
+        "min", "max", "step", "default", "labels", "left", "right", "on", "off", "count",
+        "get", "keys", "values", "items",
+    }
+)
+
+#: The sandbox module members that write through their argument or into
+#: process state (#2779): ``random.shuffle(q.outcome)`` reorders an answer in
+#: place, and ``random.seed`` resets the generator every survey in the
+#: process shares. A condition may call any other declared member.
+_IMPURE_MODULE_MEMBERS = frozenset({("random", "shuffle"), ("random", "seed")})
+
+
+def impure_construct(tree: ast.AST) -> str | None:
+    """The first construct in an expression *tree* (a condition or an
+    ``iterateOver``) that could change an answer, described for an author, or
+    None (#2779). Conditions are pure (owner decision 2026-12-15): the walk
+    writes every item proxy back after a condition, and the static model reads
+    conditions as reads only. An allow-list, since a write can hide behind any
+    receiver (a lambda's parameter, a comprehension target, a list in an
+    answer, a method passed to ``map``): a store into an attribute or a
+    subscript (a comprehension target ``for p.outcome in ...``), an assignment
+    expression (``:=``), a method called on anything but a sandbox module
+    (``math.floor`` stays) or a module member that writes
+    (``_IMPURE_MODULE_MEMBERS``: ``random.shuffle``, ``random.seed``), and an
+    attribute outside ``_CONDITION_ATTRIBUTES`` read off anything but a module
+    or a literal. Checked 2026-12-15: the 6,008 stored and library
+    questionnaires read only ``outcome``, ``low``, ``high`` and ``rows`` and
+    call no method on a value."""
+    for node in ast.walk(tree):
+        if isinstance(node, ast.NamedExpr):
+            return "an assignment expression (:=)"
+        if isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, ast.Store):
+            return "a store into an attribute or a subscript"
+        if not isinstance(node, ast.Attribute):
+            continue
+        if isinstance(node.value, ast.Name) and node.value.id in PythonRunner._SAFE_MODULE_MEMBERS:
+            if (node.value.id, node.attr) in _IMPURE_MODULE_MEMBERS:
+                return f"'{node.value.id}.{node.attr}', which a condition may not call"
+            continue
+        if isinstance(node.value, ast.Constant):
+            # A literal's own method (``"text".strip()``) reaches no answer.
+            continue
+        if node.attr not in _CONDITION_ATTRIBUTES:
+            return f"'.{node.attr}', which a condition may not read or call"
+    return None
+
+
 def fractional_construct(tree: ast.AST) -> str | None:
     """The first construct in *tree* that can produce a non-integer, described
     for an author, or None (#1813). A description in words is a ``Sentence``,
@@ -675,6 +731,17 @@ class PythonRunner:
                     del env[name]
         return found
 
+    @staticmethod
+    def _refuse_impure(expr: str) -> None:
+        """Refuse a condition or ``iterateOver`` that could change an answer
+        (#2779, ``impure_construct``): the loader refuses one, this is the
+        backstop for content that skipped it."""
+        impure = impure_construct(ast.parse(expr, mode="eval"))
+        if impure:
+            raise CodeRefused(
+                "Impure condition", Sentence("A condition must not change an answer: %(construct)s", construct=impure)
+            )
+
     def eval_expr(self, expr: str, /, **kwargs) -> bool:
         """
         Safely evaluate an expression and return the result as a boolean.
@@ -697,6 +764,7 @@ class PythonRunner:
             error = self.validate_expr(expr)
             if error:
                 raise CodeRefused("Unsafe expression", error)
+            self._refuse_impure(expr)
 
             # Set up evaluation environment
             global_env = {"__builtins__": self._safe_builtins, **self._safe_modules}
@@ -742,6 +810,7 @@ class PythonRunner:
             error = self.validate_expr(expr)
             if error:
                 raise CodeRefused("Unsafe expression", error)
+            self._refuse_impure(expr)
 
             global_env = {"__builtins__": self._safe_builtins, **self._safe_modules}
             local_env = {**kwargs}

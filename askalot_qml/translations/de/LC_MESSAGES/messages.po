@@ -40,6 +40,10 @@ msgid "A 'none' option that can be ticked with others"
 msgstr "Eine „Keine“-Option, die zusammen mit anderen angekreuzt werden kann"
 
 #, python-format
+msgid "A condition must not change an answer: %(construct)s"
+msgstr "Eine Bedingung darf keine Antwort ändern: %(construct)s"
+
+#, python-format
 msgid ""
 "A precondition reads answers as never given, because a backward edit took"
 " them off the current path: %(items)s"
@@ -118,6 +122,9 @@ msgstr "Zu dieser Frage kann nicht navigiert werden"
 
 msgid "Code block error"
 msgstr "Fehler im codeBlock"
+
+msgid "Code reads a value set later"
+msgstr "Code liest einen Wert, der erst später gesetzt wird"
 
 msgid "Code that is not allowed"
 msgstr "Nicht zulässiger Code"

@@ -171,7 +171,7 @@ class PathBasedValidator:
         message = (
             f"Found {len(dead_code_items)} dead code items."
             if has_dead_code
-            else "No dead code detected. All conditional items are reachable."
+            else "No dead code found."
         )
 
         return PathValidationResult(

@@ -111,13 +111,20 @@ severity (error/warning), machine type, human message, and suggestion:
   as an ``accumulated_dead_code`` warning while the default fast path omits the
   O(items²) pass.
 - Uninitialized-read lint (#1024): a variable read where a respondent can
-  arrive with no earlier assignment having run — read before its only
-  assignment, assigned on one branch, or assigned by an item its own gate can
-  skip — is a ``warning`` whose message names the runtime consequence per read
+  arrive with no earlier assignment having run — assigned on one branch, or
+  assigned by an item its own gate can skip — is a ``warning`` whose message names the runtime consequence per read
   site, and a block-level condition is reported once against the block; a read
-  gated like its assignment, an earlier unconditional, both-branch or
+  whose only assignment is later in the file (the walk asks the assigner
+  first, unless a Roster or capped Group may leave it out), a read gated like its assignment, an earlier unconditional, both-branch or
   complementary-branch assignment, a same-block read after assignment, a
   codeInit default and a comprehension local are not.
+- Late codeBlock-read lint: a codeBlock the asking order runs before the item
+  whose answer it reads, or before a binder of a variable it reads, is a
+  ``code_reads_later`` ``warning`` naming the reader, the read and the
+  supplier, plus the conditions that read what the block sets from it; it
+  points at the proposed order, or says the read cannot move without a
+  cycle; a read ``uninitialized_read`` reports is left to it; the block
+  counter and a questionnaire without code yield none.
 - Sandbox-admissibility lint (#729): a `codeBlock`, `codeInit` or predicate the
   Python sandbox will refuse surfaces as an ``unsafe_code`` **error** before
   fielding, carrying the runner's own message; the undefined-name lint wins
@@ -572,11 +579,24 @@ class TestUninitializedVariableRead:
     silent. Every flagged shape is paired with the safe one it resembles.
     """
 
-    def test_a_read_before_its_only_assignment_is_flagged(self):
+    def test_a_forward_assigner_the_draw_may_leave_out_is_flagged(self):
+        """The assigner is asked before the reader, but a capped Group may
+        draw the other member instead, so the read can still find the
+        variable unset."""
+        issues = _uninitialized_read_issues(
+            _item("reader", '          postcondition:\n            - predicate: "x == 2"\n              hint: h\n'),
+            blocks="    - id: grp\n      count: 1\n      items:\n" + _item("first") + _item("w", _code("x = 1")),
+        )
+        assert [i["item_id"] for i in issues] == ["reader"]
+
+    def test_a_read_before_its_only_assignment_in_the_file_waits_for_it(self):
+        """A condition waits for every codeBlock that may bind what it reads,
+        wherever it sits in the file, so ``q_z`` is asked first and the read
+        always sees its assignment."""
         found = _uninitialized_reads(
             _item("q_b", _gate("threshold > 10")), _item("q_z", _code("threshold = 20"))
         )
-        assert found == {("q_b", "threshold")}
+        assert found == set()
 
     def test_a_one_branch_assignment_is_flagged(self):
         found = _uninitialized_reads(
@@ -678,7 +698,7 @@ class TestUninitializedVariableRead:
     def test_the_message_names_what_the_runtime_does_at_each_site(self):
         pre, post = (
             _uninitialized_read_issues(
-                _item("q_b", _gate("threshold > 10")), _item("q_z", _code("threshold = 20"))
+                _item("q_b", _code("if q_b.outcome > 5:\n    risk = 1")), _item("q_c", _gate("risk == 1"))
             )[0],
             _uninitialized_read_issues(
                 _item(
@@ -694,10 +714,58 @@ class TestUninitializedVariableRead:
 
     def test_the_finding_is_a_warning(self):
         finding = _uninitialized_read_issues(
-            _item("q_b", _gate("threshold > 10")), _item("q_z", _code("threshold = 20"))
+            _item("q_b", _code("if q_b.outcome > 5:\n    risk = 1")), _item("q_c", _gate("risk == 1"))
         )[0]
         assert finding["severity"] == "warning"
         assert "codeInit" in finding["suggestion"]
+
+
+def _late_read_issues(*items: str, init: str = "") -> list[dict]:
+    """Every ``code_reads_later`` issue the questionnaire yields (one ``main`` block)."""
+    qml = (
+        "questionnaire:\n  title: t\n"
+        + (f'  codeInit: "{init}"\n' if init else "")
+        + "  blocks:\n    - id: main\n      items:\n"
+        + "".join(items)
+    )
+    processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+    return [i for i in processor.to_issues() if i["type"] == "code_reads_later"]
+
+
+@pytest.mark.integration
+class TestLateCodeReadLint:
+    """A codeBlock the asking order runs before the item that answers or binds
+    what it reads: a warning naming the reader, the read and the supplier."""
+
+    def test_a_read_of_a_later_answer_is_a_warning_naming_reader_read_and_supplier(self):
+        [finding] = _late_read_issues(_item("q", _code("total = w.outcome + 1")), _item("w"))
+        assert (finding["item_id"], finding["severity"]) == ("q", "warning")
+        assert "the answer of 'w'" in finding["message"] and "codeBlock of item 'q'" in finding["message"]
+        assert "proposed order" in finding["suggestion"]
+
+    def test_a_condition_reading_what_the_block_sets_is_named(self):
+        [finding] = _late_read_issues(
+            _item("q", _code("total = w.outcome + 1")),
+            _item("w"),
+            _item("r", _gate("total > 3")),
+            init="total = 0",
+        )
+        assert "conditions of 'r'" in finding["message"]
+
+    def test_a_read_that_cannot_move_says_so(self):
+        [finding] = _late_read_issues(_item("q", _code("total = w.outcome + 1")), _item("w", _gate("q.outcome == 2")))
+        assert "without a dependency cycle" in finding["suggestion"]
+
+    def test_a_read_uninitialized_read_reports_is_left_to_it(self):
+        items = (_item("r", _code("y = x + 1")), _item("b", _code("if b.outcome > 5:\n    x = 1")))
+        assert _late_read_issues(*items) == []
+        assert ("r", "x") in _uninitialized_reads(*items)
+        assert [i["item_id"] for i in _late_read_issues(*items, init="x = 0")] == ["r"]
+
+    def test_the_block_counter_and_code_free_questionnaires_yield_none(self):
+        counter = _processor("b390/1891-block-counter.qml")
+        assert "code_reads_later" not in [i["type"] for i in counter.to_issues()]
+        assert _late_read_issues(_item("a"), _item("b", _gate("a.outcome == 2"))) == []
 
 
 @pytest.mark.integration
@@ -2726,6 +2794,59 @@ class TestTheWalkIsTheSpecification:
             {"id": "a", "input": self._RADIO, "codeBlock": "b.outcome = 1\nb.outcome = None"},
             {"id": "b", "input": self._RADIO},
         )
+
+        assert classes["b"]["precondition"]["status"] != "NEVER"
+        assert [i["type"] for i in issues if i["item_id"] == "b"] == []
+
+    @pytest.mark.parametrize(
+        "code",
+        ["b.outcome = a.outcome", "x = a.outcome\nb.outcome = x", "b.outcome = a.outcome if a.outcome != 2 else 1"],
+        ids=["copy", "through_a_variable", "ternary"],
+    )
+    def test_a_copy_of_an_answer_left_blank_answers_nothing(self, code):
+        """#2562 (fuzzer seed 971): a respondent who leaves ``a`` blank makes
+        the block store ``None`` into ``b``, which answers nothing, and the
+        walk asks ``b``. So ``b`` is asked exactly when ``a`` is blank:
+        CONDITIONAL, with no ``code_answered_item``."""
+        from askalot_qml.core.flow_processor import FlowProcessor
+        from askalot_qml.models.qml_state import SOURCE_RESPONDENT
+
+        specs = ({"id": "a", "input": self._RADIO, "codeBlock": code}, {"id": "b", "input": self._RADIO})
+        state = QMLState(TestTextCodeWrites._doc(*specs))
+        FlowProcessor(state)
+        assert FlowProcessor.from_cached_state(state).process_item(state, "a", None, source=SOURCE_RESPONDENT)["success"]
+        after = FlowProcessor.from_cached_state(state).get_current_item(state, backward=False)
+        assert after is not None and after["id"] == "b"
+
+        classes, issues = self._judge(*specs)
+
+        assert classes["b"]["precondition"]["status"] == "CONDITIONAL"
+        assert [i["type"] for i in issues if i["item_id"] == "b"] == []
+
+    def test_a_copy_of_a_comments_outcome_answers_nothing(self):
+        """#2562 (Codex on #2817): a Comment is never answered, so its
+        codeBlock's ``b.outcome = c.outcome`` stores ``None`` and the walk
+        asks ``b``: not NEVER, no ``code_answered_item``."""
+        from askalot_qml.core.flow_processor import FlowProcessor
+        from askalot_qml.models.qml_state import SOURCE_RESPONDENT
+
+        specs = (
+            {"id": "a", "input": self._RADIO},
+            {"id": "c", "kind": "Comment", "codeBlock": "b.outcome = c.outcome"},
+            {"id": "b", "input": self._RADIO},
+        )
+        state = QMLState(TestTextCodeWrites._doc(*specs))
+        FlowProcessor(state)
+        assert FlowProcessor.from_cached_state(state).process_item(state, "a", 1, source=SOURCE_RESPONDENT)["success"]
+        shown = FlowProcessor.from_cached_state(state).get_current_item(state, backward=False)
+        if shown is not None and shown["id"] == "c":
+            assert FlowProcessor.from_cached_state(state).process_item(state, "c", None, source=SOURCE_RESPONDENT)["success"]
+            shown = FlowProcessor.from_cached_state(state).get_current_item(state, backward=False)
+        assert shown is not None and shown["id"] == "b"
+
+        # The fuzzer's oracle walks Questions only; the walk above is this case's.
+        processor = ValidationProcessor(QMLState(TestTextCodeWrites._doc(*specs)))
+        classes, issues = processor.get_item_classifications(), processor.to_issues()
 
         assert classes["b"]["precondition"]["status"] != "NEVER"
         assert [i["type"] for i in issues if i["item_id"] == "b"] == []

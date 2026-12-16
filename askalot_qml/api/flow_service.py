@@ -1,8 +1,8 @@
 """The survey flow engine's steps, free of Flask, shared by every walk driver.
 
-SirWay's flow blueprint (``flow_blueprint.py``) and Portor's respondent lane
-both walk a survey through these functions, so a flow fix lands on every walk
-a person takes. The blueprint keeps only what is HTTP: request parsing,
+SirWay's flow blueprint (``flow_blueprint.py``), Portor's respondent lane and
+Portor's operator walk (a simulated respondent's) all walk a survey through
+these functions, so a flow fix lands on every walk. The blueprint keeps only what is HTTP: request parsing,
 the flow-session check, and response shaping. Nothing here touches ``flask``,
 ``g`` or ``request``; the functions run outside any application context.
 
@@ -79,6 +79,7 @@ from typing import Any
 
 from askalot_common.campaign_admission import has_committed_answer
 from askalot_common.i18n.locale import require_questionnaire_language
+from askalot_common.repository.entities import DTO_PreviewRun
 from askalot_common.repository.mixins.survey import (
     LANGUAGE_PICK_KEY,
     SurveyLanguageLockedError,
@@ -139,6 +140,18 @@ class FlowStore:
         self.repository = repository
         self.kind: str | None = None
 
+    @classmethod
+    def of(cls, repository, walk) -> FlowStore:
+        """The store of a walk its driver already read, through its own access gate.
+
+        The kind is the walk's own type, which the repository decided when it
+        answered the row: a ``DTO_PreviewRun`` came from ``preview_runs`` and
+        nothing else did. It is still never a caller-supplied parameter.
+        """
+        store = cls(repository)
+        store.kind = "preview" if isinstance(walk, DTO_PreviewRun) else "survey"
+        return store
+
     def load(self, run_id):
         """Read the walk, resolving which store holds it on the first call."""
         if self.kind == "survey":
@@ -164,19 +177,13 @@ class FlowStore:
         A preview writes only the state the walk moved — the expiry belongs to
         the credential that minted the run, so answering must not extend it. A
         survey is written whole through ``save_survey_walk``, which refuses one
-        in a sealed organization (how the seal reaches every step here) and
-        raises ``SurveyStateConflictError`` when the row changed since this
-        walk was read: two steps overlapping on one survey must not let the
+        in a sealed organization (how the seal reaches every step here). Both
+        writes raise ``SurveyStateConflictError`` when the row changed since
+        this walk was read: two steps overlapping on one walk must not let the
         later write restore what it had read over what the earlier one saved.
         """
         if self.kind == "preview":
-            self.repository.update_preview_run_state(
-                walk.id,
-                qml_state=walk.qml_state,
-                current_block_id=walk.current_block_id,
-                current_item_id=walk.current_item_id,
-                status=walk.status,
-            )
+            self.repository.save_preview_walk(walk)
             return
         self.repository.save_survey_walk(walk)
 
@@ -665,6 +672,7 @@ def _current_item(
         was_completed=was_completed,
         persist=presentation is not None or initialized,
         audit_actions=audit_actions,
+        processor=processor,
     )
 
 
@@ -698,6 +706,83 @@ def compute_current_state(
     the initialization is the expensive Z3 step and every later step needs it.
     """
     return _current_item(walk, instrument, external_input_resolver, None)
+
+
+def step_at_end(step: FlowStep) -> bool:
+    """Whether a current-item step found nothing left to ask.
+
+    The engine answers an all-answered walk with its last visited item flagged
+    ``isLast`` (and only then: a forward read clears a stale flag), or with no
+    item at all when every item was gated out.
+    """
+    if step.outcome is FlowOutcome.AT_END:
+        return True
+    return step.outcome is FlowOutcome.ITEM and bool(step.item.get("isLast"))
+
+
+#: How many Comments in a row ``compute_next_question`` answers before it hands
+#: the next one back instead. Far above any real run of Comments; it
+#: only bounds a walk whose Comment the engine keeps handing back.
+COMMENT_SKIP_LIMIT = 50
+
+
+def compute_next_question(
+    walk,
+    instrument: str | None,
+    *,
+    source: str,
+    channel: str,
+    external_input_resolver: ExternalInputResolver | None,
+) -> FlowStep:
+    """Read the next item that asks something, answering Comments on the way.
+
+    For a driver with nobody in front of it to read a Comment and press Next
+    (Portor's operator walk, whose answerer is a program). A Comment carries no
+    response, so each one is answered with ``None`` under the caller's
+    ``source`` and ``channel``, the answer a web respondent's Next gives it.
+
+    The question itself is read, not presented: no timing event is opened for
+    it. Nobody is looking at it, and an event left open here would be taken
+    over by whoever presents the item next: a respondent arriving on the web
+    would have their answer timed and sourced as this driver's. The question's
+    event opens and closes at its answer, in ``process_item``.
+
+    A walk with nothing left to ask comes back as that read (``step_at_end``
+    is true for it, or it is ``COMPLETED``), and the caller decides whether to
+    finish it. A Comment the engine refuses, or the one read after
+    ``COMMENT_SKIP_LIMIT`` were answered, comes back as it is.
+
+    The returned step asks for the write and the audit events of everything
+    this call did.
+    """
+    _require_channel(channel)
+    persist = False
+    audit_actions: list[str] = []
+    answered = 0
+    while True:
+        step = _current_item(walk, instrument, external_input_resolver, None)
+        persist = persist or step.persist
+        audit_actions.extend(step.audit_actions)
+        if (
+            step.outcome is not FlowOutcome.ITEM
+            or step_at_end(step)
+            or step.item.get("kind") != "Comment"
+            or answered == COMMENT_SKIP_LIMIT
+        ):
+            break
+        result = step.processor.process_item(
+            walk.qml_state, step.item["id"], None, source=source, channel=channel
+        )
+        if not result.get("success", False):
+            break
+        answered += 1
+    # The read lands the walk on the item it returns (onto history, into a
+    # Roster iteration, as the stored position), which the driver must keep.
+    # A walk that answered a Comment returns an item too: its next question,
+    # or the last item it answered, flagged ``isLast``.
+    step.persist = persist or step.outcome is FlowOutcome.ITEM
+    step.audit_actions = audit_actions
+    return step
 
 
 def compute_evaluate_item(

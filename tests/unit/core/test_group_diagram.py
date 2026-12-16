@@ -39,7 +39,7 @@ def _build_graph_from_string(qml_content: str):
     questionnaire = loader.load_from_string(qml_content)
     state = QMLState(questionnaire)
     engine = QMLEngine(state)
-    diagram = QMLDiagramIR(engine.topology, state)
+    diagram = QMLDiagramIR(engine.topology, engine.static_builder, state)
     return diagram.generate_base_graph()
 
 
@@ -152,7 +152,7 @@ class TestGroupBlockEmission(unittest.TestCase):
             }
         )
         engine = QMLEngine(state)
-        graph = QMLDiagramIR(engine.topology, state).generate_base_graph()
+        graph = QMLDiagramIR(engine.topology, engine.static_builder, state).generate_base_graph()
         group_node = next(b for b in graph["blocks"] if b["id"] == "empty_group")
         self.assertEqual(group_node["kind"], "Group")
         # `count` is present (0) on a hand-built capped Group — the `in block`

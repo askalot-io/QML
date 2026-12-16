@@ -2,9 +2,10 @@
 QMLEngine - Unified Processing Engine for QML Validation and Flow
 
 This module provides the common pipeline used by both validation and flow modes:
-1. Z3 constraint generation from preconditions, postconditions, and code blocks (StaticBuilder)
-2. Dependency discovery and topology building (QMLTopology)
-3. Kahn's topological sorting for stable ordering
+1. The asking order, computed from the questionnaire text alone (QMLTopology,
+   ``core/asking_order.py``): the dependency graph and its stable Kahn order
+2. Z3 constraint generation from preconditions, postconditions and code blocks,
+   lowered in that order (StaticBuilder, which owns the topology)
 
 Both Flow and Validation modes use this same foundation, then add mode-specific processing.
 """
@@ -22,8 +23,9 @@ class QMLEngine:
     Unified processing engine that provides the common pipeline for both flow and validation modes.
 
     Common Pipeline:
-    1. StaticBuilder - Generate Z3 constraints from preconditions, postconditions, code blocks
-    2. QMLTopology - Extract dependency pairs, build full graph, run Kahn's topological sort
+    1. QMLTopology - the asking order from the text (dependency graph, stable Kahn order)
+    2. StaticBuilder - Z3 constraints from preconditions, postconditions, code blocks,
+       lowered in the topology's order
 
     This foundation is then used by:
     - FlowProcessor - For runtime navigation with simple diagrams
@@ -44,8 +46,6 @@ class QMLEngine:
         self.logger.debug("Building StaticBuilder constraints...")
         self.static_builder = StaticBuilder(questionnaire_state)
 
-        # Step 2: Build topology using the static builder
-        self.logger.debug("Building topology from static builder...")
         self.topology: QMLTopology = self.static_builder.topology
 
         self.logger.info(
@@ -59,15 +59,11 @@ class QMLEngine:
         return self.topology.items.copy()
 
     def get_dependencies(self) -> dict[str, set[str]]:
-        """Get item dependencies discovered through Z3 analysis."""
+        """Get item dependencies, from the text census the order is computed from."""
         return self.topology.get_dependency_chains()
 
     def get_topological_order(self) -> list[str]:
-        """Get the topological order using Kahn's algorithm with stable sorting.
-
-        Always returns an ordering. When cycles exist, cycle members are
-        linearized in QML file order. Check has_cycles() for cycle status.
-        """
+        """The asking order (``QMLTopology.get_topological_order``)."""
         return self.topology.get_topological_order()
 
     def has_cycles(self) -> bool:
@@ -127,7 +123,8 @@ class QMLEngine:
         if stats["has_cycles"]:
             lines.append(f"  Number of cycles: {stats['num_cycles']}")
 
-        # Include topology debug info
+        # Include topology and SSA debug info
         lines.append("\n" + self.topology.debug_dump())
+        lines.append("\n" + self.static_builder.debug_dump())
 
         return "\n".join(lines)

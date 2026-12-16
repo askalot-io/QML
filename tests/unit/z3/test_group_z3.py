@@ -344,7 +344,7 @@ class TestGroupConditionalPresence(unittest.TestCase):
             self.assertTrue(builder.is_conditionally_present(iid))
             status = classifier.classify_item(iid)["precondition"]["status"]
             self.assertNotEqual(status, "NEVER", f"{iid} must not be NEVER")
-        topology = QMLTopology(builder.state, builder)
+        topology = QMLTopology(builder.state)
         dead = PathBasedValidator(builder, topology).validate().dead_code_items
         for iid in ("q_one", "q_two"):
             self.assertNotIn(iid, dead)
@@ -420,7 +420,7 @@ class TestGroupClassificationScoping(unittest.TestCase):
             "CONDITIONAL",
             "a capped-Group beyond-count item must be CONDITIONAL, never NEVER",
         )
-        topology = QMLTopology(builder.state, builder)
+        topology = QMLTopology(builder.state)
         dead = PathBasedValidator(builder, topology).validate().dead_code_items
         self.assertNotIn(
             "q_beyond", dead, "a capped-Group item must never be dead code"
@@ -554,7 +554,7 @@ class TestGroupIndependence(unittest.TestCase):
 
         # And the dependency edge genuinely exists (proving the absence of a gap
         # is because of the cross-block scoping, not a missing edge).
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         self.assertIn("q_outer", deps.get("q_inner1", set()))
 
         # No group_dependency gap reaches the validation pipeline either.

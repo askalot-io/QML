@@ -62,6 +62,7 @@ ISSUE_TYPE_LABELS: dict[str, str] = {
     "group_dependency": N_("Items in a capped group depend on each other"),
     "undefined_name": N_("Name that refers to nothing"),
     "uninitialized_read": N_("Variable read before it is set"),
+    "code_reads_later": N_("Code reads a value set later"),
     "none_unsafe_reference": N_("Reads an answer that may be missing"),
     "frozen_variable": N_("Condition on a value that never changes"),
     "skipped_condition": N_("Condition the logic check could not verify"),

@@ -24,8 +24,9 @@ from askalot_common.i18n import (
 )
 from askalot_common.i18n.language_names import questionnaire_language_name
 from askalot_common.tracing import create_span
-from z3 import And, Not, Solver, sat
+from z3 import And, Bool, Not, Solver, sat
 
+from askalot_qml.core.asking_order import ProposedOrder, proposed_order
 from askalot_qml.core.controls import label_keys
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.models.qml_state import Condition, QMLState, QuestionnaireItem
@@ -684,6 +685,8 @@ class ValidationProcessor:
         # lazy memo is correct (mirrors ``self._classifications``).
         self._postcondition_records: list[dict[str, Any]] | None = None
 
+        self._proposal: ProposedOrder | None = None
+
         # The guard tree (#1970), built at most once per build and only when
         # asked (``get_guard_tree``): its Z3 checks are bounded per check and per
         # build (``QMLGuardTree``), and nothing on the validation answer reads it.
@@ -755,6 +758,68 @@ class ValidationProcessor:
             self.logger.error(f"Guard tree failed: {e}", exc_info=True)
             self._guard_tree = {"error": "The branch structure could not be computed."}
         return self._guard_tree
+
+    def get_proposed_order(self) -> ProposedOrder:
+        """The order that also honours codeBlock reads (``asking_order.proposed_order``).
+
+        Each late read is a ``code_reads_later`` finding.
+        """
+        if self._proposal is None:
+            self._proposal = proposed_order(self.engine.topology.asking)
+        return self._proposal
+
+    def _late_code_read_issues(self, uninitialized: set[tuple[str, str]]) -> list[dict[str, Any]]:
+        """One WARNING per codeBlock read the asking order runs before its supplier.
+
+        The block then reads an answer not given yet (``None``) or a variable's
+        earlier value. When some condition reads a variable the block binds
+        from that read, the condition sees the stale value too, which the
+        message says. A warning, never blocking: the order the author wrote
+        is riskier, not wrong. A read ``uninitialized_read`` already reports
+        on the same block (``uninitialized``) is left to it.
+        """
+        proposal = self.get_proposed_order()
+        proposed_place = {item: index for index, item in enumerate(proposal.order)}
+        issues: list[dict[str, Any]] = []
+        for late in proposal.late_reads:
+            if late.variable and (late.reader, late.name) in uninitialized:
+                continue
+            suppliers = ", ".join(f"'{supplier}'" for supplier in late.suppliers)
+            if late.variable:
+                what = f"variable '{late.name}', which {suppliers} may set after '{late.reader}' is asked"
+                consequence = "its earlier value"
+            else:
+                what = f"the answer of '{late.name}', which is asked after '{late.reader}'"
+                consequence = "no answer (None)"
+            message = (
+                f"The codeBlock of item '{late.reader}' reads {what}, so it reads {consequence} there."
+            )
+            if late.conditions:
+                readers = ", ".join(f"'{item}'" for item in late.conditions)
+                message += (
+                    f" The conditions of {readers} read what this codeBlock sets from it, "
+                    f"so they see a value computed too early."
+                )
+            if all(proposed_place[supplier] < proposed_place[late.reader] for supplier in late.suppliers):
+                suggestion = (
+                    f"Move {suppliers} before '{late.reader}' in the file, as the proposed order does, "
+                    f"or read it in the codeBlock of an item asked after it."
+                )
+            else:
+                suggestion = (
+                    f"{suppliers} cannot be asked before '{late.reader}' without a dependency cycle: "
+                    f"read it in the codeBlock of an item asked after it."
+                )
+            issues.append(
+                {
+                    "item_id": late.reader,
+                    "severity": "warning",
+                    "type": "code_reads_later",
+                    "message": message,
+                    "suggestion": suggestion,
+                }
+            )
+        return issues
 
     def _get_postcondition_records(self) -> list[dict[str, Any]]:
         """Return the builder's postcondition analysis records (lazy-loaded).
@@ -1257,7 +1322,13 @@ class ValidationProcessor:
         # Uninitialized-read lint (WARNING, #1024). The same reachability
         # question asked of a variable: can the reader run while no assigner
         # before it did.
-        issues.extend(self._uninitialized_read_issues())
+        uninitialized_code_reads: set[tuple[str, str]] = set()
+        issues.extend(self._uninitialized_read_issues(uninitialized_code_reads))
+
+        # Late codeBlock reads (WARNING): a codeBlock the asking order runs
+        # before the item that answers or binds what it reads. After the
+        # uninitialized-read lint, whose finding on the same read wins.
+        issues.extend(self._late_code_read_issues(uninitialized_code_reads))
 
         # Validation hierarchy Levels 2–4 (global satisfiability, dependency
         # cycles, accumulated dead code). Kept out of the per-item loop because
@@ -1368,6 +1439,44 @@ class ValidationProcessor:
         """
         budget = self.engine.static_builder.solver_budget
         issues: list[dict[str, Any]] = []
+        if budget.withheld:
+            # Every check was withheld because the model was lowered out of
+            # its walk's order (#2829), which the builder's invariant guard
+            # reports and the shared asking order prevents (owner 2026-12-16:
+            # reported as ``undecided_check``): one finding for the questionnaire, not
+            # one per item, because the cause is the model, not an item.
+            # No check was made, so, as when the time budget runs out, a
+            # real error may be missing: ``validation_incomplete`` blocks
+            # publication (owner, 2026-12-16).
+            return [
+                {
+                    "item_id": None,
+                    "severity": "error",
+                    "type": "validation_incomplete",
+                    "message": (
+                        "The logic check could not follow the order an interview asks the "
+                        "items in, so no item was checked and the questionnaire's soundness "
+                        "is unknown."
+                    ),
+                    "suggestion": "Resolve what the undecided_check warning names, then check again.",
+                },
+                {
+                    "item_id": None,
+                    "severity": "warning",
+                    "type": "undecided_check",
+                    "message": (
+                        "The logic check modelled the codeBlocks and the conditions that "
+                        "read their variables in another order than an interview asks them, "
+                        "which is a fault of the checker, not of the questionnaire. Nothing "
+                        "is claimed about any item: every item is treated as possibly shown "
+                        "and every check as possibly failing."
+                    ),
+                    "suggestion": (
+                        "Report this questionnaire to support: editing it cannot settle the "
+                        "check, which needs a fix in the validator."
+                    ),
+                }
+            ]
         if budget.cut_short:
             # The whole-analysis budget ran out (owner, 2026-11-27): checks
             # after it were not made at all, easy ones included, so an
@@ -1773,7 +1882,7 @@ class ValidationProcessor:
                         )
         return issues
 
-    def _uninitialized_read_issues(self) -> list[dict[str, Any]]:
+    def _uninitialized_read_issues(self, code_reads: set[tuple[str, str]]) -> list[dict[str, Any]]:
         """Report a codeBlock variable read where it may not hold a value (#1024).
 
         ``undefined_name`` is file-scoped by design: a name any codeBlock binds
@@ -1800,15 +1909,20 @@ class ValidationProcessor:
         WARNING: it never flips Portor's error-only ``is_valid`` gate, since
         instruments already in the field carry the shape. A solver or builder
         fault degrades this lint only, keeping the findings already proven.
+
+        ``code_reads`` receives each ``(item, variable)`` a codeBlock finding
+        names, so the late-read lint leaves that read to this one.
         """
         issues: list[dict[str, Any]] = []
         try:
-            self._collect_uninitialized_reads(self.engine.static_builder, issues)
+            self._collect_uninitialized_reads(self.engine.static_builder, issues, code_reads)
         except Exception as e:
             self.logger.warning(f"Uninitialized-read lint failed: {e}", exc_info=True)
         return issues
 
-    def _collect_uninitialized_reads(self, builder: Any, issues: list[dict[str, Any]]) -> None:
+    def _collect_uninitialized_reads(
+        self, builder: Any, issues: list[dict[str, Any]], code_reads: set[tuple[str, str]]
+    ) -> None:
         """The body of :meth:`_uninitialized_read_issues`; ``issues`` is passed in
         so a partial result survives the caller's except branch."""
         order = {item_id: i for i, item_id in enumerate(self.engine.topology.topological_order)}
@@ -1874,6 +1988,11 @@ class ValidationProcessor:
                         ),
                     )
                 )
+                if not builder._plain_writer(item_id):
+                    # A Roster or capped-Group member runs only where its pass
+                    # or the draw reaches it, which no gate states: it may not
+                    # run at all, so it guarantees no assignment.
+                    runs[item_id, name] = And(runs[item_id, name], Bool(f"drawn@{item_id}", builder.ctx))
             return runs[item_id, name]
 
         # The Z3 lowering drops a predicate it cannot express whole (#1164: one
@@ -1986,6 +2105,8 @@ class ValidationProcessor:
                 )
                 for kind, declared_by, scope in pending:
                     reported.add((declared_by, kind, name))
+                    if kind == "codeBlock":
+                        code_reads.add((declared_by, name))
                     issues.append(
                         {
                             "item_id": declared_by,
@@ -2754,7 +2875,7 @@ class ValidationProcessor:
         """
         from askalot_qml.core.qml_diagram_ir import QMLDiagramIR
 
-        diagram_generator = QMLDiagramIR(self.engine.topology, self.state)
+        diagram_generator = QMLDiagramIR(self.engine.topology, self.engine.static_builder, self.state)
         base_graph = diagram_generator.generate_base_graph()
 
         if enable_z3_validation:
@@ -2774,7 +2895,7 @@ class ValidationProcessor:
         """
         from askalot_qml.core.qml_diagram_ir import QMLDiagramIR
 
-        diagram_generator = QMLDiagramIR(self.engine.topology, self.state)
+        diagram_generator = QMLDiagramIR(self.engine.topology, self.engine.static_builder, self.state)
         base_report = diagram_generator.generate_validation_report()
 
         # Add Z3 classification summary if available

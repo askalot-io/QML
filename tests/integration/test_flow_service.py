@@ -12,6 +12,13 @@ Tests the step functions in ``askalot_qml.api.flow_service`` called directly:
 - Resuming closes a stale open event, opens a fresh one on the current item,
   and emits ``resumed``
 - Reading the current state opens no timing event, while presenting does
+- Reading the next question answers the Comments before it under the
+  caller's source and channel and opens no timing event for the question, so a
+  program's read leaves nothing a later presenter would take over; its event
+  opens and closes at its answer; a walk with nothing left to ask comes back
+  uncompleted for its driver to finish (#1706)
+- A store made for a walk its driver already read writes to the table the
+  walk's own type names
 - The compute phase takes no repository or store and runs on its own; the
   persist phase is the only writer
 - The service runs with no Flask application context and imports no Flask
@@ -48,6 +55,7 @@ from types import SimpleNamespace
 
 import flask
 import pytest
+from askalot_common.repository.entities import DTO_PreviewRun
 from askalot_common.repository.mixins.survey import (
     LANGUAGE_PICK_KEY,
     SurveyLanguageLockedError,
@@ -61,6 +69,7 @@ from askalot_qml.models.qml_state import (
     CHANNEL_WEB,
     SOURCE_INTERVIEWER,
     SOURCE_RESPONDENT,
+    SOURCE_SYNTHETIC,
     QMLState,
 )
 
@@ -290,6 +299,201 @@ class TestTimingAtPresentation:
 
         _present(store, survey)
         assert len(survey.qml_state.get_timing_events()) == 4
+
+
+_COMMENTS_QML = """
+qmlVersion: "2.0"
+questionnaire:
+  title: Comments around questions
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: c_intro
+          kind: Comment
+          title: Welcome
+        - id: q_a
+          kind: Question
+          title: A
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+        - id: c_between
+          kind: Comment
+          title: Half way
+        - id: c_between_too
+          kind: Comment
+          title: Nearly there
+        - id: q_b
+          kind: Question
+          title: B
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+        - id: c_thanks
+          kind: Comment
+          title: Thank you
+"""
+
+
+def _next_question(survey, instrument=None):
+    return flow_service.compute_next_question(
+        survey,
+        instrument,
+        source=SOURCE_SYNTHETIC,
+        channel=CHANNEL_AI,
+        external_input_resolver=None,
+    )
+
+
+def _accept(survey, item_id, outcome):
+    step = flow_service.compute_evaluate_item(
+        survey,
+        None,
+        item_id=item_id,
+        outcome=outcome,
+        skip_postcondition=False,
+        source=SOURCE_SYNTHETIC,
+        channel=CHANNEL_AI,
+        pick_token=language_pick_token(survey.qml_state),
+        external_input_resolver=None,
+    )
+    assert step.outcome is FlowOutcome.ACCEPTED
+    return step
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestReadingTheNextQuestion:
+    """``compute_next_question``: the walk of a driver nobody reads Comments for."""
+
+    def test_a_leading_comment_is_answered_and_the_question_returned(self, clock):
+        survey = _FakeSurvey()
+
+        step = _next_question(survey, _COMMENTS_QML)
+
+        assert step.outcome is FlowOutcome.ITEM and step.item["id"] == "q_a"
+        assert step.persist and step.audit_actions == ["started"]
+        assert survey.current_item_id == "q_a"
+        (comment,) = survey.qml_state.get_timing_events_for_item("c_intro")
+        assert (comment["src"], comment["ch"], comment["c"]) == (SOURCE_SYNTHETIC, CHANNEL_AI, True)
+
+    def test_the_question_is_not_presented_so_a_later_presenter_owns_its_event(self, clock):
+        """An event a program left open would be taken over by the respondent
+        who presents the item next, timing and sourcing their answer as the
+        program's."""
+        survey = _FakeSurvey()
+        _next_question(survey, _COMMENTS_QML)
+
+        assert survey.qml_state.get_timing_events_for_item("q_a") == []
+
+        flow_service.compute_present_current_item(
+            survey, None, source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, external_input_resolver=None
+        )
+        (presented,) = survey.qml_state.get_timing_events_for_item("q_a")
+        assert (presented["src"], presented["ch"]) == (SOURCE_RESPONDENT, CHANNEL_WEB)
+
+    def test_the_questions_event_opens_and_closes_at_its_answer(self, clock):
+        survey = _FakeSurvey()
+        _next_question(survey, _COMMENTS_QML)
+
+        _accept(survey, "q_a", 1)
+
+        (answered,) = survey.qml_state.get_timing_events_for_item("q_a")
+        assert (answered["src"], answered["ch"], answered["c"]) == (SOURCE_SYNTHETIC, CHANNEL_AI, True)
+
+    def test_a_run_of_comments_between_two_questions_is_answered(self, clock):
+        survey = _FakeSurvey()
+        _next_question(survey, _COMMENTS_QML)
+        _accept(survey, "q_a", 1)
+
+        step = _next_question(survey)
+
+        assert step.outcome is FlowOutcome.ITEM and step.item["id"] == "q_b"
+        assert step.persist and step.audit_actions == []
+        assert survey.qml_state.get_item("c_between")["visited"]
+        assert survey.qml_state.get_item("c_between_too")["visited"]
+
+    def test_a_walk_with_nothing_left_to_ask_is_read_and_left_to_its_driver(self, clock):
+        survey = _FakeSurvey()
+        _next_question(survey, _COMMENTS_QML)
+        _accept(survey, "q_a", 1)
+        _next_question(survey)
+        _accept(survey, "q_b", 2)
+
+        step = _next_question(survey)
+
+        assert flow_service.step_at_end(step)
+        assert step.persist, "the trailing Comment was answered, so the step asks for a write"
+        assert survey.qml_state.get_item("c_thanks")["visited"]
+        assert survey.status == "in_progress"
+        assert all(event["s"] is not None for event in survey.qml_state.get_timing_events())
+
+    def test_a_read_that_only_lands_on_the_next_question_asks_for_its_write(self, clock):
+        """No Comment answered and nothing initialized: the landing itself
+        (history, the stored position) is what the driver has to keep."""
+        survey = _FakeSurvey()
+        _next_question(survey, _QML)
+        _accept(survey, "q_first", 1)
+
+        step = _next_question(survey)
+
+        assert step.item["id"] == "q_second" and survey.current_item_id == "q_second"
+        assert step.persist and step.audit_actions == []
+
+    def test_a_question_still_to_answer_is_not_the_end(self, clock):
+        survey = _FakeSurvey()
+
+        assert not flow_service.step_at_end(_next_question(survey, _COMMENTS_QML))
+
+    def test_a_comment_the_walk_cannot_get_past_is_returned_as_it_is(self, clock, monkeypatch):
+        monkeypatch.setattr(flow_service, "COMMENT_SKIP_LIMIT", 1)
+        survey = _FakeSurvey()
+        _next_question(survey, _COMMENTS_QML)
+        _accept(survey, "q_a", 1)
+
+        step = _next_question(survey)
+
+        assert step.outcome is FlowOutcome.ITEM and step.item["id"] == "c_between_too"
+        assert not survey.qml_state.get_item("c_between_too").get("visited")
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestTheStoreOfALoadedWalk:
+    """``FlowStore.of``: the kind is the walk's own type, never a caller's word."""
+
+    class _Writes:
+        def __init__(self):
+            self.calls: list[str] = []
+
+        def save_survey_walk(self, walk):
+            self.calls.append("survey")
+
+        def save_preview_walk(self, walk):
+            self.calls.append("preview")
+
+    def test_a_preview_run_is_written_to_the_preview_store(self):
+        repo = self._Writes()
+        run = DTO_PreviewRun(questionnaire_id="q-1")
+
+        store = FlowStore.of(repo, run)
+        store.save(run)
+
+        assert store.kind == "preview" and repo.calls == ["preview"]
+
+    def test_any_other_walk_is_written_as_a_survey(self):
+        repo = self._Writes()
+        survey = _FakeSurvey()
+
+        store = FlowStore.of(repo, survey)
+        store.save(survey)
+
+        assert store.kind == "survey" and repo.calls == ["survey"]
 
 
 @pytest.mark.integration

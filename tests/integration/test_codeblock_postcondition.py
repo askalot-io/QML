@@ -217,11 +217,11 @@ class TestCodeBlockConstraintsSeparation(unittest.TestCase):
         # var1_0 = 0 (from codeInit)
         # var@var1@1 = item_q1 (from q1 codeBlock)
         # var@var1@2 = var@var1@1 + item_q2 (from q2 codeBlock)
-        self.assertEqual(
-            len(self.builder.codeblock_constraints),
-            3,
-            f"Should have 3 codeBlock constraints (init + q1 + q2), got {len(self.builder.codeblock_constraints)}",
-        )
+        # q1 left blank leaves ``var1`` None for q2's block, whose
+        # ``var1 + q2.outcome`` then raises and keeps the old version (#2772).
+        constraints = [str(c) for c in self.builder.codeblock_constraints]
+        self.assertEqual(len(constraints), 3, f"Should have 3 codeBlock constraints (init + q1 + q2), got {constraints}")
+        self.assertIn("carried@var1", constraints[2], f"q2's version reads var1's carried mark, got {constraints}")
 
     def test_postcondition_not_in_codeblock_constraints(self):
         """

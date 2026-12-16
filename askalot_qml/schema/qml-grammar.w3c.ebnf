@@ -145,7 +145,11 @@ IntegerKey      ::= Integer
    (PythonExpr), codeInit and codeBlock (PythonCode). Arithmetic is whole
    numbers (2.6.2, enforced by the loader): no '/', float literal, float(),
    negative power or float-valued math / statistics / random member; '//'
-   and '%' stay. */
+   and '%' stay. A condition and an iterateOver are pure (2.9.1, enforced
+   by the loader): a call only of a builtin or a sandbox module member
+   (not random.shuffle or random.seed), an attribute only of an item's data
+   (outcome, low, high, rows, ...) or a mapping read (get, keys, values,
+   items), no store into an attribute or subscript, no ':='. */
 PythonExpr      ::= String
 PythonCode      ::= String
 /* A name a condition reads as <id>.outcome (2.6.1, enforced by the loader):

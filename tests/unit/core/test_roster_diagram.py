@@ -23,7 +23,7 @@ def _build_graph(fixture_name: str):
     questionnaire = loader.load_from_file(fixture_name)
     state = QMLState(questionnaire)
     engine = QMLEngine(state)
-    diagram = QMLDiagramIR(engine.topology, state)
+    diagram = QMLDiagramIR(engine.topology, engine.static_builder, state)
     return diagram.generate_base_graph()
 
 

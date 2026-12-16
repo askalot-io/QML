@@ -3,9 +3,12 @@ Integration tests for FlowProcessor navigation.
 
 Tests survey flow including:
 - Forward/backward navigation with state handling
-- Outcomes stored in questionnaire state
+- Outcomes stored in questionnaire state; a whole-valued float answer, a
+  stored float answered again and a float default are stored and read as
+  ints (#2776)
 - Outcome persistence when navigating backward and taking different paths
-- Topological order respecting dependencies
+- Topological order respecting dependencies; a survey reports the stored
+  navigation path it started with, not the order computed now
 - Response timing captured at the answer seam: a forward answer records one
   committed event, a backward convenience save records an uncommitted one that
   does not count as an attempt, a re-answer records a second event beside the
@@ -36,6 +39,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 import pytest
+import yaml
 from askalot_qml.api import flow_service
 from askalot_qml.api.flow_service import FlowOutcome
 from askalot_qml.core.flow_processor import FlowProcessor
@@ -111,6 +115,20 @@ class TestFlowInitialization:
 
         assert employed_idx < job_title_idx
         assert employed_idx < years_idx
+
+
+    def test_a_survey_keeps_and_reports_the_order_it_started_with(self):
+        """A survey materialized under an earlier order keeps walking it, and
+        the processor reports that stored path, not the order computed now."""
+        state = load_qml_fixture("dependencies.qml")
+        FlowProcessor(state)
+        started = list(reversed(state.get_navigation_path()))
+        state.set_navigation_path(started)
+
+        processor = FlowProcessor(state)
+
+        assert processor.get_navigation_path() == started
+        assert processor.engine.get_topological_order() != started
 
 
 @pytest.mark.integration
@@ -246,6 +264,67 @@ class TestOutcomeStorage:
 
         item = state.get_item("q_start")
         assert item["visited"] is True
+
+    def test_a_whole_valued_float_answer_is_stored_and_read_as_an_int(self):
+        """#2776: a JSON client's ``1.0`` is stored as the int ``1`` every
+        answer is modelled as, so author arithmetic reads an int: ``1.0 +
+        2**53`` rounds to ``2**53`` as a float and would take the branch."""
+        editbox = {"control": "Editbox", "min": 1, "max": 2}
+        questionnaire = {
+            "title": "t",
+            "codeInit": "v = 0\n",
+            "blocks": [{"id": "b0", "title": "B", "items": [
+                {"id": "q", "kind": "Question", "title": "q", "input": editbox,
+                 "codeBlock": "if q.outcome + 9007199254740992 == 9007199254740992:\n    v = 1\n"},
+                {"id": "g", "kind": "Question", "title": "g", "input": editbox,
+                 "precondition": [{"predicate": "v == 1"}]},
+            ]}],
+        }
+        document = QMLLoader(schema_path=None).load_from_string(
+            yaml.safe_dump({"qmlVersion": "2.0", "questionnaire": questionnaire})
+        )
+        state = QMLState(document)
+        processor = FlowProcessor(state)
+
+        processor.get_current_item(state)
+        assert processor.process_item(state, "q", 1.0, source=SOURCE_RESPONDENT)["success"]
+
+        outcome = state.get_item("q")["outcome"]
+        assert outcome == 1 and type(outcome) is int
+        assert state.tail_state()["vars"]["v"] == 0
+
+    def test_a_stored_float_answer_answered_again_is_stored_as_an_int(self):
+        """#2776 (Codex): a state stored before the coercion holds ``1.0``;
+        answering ``1.0`` again stores the int, though the two compare equal."""
+        state = load_qml_fixture("branching_flow.qml")
+        processor = FlowProcessor(state)
+        state.get_item("q_start")["outcome"] = 1.0
+
+        processor.get_current_item(state)
+        assert processor.process_item(state, "q_start", 1.0, source=SOURCE_RESPONDENT)["success"]
+
+        outcome = state.get_item("q_start")["outcome"]
+        assert outcome == 1 and type(outcome) is int
+
+    def test_a_whole_valued_float_default_is_read_as_an_int(self):
+        """#2776 (Codex): the loader judges ``default: 1.0`` through the same
+        coercion, so the item reads it as the int ``1`` (``& 1`` works)."""
+        checkbox = {"control": "Checkbox", "labels": {1: "A"}, "default": 1.0}
+        questionnaire = {
+            "title": "t",
+            "blocks": [{"id": "b0", "title": "B", "items": [
+                {"id": "q", "kind": "Question", "title": "q", "input": checkbox, "codeBlock": "v = q.default & 1\n"},
+            ]}],
+        }
+        document = QMLLoader(schema_path=None).load_from_string(
+            yaml.safe_dump({"qmlVersion": "2.0", "questionnaire": questionnaire})
+        )
+        state = QMLState(document)
+        processor = FlowProcessor(state)
+
+        processor.get_current_item(state)
+        assert processor.process_item(state, "q", 1, source=SOURCE_RESPONDENT)["success"]
+        assert state.tail_state()["vars"]["v"] == 1
 
 
 @pytest.mark.integration

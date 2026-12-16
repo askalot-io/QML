@@ -50,7 +50,6 @@ from pathlib import Path
 import pytest
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_loader import QMLLoader
-from askalot_qml.core.qml_topology import QMLTopology
 from askalot_qml.models.qml_state import QMLState
 from askalot_qml.z3.static_builder import StaticBuilder
 
@@ -64,14 +63,12 @@ def _build_static(fixture_name: str) -> StaticBuilder:
     return StaticBuilder(QMLState(loader.load_from_file(fixture_name)))
 
 
-def _build_topology(fixture_name: str) -> QMLTopology:
-    """Drive the full pipeline (loader → engine → topology) the same way
-    FlowProcessor / ValidationProcessor do at runtime."""
+def _build_engine(fixture_name: str) -> QMLEngine:
+    """Drive the full pipeline (loader → engine: builder and topology) the
+    same way FlowProcessor / ValidationProcessor do at runtime."""
     loader = QMLLoader(qml_dir=FIXTURES_DIR)
     questionnaire = loader.load_from_file(fixture_name)
-    state = QMLState(questionnaire)
-    engine = QMLEngine(state)
-    return engine.topology
+    return QMLEngine(QMLState(questionnaire))
 
 
 class TestRosterIterateOverDependencies(unittest.TestCase):
@@ -79,7 +76,8 @@ class TestRosterIterateOverDependencies(unittest.TestCase):
         """Example B: iterateOver=family_mask. Each inner roster item should
         transitively depend on q_family_count (via the var:family_mask edge
         that's resolved through the codeBlock writing it)."""
-        topology = _build_topology("roster_numeric.qml")
+        engine = _build_engine("roster_numeric.qml")
+        topology = engine.topology
         deps_by_id = topology.dependencies  # already var-resolved to item ids
 
         for inner_id in ("q_member_name", "q_member_age"):
@@ -100,15 +98,16 @@ class TestRosterIterateOverDependencies(unittest.TestCase):
         """The raw dependency_graph (pre-resolution) carries the var:family_mask edge.
         This is what pre-/post-condition rendering and other downstream consumers
         that need un-resolved deps should see."""
-        topology = _build_topology("roster_numeric.qml")
-        raw = topology.static_builder.get_dependency_graph()
+        engine = _build_engine("roster_numeric.qml")
+        raw = engine.static_builder.get_dependency_graph()
         for inner_id in ("q_member_name", "q_member_age"):
             self.assertIn("var:family_mask", raw.get(inner_id, set()))
 
     def test_multiselect_roster_inner_items_depend_directly_on_outer_item(self):
         """Example A: iterateOver=q_meals_eaten.outcome. Inner items should
         depend directly on q_meals_eaten."""
-        topology = _build_topology("roster_multiselect.qml")
+        engine = _build_engine("roster_multiselect.qml")
+        topology = engine.topology
         deps_by_id = topology.dependencies
 
         for inner_id in ("q_satisfaction", "q_notes"):
@@ -127,7 +126,8 @@ class TestRosterIterateOverDependencies(unittest.TestCase):
         BOTH the iterateOver dep and the precondition dep contribute. The
         resolved view collapses both edges to the same item (q_family_count),
         and the raw graph keeps the var: edge separately."""
-        topology = _build_topology("roster_inner_precondition.qml")
+        engine = _build_engine("roster_inner_precondition.qml")
+        topology = engine.topology
         deps_by_id = topology.dependencies
 
         # Resolved (post var:): both edges converge on q_family_count.
@@ -135,20 +135,20 @@ class TestRosterIterateOverDependencies(unittest.TestCase):
         self.assertIn("q_family_count", age_deps)
 
         # Raw graph keeps the iterateOver var: edge AND the precondition edge.
-        raw = topology.static_builder.get_dependency_graph()
+        raw = engine.static_builder.get_dependency_graph()
         age_raw = raw.get("q_member_age", set())
         self.assertIn("var:family_mask", age_raw)  # from iterateOver
         self.assertIn("q_family_count", age_raw)  # from precondition
 
     def test_single_canonical_z3_var_per_inner_item(self):
         """No unrolling: each inner item gets one Int variable, not one per label."""
-        topology = _build_topology("roster_numeric.qml")
+        engine = _build_engine("roster_numeric.qml")
 
         # The static builder is the source-of-truth for item Z3 vars.
         # 3 items in roster_numeric.qml: q_family_count + 2 inner roster items.
         # We expect 3 Z3 vars, NOT 3 + (4 labels × 2 inner items) = 11.
         self.assertEqual(
-            len(topology.static_builder.item_vars),
+            len(engine.static_builder.item_vars),
             3,
             "Expected one Z3 var per source item (no per-iteration unrolling)",
         )
@@ -156,7 +156,8 @@ class TestRosterIterateOverDependencies(unittest.TestCase):
     def test_no_cycle_introduced_by_iterate_over_dependency(self):
         """U1 loader rejects self-cycles. The Z3/topology layer should never
         see one, so cycle detection should agree."""
-        topology = _build_topology("roster_numeric.qml")
+        engine = _build_engine("roster_numeric.qml")
+        topology = engine.topology
         self.assertFalse(topology.has_cycles)
 
 
@@ -290,7 +291,8 @@ class TestRosterBitGuardedUnroll(unittest.TestCase):
     def test_dependency_edges_unchanged_by_unroll(self):
         """U3 is additive: the iterateOver dependency edges and topo order
         are byte-identical to the pre-U3 (dependency-wiring) expectation."""
-        topology = _build_topology("roster_numeric.qml")
+        engine = _build_engine("roster_numeric.qml")
+        topology = engine.topology
         deps = topology.dependencies
         for inner_id in ("q_member_name", "q_member_age"):
             self.assertIn("q_family_count", deps.get(inner_id, set()))
@@ -299,7 +301,7 @@ class TestRosterBitGuardedUnroll(unittest.TestCase):
         self.assertFalse(topology.has_cycles)
         # Canonical scalar var count unchanged (per-iteration vars are NOT in
         # item_vars — they are local Ints): 3 source items, 3 item_vars.
-        self.assertEqual(len(topology.static_builder.item_vars), 3)
+        self.assertEqual(len(engine.static_builder.item_vars), 3)
 
     def test_classification_safety_no_never_or_dead_code(self):
         """A bit-unset iteration is sampling-absent, NOT NEVER / dead-code
@@ -309,8 +311,9 @@ class TestRosterBitGuardedUnroll(unittest.TestCase):
         from askalot_qml.z3.item_classifier import ItemClassifier
         from askalot_qml.z3.path_based_validation import PathBasedValidator
 
-        topology = _build_topology("roster_numeric.qml")
-        builder = topology.static_builder
+        engine = _build_engine("roster_numeric.qml")
+        topology = engine.topology
+        builder = engine.static_builder
         classifier = ItemClassifier(builder)
         for inner_id in ("q_member_name", "q_member_age"):
             status = classifier.classify_item(inner_id)["precondition"]["status"]

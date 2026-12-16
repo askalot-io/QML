@@ -47,7 +47,9 @@ when a codeBlock computes ``v`` with each construct:
   blanks included; a variable a branch gives a number after it copied a blank answer
   is not taken to raise when read; a test that does not lower leaves what
   either branch writes unverified, and so is an answer code stores through an
-  unlowered construct (#2643)
+  unlowered construct (#2643); a comparison or truth test on a copy of the
+  block's own answer is that test on the answer, None-aware, and keeps a held
+  read of a stored answer beside it exact (#2774)
 - a warning never becomes a refusal
 - each condition form inside the verified grammar finds a precondition no
   answer can satisfy (``unreachable_item``); each form outside it is left
@@ -79,6 +81,16 @@ when a codeBlock computes ``v`` with each construct:
   statement or value outside the code grammar holds the literal
 - a postcondition left out does not hide what the item's other postconditions
   say about a blank answer
+- a codeBlock that reads the answer of an item the walk asks after its own
+  reads ``None`` there (a truth test, a comparison, a copy, a raising read, an
+  answer list), so a check every such walk passes is not refused, while a
+  read of an item asked earlier keeps its exact verdict (#2775)
+- the shapes whose builds once asked for one order after another (#2827,
+  #2829) are lowered once, in the order every walk asks, and no verdict is
+  withheld or contradicted by a walk; a cyclic questionnaire keeps its other
+  verdicts beside the cycle error; a model forced out of its walk's order
+  claims nothing, and a Textarea counter writer the walk asks again later
+  leaves the counter free rather than call a reachable gate impossible
 
 ``VERIFIED`` and ``UNVERIFIED`` are the one list of verified codeBlock forms,
 and ``PREDICATE_VERIFIED`` and ``PREDICATE_UNVERIFIED`` the one list of
@@ -90,18 +102,20 @@ validator does, not what it is believed to do.
 """
 
 import copy
+import itertools
 import json
 import logging
 
 import pytest
 import yaml
+from askalot_qml.api import guard_tree_answer
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.models.qml_state import SOURCE_RESPONDENT, QMLState
 from askalot_qml.z3 import ItemClassifier
-from askalot_qml.z3.static_builder import UNMODELLED_FORM
+from askalot_qml.z3.static_builder import UNMODELLED_FORM, StaticBuilder
 from z3 import Solver, sat, unsat
 
 from tests.helpers.soundness_fuzz import Case, explore, violations
@@ -613,24 +627,6 @@ RAISE_BESIDE_AN_UNTRACKED_READ: dict[str, tuple[list[dict], dict[str, list], str
         {"q": [1, 2], "g": [1]},
         "v = 0\n__conditional_annotations__ = 1\n",
     ),
-    "an_answer_a_condition_changes_through_a_method": (
-        [
-            _radio_item("q", codeBlock="if q.outcome > 1:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
-            _radio_item("m", postcondition=[{"predicate": "q.from_outcome(2) is None", "hint": "h"}]),
-            _radio_item("g", postcondition=[{"predicate": "q.outcome == 2 and v == 0", "hint": "h"}]),
-        ],
-        {"q": [1], "m": [1], "g": [1]},
-        "v = 0\n",
-    ),
-    "an_answer_a_condition_stores_through_a_comprehension": (
-        [
-            _radio_item("q", codeBlock="if q.outcome > 1:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
-            _radio_item("m", postcondition=[{"predicate": "[1 for p in [q] for p.outcome in [2]]", "hint": "h"}]),
-            _radio_item("g", postcondition=[{"predicate": "q.outcome == 2 and v == 0", "hint": "h"}]),
-        ],
-        {"q": [1], "m": [1], "g": [1]},
-        "v = 0\n",
-    ),
     "a_comment_read_by_a_condition": (
         [
             _radio_item("q", codeBlock="if q.outcome < 0:\n    v = 1\n", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
@@ -669,6 +665,15 @@ def test_a_raising_test_beside_an_untracked_read_claims_nothing_the_walks_refute
     stays a free choice, as it was: every answer combination is walked
     through the runtime, blanks included, and no verdict may contradict a
     walk."""
+    facts, found = _walk_items(items, answers, init)
+
+    assert "g" in facts.reached and "g" in facts.accepted
+    assert not found, found
+
+
+def _walk_items(items: list[dict], answers: dict[str, list], init: str = ""):
+    """``(facts, violations)`` of one block of ``items`` walked through the
+    runtime over every combination of ``answers`` (logging silenced)."""
     questionnaire: dict = {"title": "t", "blocks": [{"id": "b0", "title": "B", "items": copy.deepcopy(items)}]}
     if init:
         questionnaire["codeInit"] = init
@@ -680,13 +685,649 @@ def test_a_raising_test_beside_an_untracked_read_claims_nothing_the_walks_refute
     logging.disable(logging.CRITICAL)
     try:
         facts = explore(case)
-        found = violations(case, facts)
+        return facts, violations(case, facts)
     finally:
         logging.disable(previous)
 
-    assert "g" in facts.reached and "g" in facts.accepted
+
+#: A variable ``q``'s codeBlock leaves ``None`` (``q`` left blank), read by a
+#: later block (#2772): ``g``'s gate holds only on a walk where that ``None``
+#: changed what the block did. Items, answers.
+COPIED_BLANK_READ_ELSEWHERE: dict[str, tuple[list[dict], dict[str, list]]] = {
+    "a_copy_of_an_answer_code_rewrites": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\nq.outcome = 1\n"),
+            _editbox_item("b", codeBlock="b.outcome = 1\nif not x and x != 0:\n    b.outcome = 2\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 2"}]),
+        ],
+        {"q": [None, 0, 1, 2, 3], "b": [0, 1], "g": [1]},
+    ),
+    "a_copy_of_a_skippable_answer": (
+        [
+            _radio_item("s"),
+            _editbox_item("q", precondition=[{"predicate": "s.outcome == 1"}], codeBlock="x = q.outcome\n"),
+            _editbox_item("b", codeBlock="b.outcome = 1\nif not x and x != 0:\n    b.outcome = 2\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 2"}]),
+        ],
+        {"s": [1, 2], "q": [None, 0, 2], "b": [0, 1], "g": [1]},
+    ),
+    "a_raising_test": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\n"),
+            _editbox_item("b", codeBlock="if x < 2 or x:\n    b.outcome = 3\nelse:\n    b.outcome = 0\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 0"}]),
+        ],
+        {"q": [None, 0, 1, 2, 3], "b": [0, 1], "g": [1]},
+    ),
+    "a_truth_test_beside_a_comparison": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\n"),
+            _editbox_item("b", codeBlock="b.outcome = 1\nif not x and x != 0:\n    b.outcome = 2\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 2"}]),
+        ],
+        {"q": [None, 0, 1, 2, 3], "b": [0, 1], "g": [1]},
+    ),
+    "a_raise_before_a_store": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\n"),
+            _editbox_item("b", codeBlock="t = x + 1\nb.outcome = 3\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 0"}]),
+        ],
+        {"q": [None, 1], "b": [0, 1], "g": [1]},
+    ),
+    "a_raise_before_a_variable_assignment": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\n"),
+            _editbox_item("b", codeBlock="t = x + 1\nv = 1\n"),
+            _radio_item("g", precondition=[{"predicate": "v == 0"}]),
+        ],
+        {"q": [None, 1], "b": [0], "g": [1]},
+    ),
+    "an_augmented_assignment": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\n"),
+            _editbox_item("b", codeBlock="x += 1\ng.outcome = 1\n"),
+            _radio_item("g"),
+        ],
+        {"q": [None, 1], "b": [0], "g": [1]},
+    ),
+    "a_reassignment_that_reads_the_variable": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\n"),
+            _editbox_item("c"),
+            _editbox_item(
+                "b",
+                codeBlock=(
+                    "c.outcome = 0\nb.outcome = 2 if not x and x != 0 else 1\n"
+                    "x = x if b.outcome == 1 else 0\nt = x + 1\nc.outcome = 3\n"
+                ),
+            ),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 2 and c.outcome == 3"}]),
+        ],
+        {"q": [None, 1], "c": [1], "b": [0], "g": [1]},
+    ),
+}
+
+
+G2 = _radio_item("g", precondition=[{"predicate": "b.outcome == 2"}])
+
+#: A copy of an answer code rewrites (#2818), read in another block, in the
+#: shapes the Codex review of its PR drew: items, answers, codeInit.
+REWRITTEN_ANSWER_COPIED: dict[str, tuple[list[dict], dict[str, list], str]] = {
+    "the_reading_block_assigns_it_later": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\nq.outcome = 1\n"),
+            _editbox_item("b", codeBlock="b.outcome = 1\nif not x and x != 0:\n    b.outcome = 2\nx = 0\n"),
+            G2,
+        ],
+        {"q": [None, 0, 2], "b": [0], "g": [1]},
+        "x = 0\n",
+    ),
+    "the_reading_block_copies_an_answer_into_it_later": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\nq.outcome = 1\n"),
+            _editbox_item("b", codeBlock="b.outcome = 1\nif not x and x != 0:\n    b.outcome = 2\nx = b.outcome\n"),
+            G2,
+        ],
+        {"q": [None, 0, 2], "b": [0], "g": [1]},
+        "x = 0\n",
+    ),
+    "a_branch_assigns_it_before_the_read": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\nq.outcome = 1\n"),
+            _radio_item("r"),
+            _editbox_item("b", codeBlock="if r.outcome == 1:\n    x = 5\nb.outcome = 1\nif not x and x != 0:\n    b.outcome = 2\n"),
+            G2,
+        ],
+        {"q": [None, 0, 2], "r": [1, 2], "b": [0], "g": [1]},
+        "x = 0\n",
+    ),
+    "codeInit_copies_it_first": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\nq.outcome = 1\n"),
+            _editbox_item("b", codeBlock="b.outcome = 2 if not x and x != 0 else 1\n"),
+            G2,
+        ],
+        {"q": [None, 0, 2], "b": [0], "g": [1]},
+        "x = q.outcome\n",
+    ),
+    "a_value_beside_another_none": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\nx = 1\nq.outcome = 1\n"),
+            _editbox_item(
+                "b",
+                codeBlock="t = x + 1\ny = x if x == 2 else n\nv = 1 if not y and y != 0 else 0\n",
+                postcondition=[{"predicate": "v == 1", "hint": "h"}],
+            ),
+        ],
+        {"q": [None, 0, 2], "b": [0]},
+        "n = None\nv = 0\nx = 0\n",
+    ),
+    "a_copy_read_by_a_gate": (
+        [
+            _editbox_item("q", codeBlock="x = q.outcome\nq.outcome = 1\n"),
+            _editbox_item("b", codeBlock="y = x\n"),
+            _radio_item("g", precondition=[{"predicate": "not y and y != 0"}]),
+        ],
+        {"q": [None, 0, 2], "b": [0], "g": [1]},
+        "x = 0\ny = 0\n",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(("items", "answers", "init"), list(REWRITTEN_ANSWER_COPIED.values()), ids=list(REWRITTEN_ANSWER_COPIED))
+def test_a_copy_of_a_rewritten_answer_claims_nothing_the_walks_refute(
+    items: list[dict], answers: dict[str, list], init: str
+) -> None:
+    """#2818 (and the Codex review of its PR): a variable copied from an
+    answer code then rewrites is ``None`` for a blank, and the runtime marks
+    nothing, so another block reads it under a mark of its own that is
+    unmarked (``_CodeReads._carry_copied_nones``, ``_answer_derived_nones``):
+    a later assignment in the reading block, a later copy of an answer into
+    it there, a codeInit copy, a value beside
+    another ``None`` and a copy a gate reads. Every answer combination is
+    walked and no verdict contradicts a walk."""
+    facts, found = _walk_items(items, answers, init)
+
+    assert facts.exhaustive
     assert not found, found
 
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("items", "answers"), list(COPIED_BLANK_READ_ELSEWHERE.values()), ids=list(COPIED_BLANK_READ_ELSEWHERE)
+)
+def test_a_variable_another_block_left_none_is_not_read_as_a_number(items: list[dict], answers: dict[str, list]) -> None:
+    """#2772 (and the Codex review of its PR), #2818 (a copy of an answer
+    code rewrites or a gate skips): a block reads a variable an
+    earlier block left ``None`` as Python does, under the mark it carries in
+    (``_CodeReads._carry_copied_nones``): an ordering or arithmetic read
+    raises and stops the block before its later stores, ``x += 1`` too, and
+    ``not x and x != 0`` holds. ``g``, which only that ``None`` reaches, is
+    not NEVER: every answer combination is walked through the runtime,
+    blanks included, and no verdict may contradict a walk."""
+    facts, found = _walk_items(items, answers, "x = 0\nv = 0\n")
+
+    assert facts.exhaustive and "g" in facts.reached
+    assert not found, found
+
+
+
+#: A codeBlock stores into an answer and reads it again (#2773): the read
+#: after the store may hold the stored number though the item was left blank.
+#: Items, answers, codeInit.
+REWRITTEN_ANSWER_READ: dict[str, tuple[list[dict], dict[str, list], str]] = {
+    "a_read_after_the_store": (
+        [
+            _radio_item(
+                "q", (1, 2, 3), codeBlock="q.outcome = 1 if q.outcome else 2\nq.outcome = q.outcome + 1\n"
+            ),
+            _radio_item("g", (1, 2, 3), precondition=[{"predicate": "q.outcome == 3"}]),
+        ],
+        {"q": [None, 1, 2, 3], "g": [1]},
+        "",
+    ),
+    "a_comparison_after_the_store": (
+        [
+            _radio_item(
+                "q",
+                (1, 2, 3),
+                codeBlock="q.outcome = 1 if q.outcome else 2\nq.outcome = 3 if q.outcome == 2 else 1\n",
+            ),
+            _radio_item("g", (1, 2, 3), precondition=[{"predicate": "q.outcome == 3"}]),
+        ],
+        {"q": [None, 1, 2, 3], "g": [1]},
+        "",
+    ),
+    "a_copy_after_the_store": (
+        [
+            _radio_item(
+                "q",
+                (1, 2, 3),
+                codeBlock="q.outcome = 1 if q.outcome else 2\nk = q.outcome\nx = k + 1\nq.outcome = q.outcome + 1\n",
+            ),
+            _radio_item("g", (1, 2, 3), precondition=[{"predicate": "q.outcome == 3"}]),
+        ],
+        {"q": [None, 1, 2, 3], "g": [1]},
+        "",
+    ),
+    "a_copy_after_a_store_of_another_answer": (
+        [
+            _radio_item("c"),
+            _radio_item("q", codeBlock="q.outcome = c.outcome\nk = q.outcome\nx = k + 1\nlate = 1\n"),
+            _radio_item("g", postcondition=[{"predicate": "late == 0", "hint": "h"}]),
+        ],
+        {"c": [None, 1], "q": [None, 1], "g": [1]},
+        "late = 0\n",
+    ),
+    "a_read_after_a_store_of_another_answer": (
+        [
+            _radio_item("c"),
+            _radio_item("q", codeBlock="q.outcome = c.outcome\nx = q.outcome + 1\nlate = 1\n"),
+            _radio_item("g", postcondition=[{"predicate": "late == 0", "hint": "h"}]),
+        ],
+        {"c": [None, 1], "q": [None, 1], "g": [1]},
+        "late = 0\n",
+    ),
+    "a_read_before_and_after_the_store": (
+        [
+            _radio_item("a", codeBlock="if q.outcome:\n    early = 1\nq.outcome = 1\nv = q.outcome + 1\nlate = 1\n"),
+            _radio_item("q"),
+            _radio_item("g", postcondition=[{"predicate": "early == 0 and late == 1", "hint": "h"}]),
+        ],
+        {"a": [1, 2], "q": [None, 1, 2], "g": [1]},
+        "early = 0\nlate = 0\n",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("items", "answers", "init"), list(REWRITTEN_ANSWER_READ.values()), ids=list(REWRITTEN_ANSWER_READ)
+)
+def test_an_answer_the_block_rewrote_is_not_read_under_its_blank(
+    items: list[dict], answers: dict[str, list], init: str
+) -> None:
+    """#2773: a read of an answer after the block's own store into it may
+    hold the stored number (``_CodeReads``: a read of an answer the block
+    stores into is ``None`` only under the item's choice, never certainly).
+    Every answer combination is walked through
+    the runtime, blanks included, and no verdict may contradict a walk."""
+    facts, found = _walk_items(items, answers, init)
+
+    assert facts.exhaustive and "g" in facts.reached
+    assert not found, found
+
+
+#: A Comment's answer read where the runtime reads ``None`` (#2778). Items,
+#: answers, codeInit.
+COMMENT_ANSWER_READ: dict[str, tuple[list[dict], dict[str, list], str]] = {
+    "in_a_condition": (
+        [
+            _radio_item("q"),
+            {"id": "c", "kind": "Comment", "title": "c"},
+            _radio_item("g", postcondition=[{"predicate": "g.outcome == 1 and v + 0 * c.outcome == 1", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "c": [None], "g": [1]},
+        "v = 0\n",
+    ),
+    "a_gated_comment_read_by_a_later_gate": (
+        [
+            _radio_item("q", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}], codeBlock="if q.outcome < 0:\n    v = 1\n"),
+            {"id": "c", "kind": "Comment", "title": "c", "precondition": [{"predicate": "q.outcome == 2"}]},
+            _radio_item(
+                "g",
+                precondition=[{"predicate": "not c.outcome"}],
+                postcondition=[{"predicate": "v == 1 or c.outcome != 0", "hint": "h"}],
+            ),
+        ],
+        {"q": [1, 2], "c": [None], "g": [1]},
+        "v = 0\n",
+    ),
+    "a_skipped_comment_compared_with_itself": (
+        [
+            _radio_item("q", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}]),
+            {"id": "c", "kind": "Comment", "title": "c", "precondition": [{"predicate": "q.outcome == 1"}]},
+            _radio_item("g", postcondition=[{"predicate": "q.outcome == 2 and c.outcome != c.outcome", "hint": "h"}]),
+        ],
+        {"q": [1, 2], "c": [None], "g": [1]},
+        "",
+    ),
+    "copied_in_a_codeblock": (
+        [
+            {"id": "c", "kind": "Comment", "title": "c"},
+            _editbox_item("b", codeBlock="x = c.outcome\nb.outcome = 1\nif not x and x != 0:\n    b.outcome = 2\n"),
+            _radio_item("g", precondition=[{"predicate": "b.outcome == 2"}]),
+        ],
+        {"c": [None], "b": [0], "g": [1]},
+        "x = 0\n",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(("items", "answers", "init"), list(COMMENT_ANSWER_READ.values()), ids=list(COMMENT_ANSWER_READ))
+def test_a_comment_answer_is_never_a_number(items: list[dict], answers: dict[str, list], init: str) -> None:
+    """#2778: a Comment takes no answer, so the runtime reads its outcome as
+    ``None``: a condition leaf reading it is unknown (the check is waived),
+    and a codeBlock copy of it is ``None``. The model reads every read of it
+    as unverified (presented it is unknown, skipped it is Python's ``None``,
+    which no answer version holds), so no verdict contradicts a walk."""
+    facts, found = _walk_items(items, answers, init)
+
+    assert facts.exhaustive
+    assert not found, found
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_condition_reading_a_comment_is_reported_inexact() -> None:
+    """#2778: a condition reading a Comment's answer is left out with an
+    ``inexact_condition`` finding naming it, never verified against a
+    number."""
+    document = """qmlVersion: "2.0"
+questionnaire:
+  title: t
+  blocks:
+    - id: b
+      title: B
+      items:
+        - id: c
+          kind: Comment
+          title: c
+        - id: g
+          kind: Question
+          title: g
+          input: {control: Radio, labels: {1: one, 2: two}}
+          precondition:
+            - predicate: c.outcome == c.outcome
+"""
+    result = evaluate_publish_gate_content(document)
+
+    inexact = [i for i in result.issues if i["type"] == "inexact_condition" and i["item_id"] == "g"]
+    assert inexact and "Comment" in inexact[0]["message"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_comments_own_postcondition_reading_its_answer_is_reported_inexact() -> None:
+    """#2778: a Comment's own postcondition reads its ``None`` too (a
+    Comment submits no number of a domain), so ``c.outcome >= 0 or
+    c.outcome < 0``, which raises and is waived at run time, is left out
+    with an ``inexact_condition`` finding, never called TAUTOLOGICAL."""
+    document = """qmlVersion: "2.0"
+questionnaire:
+  title: t
+  blocks:
+    - id: b
+      title: B
+      items:
+        - id: c
+          kind: Comment
+          title: c
+          postcondition:
+            - predicate: c.outcome >= 0 or c.outcome < 0
+              hint: h
+"""
+    result = evaluate_publish_gate_content(document)
+
+    on_c = [i for i in result.issues if i["item_id"] == "c"]
+    assert [i["type"] for i in on_c] == ["inexact_condition"], result.issues
+    assert "Comment" in on_c[0]["message"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    "code",
+    [
+        "if k != 9:\n    v = 0\nelse:\n    v = 200",
+        "if k in [0, 1, 2, 3, 4, 5]:\n    v = 0\nelse:\n    v = 200",
+        "if k or k == 0:\n    v = 0\nelse:\n    v = 200",
+    ],
+    ids=["not_equal", "membership", "truth_test"],
+)
+def test_an_equality_test_on_a_copied_answer_is_modelled_exactly(code: str) -> None:
+    """#2774: ``k = q_a.outcome`` copies the block's own answer, so a
+    comparison or truth test on ``k`` is that test on the answer, which the
+    model reads None-aware (``_CodeReads.exact_copy_items``). ``q_a`` (0 to 5,
+    always answered) never reaches the ``else``, so ``v > 100`` can never
+    hold: the gate finds it, where the test used to be a silent free choice."""
+    result = evaluate_publish_gate_content(_document(code))
+
+    assert not result.ok
+    assert _issues(result, "infeasible_postcondition"), result.issues
+
+
+#: A comparison or truth test on a copy of an answer left blank (#2774): the
+#: copy is ``None`` exactly where the answer is. The branch writes another
+#: answer (``w``), which the runtime does not mark unknown, so a wrong reading
+#: of the test shows. ``q``'s codeBlock (``k = q.outcome`` and
+#: ``w.outcome = 1`` first), ``g``'s gate.
+COPIED_BLANK_TESTED: dict[str, tuple[str, str]] = {
+    "not_equal": ("if k != 9:\n    w.outcome = 3\n", "w.outcome == 1"),
+    "membership": ("if k in [0, 1]:\n    w.outcome = 3\n", "w.outcome == 1"),
+    "negation": ("if not k:\n    w.outcome = 3\n", "w.outcome == 1"),
+    "falsy_and_not_zero": ("if not k and k != 0:\n    w.outcome = 3\n", "w.outcome == 3"),
+    "chained_with_the_answer": ("if not q.outcome and 0 != k == q.outcome:\n    w.outcome = 3\n", "w.outcome == 3"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(("code", "gate"), list(COPIED_BLANK_TESTED.values()), ids=list(COPIED_BLANK_TESTED))
+def test_a_test_on_a_copied_answer_claims_nothing_a_blank_walk_refutes(code: str, gate: str) -> None:
+    """#2774 (and the Codex review of its PR): a test on a copy of the
+    block's own answer is read as that test on the answer, None-aware, so a
+    blank satisfies ``not k and k != 0`` as Python does. Every answer
+    combination, blanks included, is walked through the runtime and no
+    verdict contradicts it."""
+    facts, found = _walk_items(
+        [
+            _editbox_item("w", postcondition=[{"predicate": "w.outcome is not None", "hint": "h"}]),
+            _editbox_item("q", codeBlock="k = q.outcome\nw.outcome = 1\n" + code),
+            _radio_item("g", precondition=[{"predicate": gate}]),
+        ],
+        {"w": [0], "q": [None, 0, 2], "g": [1]},
+    )
+
+    assert facts.exhaustive
+    assert not found, found
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_test_on_a_copied_answer_keeps_a_held_read_beside_it_exact() -> None:
+    """#2774 beside #2773: ``w.outcome`` read after the block stored ``1``
+    into it holds that number, also in a test that reads a copy of the
+    block's own answer, so the branch always runs and ``g`` is ALWAYS asked.
+    Rewriting the copy must not lose the held read's identity."""
+    code = "k = q.outcome\nw.outcome = 1\nif k != 9 and w.outcome == 1:\n    w.outcome = 3\n"
+    items = [
+        _editbox_item("w", postcondition=[{"predicate": "w.outcome is not None", "hint": "h"}]),
+        _editbox_item("q", postcondition=[{"predicate": "q.outcome is not None", "hint": "h"}], codeBlock=code),
+        _radio_item("g", precondition=[{"predicate": "w.outcome == 3"}]),
+    ]
+    document = yaml.safe_dump(
+        {"qmlVersion": "2.0", "questionnaire": {"title": "t", "blocks": [{"id": "b0", "title": "B", "items": items}]}},
+        sort_keys=False,
+    )
+
+    classification = ItemClassifier(_engine(document).static_builder).classify_all_items()
+
+    assert classification["g"]["precondition"]["status"] == "ALWAYS"
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_read_of_an_item_whose_gate_a_later_store_opens_is_none() -> None:
+    """#2806: ``q`` is gated on ``s.outcome == 1``; ``a``'s codeBlock reads
+    ``q`` (skipped, so ``None``), then stores ``s.outcome = 1``, which opens
+    ``q``'s gate, and the walk asks ``q`` after ``a``. ``g`` reads ``q``'s
+    real answer. One skip choice cannot be ``None`` at the block and answered
+    for ``g``, so the read gets a choice of its own
+    (``StaticBuilder._gate_may_reopen``): the walk accepts ``g`` and the gate
+    reports no error on it."""
+    items = [
+        _radio_item("s"),
+        _radio_item("q", precondition=[{"predicate": "s.outcome == 1"}]),
+        _radio_item("a", codeBlock="if q.outcome:\n    early = 1\ns.outcome = 1\n"),
+        _radio_item("g", precondition=[{"predicate": "q.outcome == 1"}], postcondition=[{"predicate": "early == 0", "hint": "h"}]),
+    ]
+    facts, found = _walk_items(items, {"s": [1, 2], "q": [1, 2], "a": [1], "g": [1]}, "early = 0\n")
+
+    assert facts.exhaustive and "g" in facts.accepted
+    assert not found, found
+    document = yaml.safe_dump(
+        {"qmlVersion": "2.0", "questionnaire": {"title": "t", "codeInit": "early = 0\n", "blocks": [{"id": "b0", "title": "B", "items": items}]}},
+        sort_keys=False,
+    )
+    result = evaluate_publish_gate_content(document)
+    assert [i["type"] for i in result.issues if i["item_id"] == "g" and i["severity"] == "error"] == [], result.issues
+
+
+_REOPENED_G = {"precondition": [{"predicate": "q.outcome == 1"}], "postcondition": [{"predicate": "early == 0", "hint": "h"}]}
+
+#: More ways a codeBlock store opens a skipped item's gate (#2806, the Codex
+#: review of its PR): items, answers, codeInit.
+GATE_REOPENED_BY_CODE: dict[str, tuple[list[dict], dict[str, list], str]] = {
+    "through_another_gated_item": (
+        [
+            _radio_item("s"),
+            _radio_item("r", precondition=[{"predicate": "s.outcome == 1"}]),
+            _radio_item("q", precondition=[{"predicate": "r.outcome == 1"}]),
+            _radio_item("a", codeBlock="if q.outcome:\n    early = 1\ns.outcome = 1\n"),
+            _radio_item("g", **_REOPENED_G),
+        ],
+        {"s": [1, 2], "r": [1], "q": [1, 2], "a": [1], "g": [1]},
+        "early = 0\n",
+    ),
+    "through_a_match_capture": (
+        [
+            _radio_item("s"),
+            _radio_item("w", precondition=[{"predicate": "s.outcome == 1"}], codeBlock="match 1:\n    case enabled:\n        pass\n"),
+            _radio_item("q", precondition=[{"predicate": "enabled == 1"}]),
+            _radio_item("a", codeBlock="if q.outcome:\n    early = 1\ns.outcome = 1\n"),
+            _radio_item("g", **_REOPENED_G),
+        ],
+        {"s": [1, 2], "w": [1], "q": [1, 2], "a": [1], "g": [1]},
+        "early = 0\nenabled = 0\n",
+    ),
+    "through_an_alias_of_a_list_answer": (
+        [
+            {"id": "s", "kind": "QuestionGroup", "title": "s", "questions": ["x", "y"], "input": {"control": "Radio", "labels": {1: "one", 2: "two"}}},
+            _radio_item("q", precondition=[{"predicate": "s.outcome[0] == 1"}]),
+            _radio_item("a", codeBlock="if q.outcome:\n    early = 1\nanswers = s.outcome\nanswers[0] = 1\n"),
+            _radio_item("g", **_REOPENED_G),
+        ],
+        {"s": [[2, 2], [1, 1]], "q": [1, 2], "a": [1], "g": [1]},
+        "early = 0\n",
+    ),
+    "through_a_method_call_on_a_list_answer": (
+        [
+            {"id": "s", "kind": "QuestionGroup", "title": "s", "questions": ["x", "y"], "input": {"control": "Radio", "labels": {1: "one", 2: "two"}}},
+            _radio_item("q", precondition=[{"predicate": "s.outcome[0] == 1"}]),
+            _radio_item("a", codeBlock="if q.outcome:\n    early = 1\ns.outcome.reverse()\n"),
+            _radio_item("g", **_REOPENED_G),
+        ],
+        {"s": [[2, 1], [1, 2]], "q": [1, 2], "a": [1], "g": [1]},
+        "early = 0\n",
+    ),
+    "through_a_del_on_an_alias_of_a_list_answer": (
+        [
+            {"id": "s", "kind": "QuestionGroup", "title": "s", "questions": ["x", "y"], "input": {"control": "Radio", "labels": {1: "one", 2: "two"}}},
+            _radio_item("q", precondition=[{"predicate": "s.outcome[0] == 1"}]),
+            _radio_item("a", codeBlock="if q.outcome:\n    early = 1\nanswers = s.outcome\ndel answers[0]\n"),
+            _radio_item("g", **_REOPENED_G),
+        ],
+        {"s": [[2, 1], [1, 2]], "q": [1, 2], "a": [1], "g": [1]},
+        "early = 0\n",
+    ),
+    "through_a_function_codeInit_defines": (
+        [
+            {"id": "s", "kind": "QuestionGroup", "title": "s", "questions": ["x", "y"], "input": {"control": "Radio", "labels": {1: "one", 2: "two"}}},
+            _radio_item("q", precondition=[{"predicate": "s.outcome[0] == 1"}]),
+            _radio_item("a", codeBlock="if q.outcome:\n    early = 1\nflip(s.outcome)\n"),
+            _radio_item("g", **_REOPENED_G),
+        ],
+        {"s": [[2, 1], [1, 2]], "q": [1, 2], "a": [1], "g": [1]},
+        "early = 0\ndef flip(xs):\n    xs.reverse()\n",
+    ),
+    "a_matrix_cell_read": (
+        [
+            _radio_item("s"),
+            {"id": "q", "kind": "MatrixQuestion", "title": "q", "rows": ["r1"], "columns": ["c1"],
+             "input": {"control": "Radio", "labels": {1: "one", 2: "two"}}, "precondition": [{"predicate": "s.outcome == 1"}]},
+            _radio_item("a", codeBlock="s.outcome = 1\nv = q.outcome[0][0] + 1\nearly = 1\n"),
+            _radio_item("g", precondition=[{"predicate": "q.outcome[0][0] == 1"}], postcondition=[{"predicate": "early == 0", "hint": "h"}]),
+        ],
+        {"s": [1, 2], "q": [[[1]], [[2]]], "a": [1], "g": [1]},
+        "early = 0\nv = 0\n",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(("items", "answers", "init"), list(GATE_REOPENED_BY_CODE.values()), ids=list(GATE_REOPENED_BY_CODE))
+def test_a_gate_code_reopens_another_way_claims_nothing_the_walks_refute(
+    items: list[dict], answers: dict[str, list], init: str
+) -> None:
+    """#2806: a gate opened by a store through another gated item, a
+    ``match`` capture, an alias of a list answer, a method call on a list
+    answer or a ``del`` through its alias, a function codeInit defines, or
+    read as a matrix cell is
+    a gate a store may reopen too (``StaticBuilder._reopenable_items``): every
+    answer combination is walked and no verdict contradicts a walk."""
+    facts, found = _walk_items(items, answers, init)
+
+    assert facts.exhaustive
+    assert not found, found
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_read_before_the_blocks_own_store_still_raises_for_certain() -> None:
+    """#2773 (Codex on its PR): only a read after the block's store may hold
+    the stored number. ``if q.outcome: early = 1`` runs before the store, a
+    blank's ``3 - q.outcome`` raises before it, and every answer sets
+    ``early``: ``early == 0 and late == 1`` can never hold, and the publish
+    gate still says so."""
+    document = """qmlVersion: "2.0"
+questionnaire:
+  title: t
+  codeInit: |
+    early = 0
+    late = 0
+  blocks:
+    - id: b
+      title: B
+      items:
+        - id: q
+          kind: Question
+          title: q
+          input: {control: Radio, labels: {1: one, 2: two}}
+          codeBlock: |
+            if q.outcome:
+                early = 1
+            q.outcome = 3 - q.outcome
+            late = 1
+        - id: g
+          kind: Question
+          title: g
+          input: {control: Radio, labels: {1: one, 2: two}}
+          postcondition:
+            - predicate: early == 0 and late == 1
+              hint: h
+"""
+    result = evaluate_publish_gate_content(document)
+
+    assert [i["type"] for i in result.issues if i["item_id"] == "g" and i["type"] == "infeasible_postcondition"], result.issues
 
 
 @pytest.mark.integration
@@ -2001,3 +2642,310 @@ def test_an_unverified_write_never_quotes_the_literal_it_is_computed_from(caplog
     assert len(warnings) == 1 and "computed with .strip()" in warnings[0]["message"], result.issues
     assert "private" not in json.dumps([result.issues, result.quality_report], default=str)
     assert "private" not in caplog.text
+
+
+def _later_read_document(block: str, *, asked: str = "q") -> str:
+    """``a``, then ``asked`` (the item ``a``'s codeBlock reads), then ``g``,
+    whose check holds exactly when the block left ``early`` at 0."""
+    group = _GROUP.replace("- id: g\n", "- id: g_list\n").replace("g.outcome", "g_list.outcome")
+    later = group if asked == "g_list" else _radio("q", _answered("q"))
+    return _items_document(_radio("a", _code(block)) + later + _radio("g", _post("early == 0")), "early = 0")
+
+
+#: codeBlocks of the first item that read the answer of an item the walk asks
+#: after it: a truth test, a comparison, a copy, and an arithmetic read that
+#: raises and stops the block before the write.
+LATER_READS: dict[str, str] = {
+    "truth_test": "if q.outcome:\n    early = 1",
+    "comparison": "if q.outcome == 1:\n    early = 1",
+    "copy": "v = q.outcome\nif v:\n    early = 1",
+    "raising_read": "v = q.outcome + 1\nearly = 1",
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize("block", list(LATER_READS.values()), ids=list(LATER_READS))
+def test_a_codeblock_read_of_an_answer_asked_later_is_none(block: str) -> None:
+    """#2775: the block of ``a`` runs while ``q`` is still unanswered, so it
+    reads ``None`` there whatever the respondent answers to ``q`` afterwards,
+    and the gate must not refuse a check every such walk passes. The truth
+    test and the raising read are what the defect refused; the comparison and
+    the copy passed before it was fixed and must keep passing."""
+    document = _later_read_document(block)
+
+    shown, accepted = _walk(document, {"a": 1, "q": 1, "g": 1})
+    assert (shown, accepted) == (["a", "q", "g"], ["a", "q", "g"])
+
+    result = evaluate_publish_gate_content(document)
+    refused = [i for i in result.issues if i["item_id"] == "g" and i["type"] in ("infeasible_postcondition", "globally_false_postcondition")]
+    assert not refused, result.issues
+    classification = ItemClassifier(_engine(document).static_builder).classify_item("g")
+    assert classification["postcondition"]["invariant"] == "CONSTRAINING"
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_codeblock_read_of_an_answer_list_asked_later_is_none() -> None:
+    """The same for a QuestionGroup's answers: ``g_list.outcome[0]`` raises on
+    the ``None`` the block reads before the group is asked, so ``early`` stays 0."""
+    document = _later_read_document("v = g_list.outcome[0]\nearly = 1", asked="g_list")
+
+    shown, accepted = _walk(document, {"a": 1, "g_list": [1, 2], "g": 1})
+    assert (shown, accepted) == (["a", "g_list", "g"], ["a", "g_list", "g"])
+
+    result = evaluate_publish_gate_content(document)
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["type"] == "infeasible_postcondition"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_codeblock_read_of_an_answer_asked_earlier_keeps_its_exact_verdict() -> None:
+    """The choice is only for an item asked later: a required answer asked
+    before the block is a number there, so a check it makes impossible is
+    still refused."""
+    document = _items_document(
+        _radio("q", _answered("q"))
+        # Reads ``q`` (asked before it) and ``z`` (asked after it): the second
+        # read is what makes the build learn each item's place in the walk.
+        + _radio("a", _code("if q.outcome:\n    early = 1\nif z.outcome:\n    late = 1"))
+        + _radio("z", _answered("z"))
+        + _radio("g", _post("early == 0")),
+        "early = 0\nlate = 0",
+    )
+
+    _, accepted = _walk(document, {"q": 1, "a": 1, "z": 1, "g": 1})
+    assert "g" not in accepted
+
+    result = evaluate_publish_gate_content(document)
+    assert [i for i in result.issues if i["item_id"] == "g" and i["type"] == "infeasible_postcondition"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    "block",
+    ["v = g_list.outcome[0]\nearly = 1", "if g_list.outcome:\n    early = 1", "if g_list.outcome is not None:\n    early = 1"],
+    ids=["subscript", "truth_test", "none_test"],
+)
+def test_an_answer_list_the_file_puts_first_and_the_walk_asks_later_is_none_too(block: str) -> None:
+    """"Asked later" is the walk's order, not the file's or the build's: the
+    group stands first in the file, but its gate reads ``z``, so the walk asks
+    ``a`` and ``z`` before it. ``a``'s block reads ``None`` (a subscript
+    stops it, a truth or ``None`` test leaves ``early`` alone), and a walk
+    that then answers the group passes ``g``'s gate and check. A list's cell
+    reads carry their own unanswered choices, so this held before the scalar
+    fix and must keep holding."""
+    # No check of its own: the group may be left blank, so only the walk's
+    # order says its answers are ``None`` when ``a``'s block runs.
+    group = _GROUP.replace("- id: g\n", "- id: g_list\n").split("          postcondition:")[0]
+    gated = group.replace('          title: "G?"\n', '          title: "G?"\n' + _pre("z.outcome == 1"))
+    document = _items_document(
+        gated
+        + _radio("a", _code(block))
+        + _radio("z", _answered("z"))
+        + _radio("g", _pre("g_list.outcome[0] == 1"), _post("early == 0")),
+        "early = 0",
+    )
+
+    shown, accepted = _walk(document, {"a": 1, "z": 1, "g_list": [1, 2], "g": 1})
+    assert (shown, accepted) == (["a", "z", "g_list", "g"], ["a", "z", "g_list", "g"])
+
+    result = evaluate_publish_gate_content(document)
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["type"] == "infeasible_postcondition"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_scalar_the_file_puts_first_and_the_walk_asks_later_is_none_too() -> None:
+    """``q`` stands first in the file, but its gate reads ``z``, so the walk
+    asks ``a`` and ``z`` before it and ``a``'s block reads ``None``. A walk
+    that then answers ``q`` reaches ``g`` with ``early`` still 0."""
+    document = _items_document(
+        _radio("q", _pre("z.outcome == 1"), _answered("q"))
+        + _radio("a", _code("if q.outcome:\n    early = 1"))
+        + _radio("z", _answered("z"))
+        + _radio("g", _pre("q.outcome == 1"), _post("early == 0")),
+        "early = 0",
+    )
+
+    shown, accepted = _walk(document, {"a": 1, "z": 1, "q": 1, "g": 1})
+    assert (shown, accepted) == (["a", "z", "q", "g"], ["a", "z", "q", "g"])
+
+    result = evaluate_publish_gate_content(document)
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["type"] == "infeasible_postcondition"], result.issues
+
+
+_CHECK = "            - predicate: '{}'\n              hint: h\n"
+
+#: The shapes whose builds, while the order came from the lowering, each asked
+#: for another order (#2827, #2829): ``(items, codeInit, the walk's order)``.
+_ORDER_SHAPES = {
+    # ``b``'s read of ``x`` puts ``q`` (checked against ``x``) behind ``w``,
+    # so ``a``'s read of ``q`` is of an item asked later.
+    "read again": (
+        _radio("q", _code("pass"), _post("q.outcome is not None"), _CHECK.format("b.outcome == x"))
+        + _radio("b", _code("t = x if w.outcome else 0"))
+        + _radio("a", _code("if q.outcome:\n    early = 1"))
+        + _radio("w", _code("x = 1"))
+        + _radio("g", _post("early == 0")),
+        "early = 0",
+        ["b", "a", "w", "q", "g"],
+    ),
+    # ``q`` stands behind ``w`` in the walk, so its copy of ``x`` is the 1
+    # ``w`` wrote.
+    "lowered next": (
+        _radio("q", _code("y = x"), _post("q.outcome is not None"), _CHECK.format("b.outcome == x"))
+        + _radio("b", _code("t = x if w.outcome else 0"))
+        + _radio("w", _code("x = 1"))
+        + _radio("g", _post("y == 1")),
+        "y = 0",
+        ["b", "w", "q", "g"],
+    ),
+    # The two orders a lowering-derived graph alternated between.
+    "back and forth": (
+        _radio("b", _code("z = len([1]) if b.outcome == 1 else x"), _post("b.outcome is not None"), _CHECK.format("p.outcome == 1"))
+        + _radio("p", _code("z = 1\nt = x if p.outcome == 2 else 1"))
+        + _radio("q", _code("flag = v"), _post("q.outcome is not None"), _CHECK.format("z == 1"))
+        + _radio("w", _code("v = 1\nx = 1\np.outcome = z"))
+        + _radio("g", _post("flag == 1")),
+        "v = 0\nflag = 0",
+        ["p", "b", "w", "q", "g"],
+    ),
+    # The same, with the store into ``p`` once making the walk file order.
+    "back to file order": (
+        _radio("p", _code("t = x if p.outcome == 2 else 1"))
+        + _radio("b", _code("z = len([1]) if b.outcome == 1 else x"), _post("b.outcome is not None"), _CHECK.format("p.outcome == 1"))
+        + _radio("q", _code("flag = v"), _post("q.outcome is not None"), _CHECK.format("z == 1"))
+        + _radio("w", _code("v = 1\nx = 1\np.outcome = z"))
+        + _radio("g", _post("flag == 1")),
+        "v = 0\nflag = 0",
+        ["p", "b", "w", "q", "g"],
+    ),
+    # Three orders in a row, so no build was ever lowered in its own walk's.
+    "chain": (
+        _radio("r", _code("pass"), _post("r.outcome is not None"), _CHECK.format("q.outcome == h"))
+        + _radio("q", _code("flag = v"), _post("q.outcome is not None"), _CHECK.format("b.outcome == x"))
+        + _radio("b", _code("t = x if b.outcome == 2 else 1"))
+        + _radio("w", _code("v = 1\nx = 1\ns = h if w.outcome == 2 else 1"))
+        + _radio("u", _code("h = 1"))
+        + _radio("g", _post("flag == 1")),
+        "v = 0\nflag = 0",
+        ["b", "w", "q", "u", "r", "g"],
+    ),
+}
+
+
+def _every_walk(document: str, items: list[str]) -> list[tuple[list[str], list[str]]]:
+    """``_walk`` under every combination of the Radio codes 1 and 2."""
+    return [_walk(document, dict(zip(items, combo, strict=True))) for combo in itertools.product((1, 2), repeat=len(items))]
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize("shape", list(_ORDER_SHAPES), ids=list(_ORDER_SHAPES))
+def test_a_shape_whose_builds_moved_the_order_is_lowered_in_its_walks_order(shape: str) -> None:
+    """The order comes from the text, so the one build is lowered in the order
+    every walk asks, nothing is withheld, and ``g``'s check is proved exactly
+    where every walk that reaches ``g`` accepts it and refused nowhere."""
+    items, init, order = _ORDER_SHAPES[shape]
+    document = _items_document(items, init)
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+
+    assert builder.topology.get_topological_order() == order
+    assert builder._lowered_order == order
+    assert not builder.solver_budget.withheld
+    walks = _every_walk(document, order)
+    assert all(shown[: len(accepted)] == order[: len(accepted)] for shown, accepted in walks)
+    reaching = [accepted for shown, accepted in walks if "g" in shown]
+    assert reaching, shape
+
+    result = evaluate_publish_gate_content(document)
+    found = {i["type"] for i in result.issues if i["item_id"] == "g"}
+    assert "infeasible_postcondition" not in found, result.issues
+    assert not [i for i in result.issues if i["type"] in ("undecided_check", "validation_incomplete")], result.issues
+    if "tautological_postcondition" in found:
+        assert all("g" in accepted for accepted in reaching), shape
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_model_lowered_out_of_its_walks_order_claims_nothing(monkeypatch) -> None:
+    """Lowering and walk share one order, so this guard never fires on its
+    own; it stays because a model lowered in another order than its walk
+    claims verdicts no walk shows (#2829). Forced here by lowering the chain
+    in file order: the model then calls ``g``'s check impossible while every
+    walk passes it, so it must claim nothing, error or proof, say so once,
+    and block publication as an unfinished check (owner, 2026-12-16)."""
+    items, init, order = _ORDER_SHAPES["chain"]
+    monkeypatch.setattr(StaticBuilder, "_lowering_order", lambda self: list(self.topology.items))
+    document = _items_document(items, init)
+
+    shown, accepted = _walk(document, dict.fromkeys(order, 1))
+    assert (shown, accepted) == (order, order)
+
+    result = evaluate_publish_gate_content(document)
+    errors = [i for i in result.issues if i["severity"] == "error"]
+    assert [(i["item_id"], i["type"]) for i in errors] == [(None, "validation_incomplete")], result.issues
+    withheld = [i for i in result.issues if i["type"] == "undecided_check"]
+    assert [i["item_id"] for i in withheld] == [None], result.issues
+    assert not [i for i in result.issues if i["type"].endswith("_postcondition") or i["type"] == "unreachable_item"]
+
+    # The guard tree reads the same model: even a gate no answer can open
+    # is left undecided there, not drawn as "never".
+    body, status = guard_tree_answer(_items_document(items + _radio("z", _pre("1 == 0")), init), "chain.qml", content_origin="editor")
+    assert status == 200 and body["guard_tree"]["budget_exhausted"], body
+    assert {node["status"] for node in body["guard_tree"]["nodes"]} == {"undecided"}, body
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_counter_writer_the_walk_asks_again_later_keeps_its_gate_reachable() -> None:
+    """``t``, a Textarea, reads and writes the counter, so the counter is read
+    in file order, but its gate is closed at its place and opens once ``w``
+    sets the counter, so the walk asks ``t`` after ``w`` (#2260). No Textarea
+    gate is lowered, so the file-order chain of the counter's versions would
+    never hold the 3 every such walk gives ``g``: the counter is left free,
+    and ``g`` is never called unreachable. The same shape with a Radio ``t``
+    is still a known violation (#2835, ``soundness_known/2835.yaml``)."""
+    t = '        - id: t\n          kind: Question\n          title: "t?"\n          input: {control: Textarea}\n'
+    document = _items_document(
+        t + _pre("x == 1") + _code("x = x + 2") + _radio("w", _pre("x == 0"), _code("x = 1")) + _radio("g", _pre("x == 3")),
+        "x = 0",
+    )
+
+    shown, accepted = _walk(document, {"t": "text", "w": 1, "g": 1})
+    assert (shown, accepted) == (["w", "t", "g"], ["w", "t", "g"])
+
+    result = evaluate_publish_gate_content(document)
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["type"] == "unreachable_item"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_cycle_is_lowered_in_its_walks_order_and_keeps_its_other_verdicts() -> None:
+    """``q`` and ``w`` read each other: a ``dependency_cycle`` (#1979). Its
+    total order, members in file order, is the one the build lowers too, so
+    no verdict beside the cycle error is withheld for order (#2831): an item
+    gated on a variable only codeInit sets is still found unreachable, and
+    one checked against it still has its impossible check refused."""
+    document = _items_document(
+        _radio("q", _code("pass"), _post("q.outcome is not None"), _CHECK.format("b.outcome == x"))
+        + _radio("b", _code("t = x if b.outcome == 2 else 1"))
+        + _radio("a", _code("early = q.outcome"))
+        + _radio("w", _code("x = 1"), _post("w.outcome is not None"), _CHECK.format("q.outcome == 1"))
+        + _radio("n", _pre("never == 1"))
+        + _radio("k", _post("never == 1")),
+        "early = 0\nnever = 0",
+    )
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+
+    assert builder.topology.has_cycles
+    assert builder._lowered_order == builder.topology.get_topological_order()
+    assert not builder.solver_budget.withheld
+
+    result = evaluate_publish_gate_content(document)
+    assert [i for i in result.issues if i["type"] == "dependency_cycle"], result.issues
+    assert [i for i in result.issues if i["item_id"] == "n" and i["type"] == "unreachable_item"], result.issues
+    assert [i for i in result.issues if i["item_id"] == "k" and i["type"] == "infeasible_postcondition"], result.issues
+    assert not [i for i in result.issues if i["type"] in ("undecided_check", "validation_incomplete")], result.issues

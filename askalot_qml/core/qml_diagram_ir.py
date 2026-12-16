@@ -60,13 +60,17 @@ from typing import Any
 
 from askalot_qml.core.qml_topology import QMLTopology
 from askalot_qml.models.qml_state import QMLState
+from askalot_qml.z3.static_builder import StaticBuilder
 
 
 class QMLDiagramIR:
     """Generate positions-free structural IR for QML questionnaires."""
 
-    def __init__(self, topology: QMLTopology, questionnaire_state: QMLState):
+    def __init__(self, topology: QMLTopology, static_builder: StaticBuilder, questionnaire_state: QMLState):
         self.topology = topology
+        # The SSA versions the variable nodes are drawn from; the topology is
+        # the text's alone and holds none.
+        self.static_builder = static_builder
         self.state = questionnaire_state
         self.logger = logging.getLogger(__name__)
         self.items_by_id = {
@@ -325,7 +329,7 @@ class QMLDiagramIR:
         discipline used elsewhere in this module family.
         """
         out: list[dict] = []
-        history = self.topology.static_builder.version_history or {}
+        history = self.static_builder.version_history or {}
         item_ids = set(self.items_by_id.keys())
         for var_name in sorted(history.keys()):
             for version, context_id in history[var_name]:
@@ -442,7 +446,7 @@ class QMLDiagramIR:
     def _emit_version_chain_edges(self) -> list[dict]:
         """Emit v_n → v_{n+1} edges for every (name, version) pair."""
         out: list[dict] = []
-        history = self.topology.static_builder.version_history or {}
+        history = self.static_builder.version_history or {}
         for var_name, versions in history.items():
             sorted_versions = sorted(v for v, _ in versions)
             for i in range(len(sorted_versions) - 1):
@@ -657,7 +661,7 @@ class QMLDiagramIR:
 
         used_vars = {
             name: count
-            for name, count in (self.topology.static_builder.version_map or {}).items()
+            for name, count in (self.static_builder.version_map or {}).items()
             if count > 0
         }
         if used_vars:

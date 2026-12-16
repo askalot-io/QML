@@ -23,6 +23,8 @@ This test suite verifies the U2 deliverable from the Roster plan
      when constructed with `roster_outcomes_for_block` AND the item carries
      the `_roster_block_id` tag from U1's loader. Non-roster items don't get
      `outcomes` (AttributeError signals "outcomes is roster-only").
+     A stored whole-valued float reads as an int through `outcomes`, a
+     group's or matrix's cells too, as through `outcome` (#2776).
 
 It also covers the per-answer response timing log (Survey Detail Timing plan,
 U1), which sits beside the history contract above but is deliberately keyed by
@@ -280,6 +282,20 @@ class TestItemProxyOutcomes:
     def test_roster_item_with_empty_block_outcomes_has_empty_outcomes(self):
         proxy = ItemProxy(self._roster_item(), roster_outcomes_for_block={})
         assert proxy.outcomes == {}
+
+    def test_a_stored_whole_valued_float_reads_as_an_int_per_iteration(self):
+        """#2776: a stored ``1.0`` reads as the int ``1`` through ``outcomes``,
+        as through ``outcome``."""
+        proxy = ItemProxy(self._roster_item(), roster_outcomes_for_block={1: {"q_satisfaction": 4.0}})
+        assert proxy.outcomes[1] == 4 and type(proxy.outcomes[1]) is int
+
+    def test_a_stored_whole_valued_float_reads_as_an_int_in_a_group_cell(self):
+        """#2776: a QuestionGroup's cells are coerced one by one, as ``outcome``
+        coerces them, so ``outcomes[K]`` holds no ``1.0`` either."""
+        item = {**self._roster_item(kind="QuestionGroup"), "questions": ["a", "b"]}
+        proxy = ItemProxy(item, roster_outcomes_for_block={1: {"q_satisfaction": [4.0, 5.0]}})
+        assert proxy.outcomes[1] == [4, 5]
+        assert all(type(cell) is int for cell in proxy.outcomes[1])
 
     def test_roster_item_indexed_access_returns_per_iteration_value(self):
         outcomes_for_block = {1: {"q_satisfaction": 4}, 4: {"q_satisfaction": 5}}

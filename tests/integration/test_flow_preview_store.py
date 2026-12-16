@@ -19,8 +19,8 @@ Tests the store seam:
 - A fielded walk in a SEALED organization is closed legibly, on the endpoints
   that look like reads as well as the ones that obviously write — while a
   preview walk in the same sealed organization keeps working.
-- A fielded write that lost a race with another step on the same survey
-  answers 409 ``survey_state_conflict``, not a 500, and records nothing.
+- A write that lost a race with another step on the same walk, fielded or
+  preview, answers 409 ``survey_state_conflict``, not a 500, and records nothing.
 - A paused campaign takes no new answer (403 ``campaign_not_fielding``), while
   a respondent who had already answered may answer on and finish; a reset and
   a resume are refused outside fielding (#1285).
@@ -141,19 +141,9 @@ class _RecordingRepo:
         self.preview_reads.append(run_id)
         return self._previews.get(run_id)
 
-    def update_preview_run_state(
-        self, run_id, *, qml_state, current_block_id=None, current_item_id=None, status=None
-    ):
-        self.preview_writes.append(run_id)
-        run = self._previews.get(run_id)
-        if run is None:
-            return False
-        run.qml_state = qml_state
-        run.current_block_id = current_block_id
-        run.current_item_id = current_item_id
-        if status is not None:
-            run.status = status
-        return True
+    def save_preview_walk(self, run):
+        """Record the write; the walk is the stored object, so it is already current."""
+        self.preview_writes.append(run.id)
 
     # --- shared reads ---
     def get_questionnaire(self, questionnaire_id, include_deleted=False):
@@ -366,13 +356,14 @@ class TestAFieldedWalkInASealedOrganization:
 
 @pytest.mark.integration
 @pytest.mark.flow
-class TestAFieldedWriteThatLostARace:
-    """A step whose survey changed since it was read is refused, legibly.
+class TestAWriteThatLostARace:
+    """A step whose walk changed since it was read is refused, legibly.
 
-    ``save_survey_walk`` raises ``SurveyStateConflictError`` when the row moved
-    under the walk (another tab, the respondent's AI channel). Writing anyway
-    would restore what this step had read over what the other one saved; the
-    blanket ``except Exception`` would have turned the refusal into a 500.
+    ``save_survey_walk`` and ``save_preview_walk`` raise
+    ``SurveyStateConflictError`` when the row moved under the walk (another
+    tab, the respondent's AI channel). Writing anyway would restore what this
+    step had read over what the other one saved; the blanket
+    ``except Exception`` would have turned the refusal into a 500.
     """
 
     class _RacedRepo(_RecordingRepo):
@@ -381,6 +372,12 @@ class TestAFieldedWriteThatLostARace:
 
             raise SurveyStateConflictError(survey.id)
 
+        def save_preview_walk(self, run):
+            from askalot_common.repository.exceptions import SurveyStateConflictError
+
+            raise SurveyStateConflictError(run.id)
+
+    @pytest.mark.parametrize("walk_id", [SURVEY_ID, PREVIEW_ID])
     @pytest.mark.parametrize(
         "method,path,payload",
         [
@@ -388,18 +385,34 @@ class TestAFieldedWriteThatLostARace:
             ("post", "/api/flow/evaluate-item", {"item_id": "q1", "outcome": 1}),
         ],
     )
-    def test_the_step_answers_409_and_says_reload(self, method, path, payload):
-        client = _client(self._RacedRepo(), ("org-1", "org-slug", SURVEY_ID))
+    def test_the_step_answers_409_and_says_reload(self, method, path, payload, walk_id):
+        client = _client(self._RacedRepo(), ("org-1", "org-slug", walk_id))
 
         if method == "get":
-            resp = client.get(path, query_string={"survey_id": SURVEY_ID})
+            resp = client.get(path, query_string={"survey_id": walk_id})
         else:
-            resp = client.post(path, json={"survey_id": SURVEY_ID, **payload})
+            resp = client.post(path, json={"survey_id": walk_id, **payload})
 
         assert resp.status_code == 409, resp.get_data(as_text=True)
         body = resp.get_json()
         assert body["error"] == "survey_state_conflict"
-        assert "Reload" in body["message"] and SURVEY_ID not in body["message"]
+        assert "Reload" in body["message"] and walk_id not in body["message"]
+
+    def test_a_preview_whose_questionnaire_went_with_its_run_still_answers_409(self):
+        """The run cascades with its questionnaire, so the write finds no row and
+        the language has nothing to be read from: still a 409, never a 500."""
+
+        class _DeletedUnderTheStep(self._RacedRepo):
+            def save_preview_walk(self, run):
+                self._questionnaire = None
+                super().save_preview_walk(run)
+
+        client = _client(_DeletedUnderTheStep(), ("org-1", "org-slug", PREVIEW_ID))
+
+        resp = client.get("/api/flow/current-item", query_string={"survey_id": PREVIEW_ID})
+
+        assert resp.status_code == 409, resp.get_data(as_text=True)
+        assert resp.get_json()["error"] == "survey_state_conflict"
 
 
 @pytest.mark.integration

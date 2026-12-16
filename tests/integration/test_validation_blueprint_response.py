@@ -8,7 +8,9 @@ body, and ``POST /guard-tree``, the Tree view's on-demand answer for it:
 - ``validation_issues`` carries every graded ``to_issues()`` finding (#728),
   including one the diagram's two colour axes cannot express (``unsafe_code``),
   each with exactly the five contract keys, without the O(items^2) Level 4 pass,
-  and beside every key the webview already reads;
+  and beside every key the webview already reads; ``proposed_order`` is there
+  only when the order that also honours codeBlock reads differs from the
+  asking order;
 - every answer names the copy it judged in ``content_origin``, the label the
   registering service supplies;
 - the host's ``language_of`` hook reads the questionnaire's language from the
@@ -36,7 +38,10 @@ body, and ``POST /guard-tree``, the Tree view's on-demand answer for it:
   non-positive bound is refused at registration;
 - the validation answer carries no guard tree; ``POST /guard-tree`` answers it
   for the same body, refuses what ``/validation`` refuses, and is what
-  ``guard_tree_answer`` answers.
+  ``guard_tree_answer`` answers;
+- ``validation_and_guard_tree_answer`` answers both from one analysis: the
+  same body and tree as the two calls, one processor built, and a load fault's
+  body with no tree.
 
 This integration test exercises the Flask blueprint end to end (routing +
 QMLLoader + ValidationProcessor + IR emission) on content read from the fixture
@@ -52,6 +57,7 @@ from askalot_qml.api import validation_blueprint as vb
 from askalot_qml.api.validation_blueprint import (
     create_validation_blueprint,
     guard_tree_answer,
+    validation_and_guard_tree_answer,
     validation_answer,
 )
 from flask import Flask
@@ -172,6 +178,23 @@ class TestValidationIssuesInResponse:
         ):
             assert key in body, key
         assert body["graph_data"]["items"]
+
+    def test_the_proposed_order_is_carried_only_where_it_differs(self):
+        """A codeBlock reading an answer asked after it gets an order that
+        asks the answer first; a questionnaire the asking order already fits
+        carries no such key."""
+        late = (
+            'qmlVersion: "2.0"\nquestionnaire:\n  title: t\n  blocks:\n    - id: b\n      title: B\n      items:\n'
+            "        - id: q\n          kind: Question\n          title: q\n"
+            "          codeBlock: |\n            total = w.outcome + 1\n"
+            "          input: {control: Editbox, min: 0, max: 5}\n"
+            "        - id: w\n          kind: Question\n          title: w\n"
+            "          input: {control: Editbox, min: 0, max: 5}\n"
+        )
+        body, status = validation_answer(late, "late.qml", content_origin="editor")
+        assert status == 200 and body["proposed_order"] == ["w", "q"]
+        assert "code_reads_later" in [issue["type"] for issue in body["validation_issues"]]
+        assert "proposed_order" not in self._body("defect_unreachable.qml")
 
 
 class TestEveryAnswerNamesItsCopy:
@@ -424,6 +447,46 @@ class TestTheGuardTreeIsAskedFor:
     def test_a_parse_failure_is_the_ladders_400(self):
         resp = _client().post(TREE_ROUTE, json={"content": "questionnaire: [", "name": "x.qml"})
         assert resp.status_code == 400 and "parse_error" in resp.get_json()
+
+
+class TestOnePassAnswersBoth:
+    """The flow graph view's answer: the validation and the guard tree from ONE processor."""
+
+    def test_it_answers_what_the_two_calls_answer(self):
+        content = (FIXTURES / "guard_tree_branches.qml").read_text()
+
+        body, status, tree = validation_and_guard_tree_answer(
+            content, "b.qml", content_origin="template", language="en"
+        )
+
+        assert (body, status) == validation_answer(
+            content, "b.qml", content_origin="template", language="en"
+        )
+        assert tree == guard_tree_answer(content, "b.qml", content_origin="template")[0]["guard_tree"]
+        assert tree["trunk"] == ["q_screen", "q_contact"]
+
+    def test_it_builds_one_processor(self, monkeypatch):
+        built = []
+
+        class Counting(vb.ValidationProcessor):
+            def __init__(self, *args, **kwargs):
+                built.append(1)
+                super().__init__(*args, **kwargs)
+
+        monkeypatch.setattr(vb, "ValidationProcessor", Counting)
+        content = (FIXTURES / "guard_tree_branches.qml").read_text()
+
+        validation_and_guard_tree_answer(content, "b.qml", content_origin="template")
+
+        assert len(built) == 1
+
+    def test_a_load_fault_is_the_ladders_answer_and_no_tree(self):
+        body, status, tree = validation_and_guard_tree_answer(
+            "questionnaire: [", "x.qml", content_origin="template"
+        )
+
+        assert (body, status) == validation_answer("questionnaire: [", "x.qml", content_origin="template")
+        assert status == 400 and tree is None
 
 
 class TestConcurrentValidationsAreBounded:

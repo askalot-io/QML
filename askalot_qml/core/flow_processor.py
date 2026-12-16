@@ -1949,8 +1949,11 @@ class FlowProcessor:
             updated_outcome = item_proxy.to_outcome()
             baseline = None if self._orphaned(item, on_path) else item.get("outcome")
 
-            # If the outcome has changed or is newly set, update it and mark as visited
-            if updated_outcome != baseline:
+            # If the outcome has changed or is newly set, update it and mark as
+            # visited. The answered item's own outcome is always written: it is
+            # the submission, coerced (a stored ``1.0`` re-answered becomes the
+            # int ``1``, #2776, though the two compare equal).
+            if updated_outcome != baseline or item["id"] == item_id:
                 if item["id"] != item_id:
                     outcome_undo[item["id"]] = [
                         item.get("outcome"),
@@ -2495,13 +2498,11 @@ class FlowProcessor:
         return False
 
     def get_navigation_path(self) -> list[str]:
-        """
-        Get the pre-computed navigation path (topological order).
-
-        Returns:
-            List of item IDs in topological order (cycle members linearized in file order)
-        """
-        return self.engine.get_topological_order()
+        """The order this survey walks: the navigation path frozen into its
+        state when it was first materialized (``_initialize_questionnaire``),
+        which a survey started before the asking order changed keeps. The
+        order computed now is the engine's ``get_topological_order``."""
+        return list(self.state.get_navigation_path())
 
     def get_statistics(self) -> dict[str, Any]:
         """

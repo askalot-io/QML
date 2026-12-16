@@ -35,6 +35,10 @@ msgid "A 'none' option that can be ticked with others"
 msgstr "Más válaszokkal együtt is bejelölhető „egyik sem” lehetőség"
 
 #, python-format
+msgid "A condition must not change an answer: %(construct)s"
+msgstr "Egy feltétel nem módosíthat választ: %(construct)s"
+
+#, python-format
 msgid ""
 "A precondition reads answers as never given, because a backward edit took"
 " them off the current path: %(items)s"
@@ -115,6 +119,9 @@ msgstr "Ehhez a kérdéshez most nem lehet ugrani"
 
 msgid "Code block error"
 msgstr "Hiba a kódblokkban"
+
+msgid "Code reads a value set later"
+msgstr "A kód később beállított értéket olvas"
 
 msgid "Code that is not allowed"
 msgstr "Nem engedélyezett kód"

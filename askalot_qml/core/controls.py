@@ -61,7 +61,8 @@ DECIMAL_NOTATION = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", re.A
 def coerce_scalar(value: Any, control: str | None) -> Any:
     """Coerce a string ``value`` to int or float for non-text controls.
 
-    Non-strings pass through unchanged. Textarea (any-case) preserves strings.
+    A whole-valued float becomes an int (#2776); other non-strings pass
+    through unchanged. Textarea (any-case) preserves its value.
     A string in plain ASCII decimal notation (``DECIMAL_NOTATION``: an optional
     sign, digits with an optional point, an optional exponent; surrounding
     whitespace ignored) becomes an int, else a float; anything else stays a
@@ -73,9 +74,15 @@ def coerce_scalar(value: Any, control: str | None) -> Any:
     and sends them as text for this side to refuse (#1824), so both sides read
     the same notation.
     """
-    if not isinstance(value, str):
+    if isinstance(control, str) and control.lower() in _TEXT_CONTROLS:
         return value
-    if control and control.lower() in _TEXT_CONTROLS:
+    if isinstance(value, float):
+        # A whole-valued float (``1.0`` from a JSON client) is the int the
+        # model holds every answer as (D90, #2776). A fraction stays a float,
+        # which no whole-number domain admits, and so does one past
+        # ``MAX_SAFE_INTEGER``, which decoding may already have rounded.
+        return int(value) if value.is_integer() and abs(value) <= MAX_SAFE_INTEGER else value
+    if not isinstance(value, str):
         return value
     text = value.strip()
     if not DECIMAL_NOTATION.fullmatch(text):

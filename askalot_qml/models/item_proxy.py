@@ -82,8 +82,16 @@ class ItemProxy:
 
         for prop in ["min", "max", "step", "default", "left", "right", "on", "off", "count"]:
             if prop in input_config:
-                self.input_props[prop] = input_config[prop]
-                setattr(self, prop, input_config[prop])
+                value = input_config[prop]
+                if prop == "default":
+                    # The domain check reads a default through the same
+                    # coercion (#2776), so ``default: 1.0`` is the int ``1``.
+                    # Function-local for the cycle ``_coerce_outcome`` names.
+                    from askalot_qml.core.controls import coerce_scalar
+
+                    value = coerce_scalar(value, input_config.get("control"))
+                self.input_props[prop] = value
+                setattr(self, prop, value)
 
         if "labels" in input_config:
             self.labels = input_config["labels"]
@@ -98,12 +106,16 @@ class ItemProxy:
         # Roster outside-read accessor (unchanged from the prior format).
         roster_block_id = item.get("_roster_block_id")
         if roster_block_id and roster_outcomes_for_block is not None:
+            # Each cell is read as ``outcome`` reads it (a group's or a matrix's
+            # cells one by one), so a stored ``1.0`` reads as the same int
+            # through both (#2776).
+            cell = (
+                self._range_cell
+                if self._is_range()
+                else lambda value, _where: self._coerce_outcome(value)
+            )
             self.outcomes = {
-                label_key: (
-                    self._map_range_cells(per_iter.get(self.id), self._range_cell)
-                    if self._is_range()
-                    else per_iter.get(self.id)
-                )
+                label_key: self._map_range_cells(per_iter.get(self.id), cell)
                 for label_key, per_iter in roster_outcomes_for_block.items()
                 if self.id in per_iter
             }

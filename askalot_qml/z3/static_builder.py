@@ -3,7 +3,7 @@ StaticBuilder - Z3-Driven Static Analysis for QML Questionnaires
 
 This module provides Static Single Assignment (SSA) versioning and Z3 constraint
 generation for questionnaire analysis. It builds formal models from preconditions,
-postconditions, and code blocks to enable dependency discovery and verification.
+postconditions, and code blocks to enable verification.
 
 Moved from processor/ to z3/ as it belongs with other Z3 constraint solving utilities.
 """
@@ -88,6 +88,7 @@ _UNASSIGNED_NAME = "a name no codeInit or codeBlock assigns"
 _CONTAINER_VALUE = "a container or an object"
 _INIT_STORE = "a value codeInit stores"
 _UNHELD_VALUE = "an expression the static model does not hold"
+_COMMENT_ANSWER = "a Comment's answer, which is never given"
 _MAYBE_UNBOUND = "a name that may not be bound where it is read"
 
 #: What a stored value may be (``StaticBuilder._value_kind``), widest last: a
@@ -282,6 +283,50 @@ def _ssa_symbol(var_name: str, version: int) -> str:
     return f"var@{var_name}@{version}"
 
 
+def _store_base(node: ast.AST) -> ast.AST:
+    """The object a subscript or attribute target stores into, through
+    every subscript and attribute (``a[0].b[1]`` -> ``a``)."""
+    while isinstance(node, (ast.Subscript, ast.Attribute)):
+        node = node.value
+    return node
+
+
+def _as_answer_reads(node: ast.expr, copies: dict[int, str]) -> ast.expr:
+    """``node`` with every name read in ``copies`` (by node id) replaced by a
+    read of the answer it copies, ``X.outcome`` (#2774), as a new tree;
+    ``node`` itself when there is none. Only the nodes above a replaced read
+    are new: every other subtree is the original object, because the
+    lowering looks reads up by node id (``_predicate_held``,
+    ``_predicate_slot_safe``), and a copy of ``w.outcome`` held after the
+    block's own store would lose that and read as possibly ``None``."""
+    if not copies:
+        return node
+    # Every node with a replaced read at or below it: only these are rebuilt.
+    above: set[int] = set()
+
+    def mark(part: ast.AST) -> bool:
+        hit = id(part) in copies
+        for child in ast.iter_child_nodes(part):
+            hit = mark(child) or hit
+        if hit:
+            above.add(id(part))
+        return hit
+
+    mark(node)
+
+    def rebuilt(part: Any) -> Any:
+        if isinstance(part, list):
+            return [rebuilt(item) for item in part]
+        if not isinstance(part, ast.AST) or id(part) not in above:
+            return part
+        if id(part) in copies:
+            answer = ast.Attribute(value=ast.Name(id=copies[id(part)], ctx=ast.Load()), attr="outcome", ctx=ast.Load())
+            return ast.copy_location(answer, part)
+        return ast.copy_location(type(part)(**{field: rebuilt(getattr(part, field, None)) for field in part._fields}), part)
+
+    return ast.fix_missing_locations(rebuilt(node))
+
+
 def _ssa_key(var_name: str, version: int) -> str:
     """``z3_vars`` key of one SSA version, ``{name}_{n}``: what a witness
     shows the author, never a Z3 name (``_ssa_symbol``)."""
@@ -406,6 +451,13 @@ class _CodeReads:
         self._reads: dict[int, list[tuple[ast.AST, str, bool, BoolRef]]] = {}
         # Variables this block assigned a value that may be ``None`` -> when.
         self._none_vars: dict[str, BoolRef] = {}
+        # The answer reads after a store of a number into the same answer
+        # (``_reads_after_stores``, #2773): they hold a number.
+        self.held_reads: set[int] = set()
+        # Variables marked as the block starts (``_carry_copied_nones``),
+        # until a top-level assignment replaces the mark, and whether any was.
+        self._carried: set[str] = set()
+        self.carries_in = False
         # The reads whose ``None`` the runtime does not mark unknown (a skipped
         # item's, an unanswered cell's, an unverified answer's: any but a
         # blank answer's, #1044), by node id, and the items and the variables
@@ -419,6 +471,8 @@ class _CodeReads:
         # answer (``k = q.outcome``, not assigned again since): ``None``
         # exactly where the answer is (``raises_exactly``).
         self.exact_copy_reads: set[int] = set()
+        # Those reads by node id -> the answer the variable copies (#2774).
+        self.exact_copy_items: dict[int, str] = {}
         self._tree = tree
         self._untrusted: set[str] | None = None
         self._held: bool | None = None
@@ -454,8 +508,9 @@ class _CodeReads:
             choice = self._none_choice(item_id)
             if choice is not None:
                 self.choices[item_id] = choice
+        self.held_reads = self._reads_after_a_stored_number(tree, loads)
         for node, item_id in loads:
-            if item_id not in self.choices:
+            if item_id not in self.choices or id(node) in self.held_reads:
                 continue
             statement = self._statement_of(node)
             self._reads.setdefault(id(statement), []).append(
@@ -465,7 +520,8 @@ class _CodeReads:
                 self._unmarked.add(id(node))
         self._read_answer_lists(tree, none_tested)
         self._read_variables(tree)
-        if self.choices or self.cell_reads:
+        self._carry_copied_nones(tree)
+        if self.choices or self.cell_reads or self._none_vars:
             self._read_none_vars(tree, none_tested)
 
     def note_unheld(self, statement: ast.stmt, *, formula_free: bool) -> None:
@@ -603,12 +659,141 @@ class _CodeReads:
         if builder._blank_candidate(item_id):
             parts.append(builder._blank_choice(item_id))
         if not builder._blank_candidate(item_id) or (
-            item_id != self._context and item_id not in builder._submission_versions
+            item_id != self._context
+            and (item_id not in builder._submission_versions or builder._gate_may_reopen(item_id))
         ):
-            builder._code_raise_count += 1
-            # ``@`` cannot occur in an item id, so no item or variable shares the name.
-            parts.append(Bool(f"none@{item_id}#{builder._code_raise_count}", builder.ctx))
+            # Not asked yet, or skipped here and asked after a store opens
+            # its gate (#2806).
+            parts.append(builder._not_asked_yet_choice(item_id))
         return builder._disjoin(parts)
+
+    def _reads_after_a_stored_number(self, tree: ast.Module, loads: list[tuple[ast.AST, str]]) -> set[int]:
+        """The ids of the answer reads that hold a number for certain (#2773):
+        in a top-level statement whose last earlier store of this block into
+        the same answer is a top-level ``X.outcome = <value>`` of a value
+        that cannot be ``None`` (``StaticBuilder._value_kind`` with blanks
+        counted), and whose own statement stores into that answer, or
+        through an alias, only after the read (a plain assignment's value),
+        if at all. Such a read records no ``None`` read and lowers with no
+        ``None`` choice (``StaticBuilder._predicate_held``). Any other read
+        of an answer the block stores into needs nothing of its own: a
+        code-written answer's choice is a fresh free one per block
+        (``_none_choice``), which already covers whatever a store left."""
+        builder = self._builder
+        nones, others = builder._blank_non_number_variables()
+        # Per top-level statement: the answers it may store into (None: every
+        # one, as a store through an alias, ``p.outcome = v``, may be) and the
+        # answer it holds a number in afterwards.
+        stores: list[tuple[set[str | None], str | None]] = []
+        for statement in tree.body:
+            stored = {name if name in builder.item_details else None for name in builder._stored_outcomes(statement)}
+            holds = None
+            if (
+                isinstance(statement, ast.Assign)
+                and len(statement.targets) == 1
+                and isinstance(statement.targets[0], ast.Attribute)
+                and stored == {outcome_ref_name(statement.targets[0])}
+                and builder._value_kind(statement.value, nones, others, blank=True) == _NUMBER
+            ):
+                holds = outcome_ref_name(statement.targets[0])
+            stores.append((stored, holds))
+        held: set[int] = set()
+        for node, item_id in loads:
+            index = self._top[id(node)]
+            if self._stored_before_within(tree.body[index], node, item_id):
+                continue
+            last = next(
+                (entry for entry in reversed(stores[:index]) if item_id in entry[0] or None in entry[0]),
+                None,
+            )
+            if last is not None and last[1] == item_id:
+                held.add(id(node))
+        return held
+
+    def _stored_before_within(self, own: ast.stmt, read: ast.AST, item_id: str) -> bool:
+        """Whether a store into ``item_id`` (or through an alias) inside the
+        read's own top-level statement ``own`` may run before ``read``: one
+        in a statement earlier in source order (``if c: q.outcome = None``
+        then ``y = q.outcome + 1`` in the same branch), or any one in a loop,
+        which a later pass runs before the read. An assignment's value is
+        read before its own store."""
+        builder = self._builder
+        reader = self._statement_of(read)
+        for node in ast.walk(own):
+            if isinstance(node, ast.Attribute) and node.attr == "outcome" and isinstance(node.ctx, ast.Store):
+                name = outcome_ref_name(node)
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Store):
+                name = builder._outcome_subscript(node)[0]
+            else:
+                continue
+            if name is not None and name in builder.item_details and name != item_id:
+                continue
+            writer = self._statement_of(node)
+            looped = any(
+                isinstance(loop, (ast.For, ast.AsyncFor, ast.While)) and self._within(writer, loop)
+                for loop in ast.walk(own)
+            )
+            if looped or (writer is not reader and (writer.lineno, writer.col_offset) < (reader.lineno, reader.col_offset)):
+                return True
+        return False
+
+    def _carry_copied_nones(self, tree: ast.Module) -> None:
+        """Mark, as this block starts, every variable it reads that code may
+        have left ``None`` by copying an answer (#2772): one the variable
+        judgement finds only with a blank or never-answered answer counted
+        (``StaticBuilder._copied_none_variables``), copied in another block
+        or this one on an earlier walk step. The runtime marks a copied blank
+        unknown for conditions (#1044), but a codeBlock reads plain ``None``.
+        The mark is a free choice, ``None`` on entry or not
+        (``_read_none_vars`` reads it as a mark the block made); a top-level
+        assignment that does not read the variable replaces it. A variable
+        the plain judgement already finds is ``_read_variables``' and the
+        unverified-value report's, as before."""
+        builder = self._builder
+        # A plain None from a copied answer (#2818) is carried into every
+        # block but one that copies it from an answer before any read of it,
+        # which reads its own copy (``_read_none_vars``); a read in a
+        # top-level statement before that copy's still sees what another
+        # block left. The runtime marks no such None unknown (the answer it
+        # came from was skipped or rewritten), so the mark is unmarked: a
+        # value copied from it is unverified (``stores_none``).
+        first_read: dict[str, int] = {}
+        copied_at: dict[str, int] = {}
+        for index, statement in enumerate(tree.body):
+            for node in ast.walk(statement):
+                if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None and outcome_reads(node.value):
+                    for target in node.targets if isinstance(node, ast.Assign) else [node.target]:
+                        if isinstance(target, ast.Name):
+                            copied_at.setdefault(target.id, index)
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Name) and (
+                    isinstance(node.ctx, ast.Load) or isinstance(self._parents.get(node), ast.AugAssign)
+                ):
+                    first_read.setdefault(node.id, index)
+        copies = {name for name, index in copied_at.items() if index < first_read.get(name, len(tree.body))}
+        answer_nones = builder._answer_derived_nones() - copies
+        nones = builder._copied_none_variables() | answer_nones
+        if not nones:
+            return
+        aug_targets = {
+            id(node.target) for node in ast.walk(tree) if isinstance(node, ast.AugAssign) and isinstance(node.target, ast.Name)
+        }
+        read = {
+            node.id
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+            and node.id in nones
+            and (isinstance(node.ctx, ast.Load) or id(node) in aug_targets)
+            and node.id not in builder.item_details
+            and not _bound_in_scope(node, self._parents)
+            and not self._in_annotation(node)
+        }
+        for name in sorted(read):
+            self._none_vars[name] = builder._variable_raise_choice("carried", name)
+            self._carried.add(name)
+            if name in answer_nones:
+                self._unmarked_vars.add(name)
+        self.carries_in = bool(read)
 
     def _read_none_vars(self, tree: ast.Module, none_tested: set[int]) -> None:
         """Record, in source order, the variables a statement assigns a value
@@ -630,8 +815,8 @@ class _CodeReads:
         )
         stale: set[str] = set()
         # The variables holding exactly a top-level copy of one answer
-        # (``exact_copy_reads``).
-        exact: set[str] = set()
+        # (``exact_copy_reads``), each to the answer it copies.
+        exact: dict[str, str] = {}
         for statement in statements:
             if self._none_vars:
                 for node in ast.walk(statement):
@@ -645,6 +830,7 @@ class _CodeReads:
                     ):
                         if node.id in exact:
                             self.exact_copy_reads.add(id(node))
+                            self.exact_copy_items[id(node)] = exact[node.id]
                         effect = self._effect(node)
                         self._reads.setdefault(id(statement), []).append(
                             (
@@ -663,14 +849,15 @@ class _CodeReads:
                 and isinstance(node.ctx, (ast.Store, ast.Del))
                 and self._statement_of(node) is statement
             }
-            exact -= bound
+            for name in bound:
+                exact.pop(name, None)
             if (
                 isinstance(statement, ast.Assign)
                 and id(statement) in self._top_level
                 and all(isinstance(target, ast.Name) for target in statement.targets)
                 and self.exactly_none_under_its_choice(statement.value)
             ):
-                exact |= bound
+                exact.update(dict.fromkeys(bound, outcome_ref_name(statement.value)))
             if not isinstance(statement, (ast.Assign, ast.AnnAssign, ast.AugAssign)) or statement.value is None:
                 continue
             if isinstance(statement, ast.AugAssign):
@@ -690,6 +877,15 @@ class _CodeReads:
             ]
             targets = statement.targets if isinstance(statement, ast.Assign) else [statement.target]
             names = [name.id for target in targets for name in ast.walk(target) if isinstance(name, ast.Name)]
+            if id(statement) in self._top_level:
+                # A top-level assignment replaces what the variable carried in
+                # (``_carry_copied_nones``): it always runs once reached. One
+                # that reads the variable (``x = x if t else 0``) keeps the
+                # mark, which then may be stale.
+                value_reads = {node.id for node in ast.walk(statement.value) if isinstance(node, ast.Name)}
+                for name in self._carried.intersection(names) - value_reads:
+                    self._none_vars.pop(name, None)
+                self._carried.difference_update(names)
             if not carried:
                 if id(statement) in self._top_level:
                     for name in names:
@@ -905,9 +1101,7 @@ class _CodeReads:
         builder = self._builder
         if builder._is_textarea(item_id) or item_id in builder._unverified_answers:
             self._unmarked_items.add(item_id)
-            builder._code_raise_count += 1
-            # ``@`` cannot occur in an item id, so no item or variable shares the name.
-            return Bool(f"none@{item_id}#{builder._code_raise_count}", builder.ctx)
+            return builder._not_asked_yet_choice(item_id)
         parts = []
         if builder._may_be_skipped(item_id, self._context):
             self._unmarked_items.add(item_id)
@@ -915,6 +1109,17 @@ class _CodeReads:
         if builder._blank_candidate(item_id):
             self._blank[item_id] = builder._blank_choice(item_id)
             parts.append(self._blank[item_id])
+        if builder._asked_after(item_id, self._context) or (
+            item_id != self._context and builder._gate_may_reopen(item_id)
+        ):
+            # Not asked yet when this block runs (#2775): ``None`` whatever the
+            # respondent answers afterwards, and no blank, so the runtime marks
+            # nothing (``_unknown_after`` marks a presented item's ``None`` only).
+            # So too an item skipped at its place that a codeBlock store may
+            # open (#2806, ``_gate_may_reopen``): its one skip choice cannot be
+            # ``None`` here and answered for a later reader.
+            self._unmarked_items.add(item_id)
+            parts.append(builder._not_asked_yet_choice(item_id))
         return builder._disjoin(parts) if parts else None
 
     def _in_annotation(self, node: ast.AST) -> bool:
@@ -1080,11 +1285,18 @@ class _CodeReads:
         unbound name; no version is created, so the numbering stays).
         ``None`` when the block reads no item that may be ``None``."""
         builder = self._builder
-        if not (self.choices or self._list_none or self._var_none or self._unheld):
+        if not self._may_hold_back():
             return None
         if var_name in builder.version_map:
             return builder._get_current_z3_var(var_name)
         return self._unknown()
+
+    def _may_hold_back(self) -> bool:
+        """Whether this block reads something that may be ``None`` (an item,
+        an answer list, a variable, one carried in: ``carries_in``) or may
+        stop where the model cannot tell, so an assignment may not happen or
+        may store an unknown (``old_value``, ``guarded``)."""
+        return bool(self.choices or self._list_none or self._var_none or self.carries_in or self._unheld)
 
     def _unknown(self) -> ExprRef:
         builder = self._builder
@@ -1116,9 +1328,7 @@ class _CodeReads:
         its value reads a ``None`` no Int holds or, for a ``variable`` target
         (an outcome write carries no #1044 mark), where it is computed from a
         blank item; ``value`` itself when none can happen."""
-        if value is None or old is None or not (
-            self.choices or self._list_none or self._var_none or self._unheld
-        ):
+        if value is None or old is None or not self._may_hold_back():
             return value
         stops = [
             part
@@ -1460,10 +1670,9 @@ class StaticBuilder:
     This class provides the foundation for Z3-driven questionnaire analysis by:
     1. Creating SSA versions for all variable assignments
     2. Building Z3 constraints from preconditions, postconditions, and code blocks
-    3. Discovering item dependencies through constraint analysis
+    3. Lowering them in the asking order its ``topology`` computes from the
+       text, the order the interview asks
     4. Providing compatibility interface for ItemClassifier
-
-    Used by QMLTopology for dependency discovery and topological sorting.
     """
 
     def __init__(self, questionnaire_state: QMLState):
@@ -1498,19 +1707,35 @@ class StaticBuilder:
         self._outside_stores: dict[str, frozenset[str]] = {}
         self._aliased_items: frozenset[str] = frozenset()
         self._unverified_answers: dict[str, str] = self._unfollowed_answer_stores()
+        # A Comment takes no answer (#2778): the runtime reads its outcome as
+        # None, unknown where it was presented and plain Python None where a
+        # gate skipped it, which no answer version holds. Every read of it is
+        # unverified, so a condition reading it is left out with a finding.
+        for item in self.state.get_all_items():
+            if item.get("kind") == "Comment" and item.get("id"):
+                self._unverified_answers.setdefault(item["id"], _COMMENT_ANSWER)
+        # Each (codeBlock's item, item whose answer it reads) pair a build
+        # met, and those of them some build's walk asked in that order: the
+        # read item after the block's own (``_asked_after``,
+        # ``_note_walk_order``, #2775; ``_build`` says when a build runs again).
+        self._code_answer_reads: set[tuple[str, str]] = set()
+        self._later_reads: set[tuple[str, str]] = set()
         self._possibly_none: frozenset[str] | None = None
         self._whole_number_items: frozenset[str] | None = None
         self._compiles: bool | None = None
         self._init_unbound: frozenset[str] | None = None
         self._code_simple: bool | None = None
         self._bound_by: dict[str, set[str | None]] | None = None
+        # The asking order depends on the text alone, so it outlives a rebuild.
+        self._topology = None
         self._reset_build_state()
         self._build()
 
     def _reset_build_state(self) -> None:
         """Every field one build fills, empty. ``_build`` calls it again before
-        a second build in navigation order (#1989), so nothing of the first
-        build (its Z3 context, versions, constraints, graph) survives into it."""
+        a build in the same order that knows more unverified answers or later
+        reads, so nothing of the first build (its Z3 context, versions,
+        constraints, graph) survives into it."""
         # Isolated Z3 context for thread safety.
         # Z3's global context (main_ctx) is not thread-safe — background threads
         # (watchdog, IPC) can trigger Python GC which corrupts shared AST state.
@@ -1582,6 +1807,9 @@ class StaticBuilder:
         # matrix cell (``_slot_choice``).
         self._lowering_predicate = False
         self._predicate_slot_safe: set[int] = set()
+        # The codeBlock answer reads that hold a number for certain, read
+        # after the block stored one there (``_CodeReads.held_reads``, #2773).
+        self._predicate_held: set[int] = set()
         self._predicate_list_none: dict[str, BoolRef] = {}
         self._slot_choices: dict[tuple[str | int, ...], BoolRef] = {}
         self._skip_choices: dict[str, BoolRef] = {}
@@ -1593,6 +1821,11 @@ class StaticBuilder:
         # per-predicate choices of a variable read raising (``_unbound_reads``).
         self._binding_versions: set[tuple[str, int]] = set()
         self._non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
+        self._blank_non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
+        self._answer_nones: frozenset[str] | None = None
+        self._reopenable: frozenset[str] | None = None
+        self._copied_nones: frozenset[str] | None = None
+        self._variable_stores: list[tuple[str, ast.AST | None, str]] = []
         self._assigned: frozenset[str] | None = None
         self._deleted: frozenset[str] | None = None
         self._init_bound: frozenset[str] | None = None
@@ -1684,8 +1917,10 @@ class StaticBuilder:
         # The fresh symbols a cached compile's lowering mints (``_mint``), while
         # one is recording; ``None`` otherwise.
         self._minting: list[tuple[Any, Callable[[], Any]]] | None = None
-        self._topology = None
         self._built = False
+        # The names a widened statement reads as its own loop's target
+        # (``_widen_code_statement``), which make no dependency.
+        self._loop_local: frozenset[int] = frozenset()
         # #1844: per SSA version (``_ssa_key``), when the runtime may mark it
         # unknown (computed from a blank answer, #1044), as ``_UnknownMarks``
         # builds it; a version missing here is never marked.
@@ -1737,25 +1972,25 @@ class StaticBuilder:
         # the same name un-freezes it).
         self.codeinit_constant_constraints: dict[str, list[BoolRef]] = {}
 
-        # Behavioral constraints from preconditions and postconditions
-        # Used for dependency discovery and constraint verification
+        # Behavioral constraints from preconditions and postconditions,
+        # used for constraint verification
         # NOTE: These are kept separate from codeblock_constraints for validation
         self.constraints: list[BoolRef] = []
 
-        # Comprehensive dependency graph (items and variables as nodes)
-        # Keys: item_id or "var:variable_name"
-        # Values: set of dependencies (items or variables)
+        # What the lowering read (items and variables as nodes; keys an item
+        # id or "var:variable_name"): each condition's and iterateOver's reads,
+        # each answer store's, and each variable version's value reads. Nothing
+        # orders by it, the asking order is the text census's (``topology``);
+        # it is the record ``test_asking_order_agrees_with_the_build.py``
+        # holds the census to, and the versions' construct inheritance reads it.
         self.dependency_graph: dict[str, set[str]] = {}
 
         # The same ``var:`` edges split by writer (#1891): per variable, each
         # assignment's context (``"__init__"`` or the item id) and the
-        # dependencies of the value it assigns. An accumulator is resolved
-        # through the writers before its reader in file order only
-        # (``get_item_dependencies``), and its versions are modelled at each
-        # position for precondition reachability (``_accumulator_reachability``).
+        # dependencies of the value it assigns, which tells the model which
+        # writers it lowered (``_unmodelled_writers``).
         self._variable_writers: dict[str, list[tuple[str, frozenset[str]]]] = {}
         self._assignment_values: list[tuple[str, int, str, ExprRef | None, frozenset[str]]] = []
-        self._accumulators: set[str] | None = None
         self._accumulator_constraints: list[BoolRef] | None = None
 
         # Track which item defines each variable version
@@ -2368,7 +2603,7 @@ class StaticBuilder:
                 if self._has_outcome_model(name):
                     # Direct item reference (scalar, Range, or matrix)
                     dependencies.add(name)
-                elif name in self.version_map:
+                elif name in self.version_map and id(child) not in self._loop_local:
                     # Variable reference - track as var: node
                     dependencies.add(f"var:{name}")
         return dependencies
@@ -2437,72 +2672,120 @@ class StaticBuilder:
     def _build(self):
         """Build SSA versioning and Z3 constraints from questionnaire state.
 
-        Conditions and codeBlocks are lowered in the walk's navigation order
-        (#1989): SSA versions are numbered in the order the build lowers
-        assignments, and a read sees the version current at that point, so a
-        build in file order would give an item the stale value of a variable
-        a later-in-file item writes but the walk asks first. The order is
-        ``topology``'s, which needs the dependency graph the build itself
-        produces, so the first build runs in file order and, only when the
-        navigation order puts the code-state items in a different order
-        (``_navigation_build_order``), the state is reset and the build runs
-        again in that order. One lowering produces the graph in both builds,
-        so no second description of reads and writes can drift from it.
-
-        The second build reproduces the first one's order: Kahn's min-heap on
-        file index yields the lexicographically smallest topological order,
-        and the second build can only add edges that order already satisfies
-        (a reader now sees a variable its writer set before it). Removing an
-        edge would need a cycle, and a graph with cycles keeps file order.
+        Conditions and codeBlocks are lowered in the walk's order, the asking
+        order ``topology`` computes from the text alone (``asking_order``):
+        SSA versions are numbered in the order the build lowers assignments,
+        and a read sees the version current at that point, so the lowering
+        must ask what the interview asks, in the order it asks it. The order
+        needs no solver model, so it is known before the first lowering and
+        no build can move it; a cyclic questionnaire is lowered in its total
+        order too (cycle members in file order at their natural place).
 
         A build that finds an answer some code leaves unverified
         (``_judge_answer_store``) read that answer as a number in everything
-        it lowered before the store. So it runs again, in the same order, with
-        the answer unverified from the start; the set only grows, so the
-        builds end, and the last one added nothing.
+        it lowered before the store, and one that finds a codeBlock reading
+        an answer the walk asks later (``_note_walk_order``) lowered that
+        read as of an answer already given. So it runs again, in the same
+        order, with both known from the start; the sets only grow, so the
+        builds end.
+
+        The lowering order is still compared with the walk's afterwards
+        (``_lowered_out_of_walk_order``): an invariant that holds by
+        construction, kept because a model lowered in another order than its
+        walk would claim verdicts no walk shows (#2829).
         """
         with profile_block("z3_static_builder_build"):
             held = len(self._unverified_answers)
-            self._build_internal(None)
-            order = self._navigation_build_order()
-            rebuild = order is not None or len(self._unverified_answers) != held
-            while rebuild:
-                held = len(self._unverified_answers)
-                self._reset_build_state()
-                self._build_internal(order)
-                rebuild = len(self._unverified_answers) != held
+            order = self._lowered_order = self._lowering_order()
+            self._build_internal(order)
+            later = self._note_walk_order()
+            if len(self._unverified_answers) != held or later:
+                self._build_until_settled(order)
+            if self._lowered_out_of_walk_order():
+                self.solver_budget.withhold()
 
-    def _navigation_build_order(self) -> list[str] | None:
-        """The item order the second build lowers in, or ``None`` when the file
-        order already is the walk's order for every item that touches code
-        state (a codeBlock, a condition reading a variable, or an answer code
-        stores into, whose submission orders its versions): only their
-        relative order numbers SSA versions, so a questionnaire whose other
-        items move builds exactly as before. ``None`` too on a dependency
-        cycle: the topology is only an order of an acyclic graph, and a cycle
-        keeps its refusal (#1979) on the file-order build."""
-        code_state = [
+    def _lowering_order(self) -> list[str]:
+        """The item order the build lowers conditions and codeBlocks in: the
+        walk's (``topology``)."""
+        return self.topology.get_topological_order()
+
+    def _build_until_settled(self, order: list[str]) -> None:
+        """Build in ``order`` again until a build makes no answer newly
+        unverified and finds no new later read (see ``_build``)."""
+        while True:
+            held = len(self._unverified_answers)
+            self._reset_build_state()
+            self._build_internal(order)
+            later = self._note_walk_order()
+            if len(self._unverified_answers) == held and not later:
+                return
+
+    def _lowered_out_of_walk_order(self) -> bool:
+        """Whether the build lowered the code-state items in another order
+        than the walk asks them (#2829). SSA versions follow the lowering, so
+        a read would then see a version no walk gives it, and the model must
+        claim nothing. Both orders are the topology's, so this never holds;
+        it is checked because nothing else would notice if it did."""
+        code_state = self._code_state_items()
+        if len(code_state) < 2:
+            return False
+        members = set(code_state)
+        walk = self.topology.get_topological_order()
+        return [i for i in self._lowered_order if i in members] != [i for i in walk if i in members]
+
+    def _note_walk_order(self) -> bool:
+        """Add the codeBlock reads this build's walk asks after the block's
+        own item to ``_later_reads``, and say whether any is new, which calls
+        for another build (#2775).
+
+        The order is the one ``FlowProcessor`` walks (``topological_order``,
+        cycle members in file order), which the build lowers in too; a read
+        is recorded only as the build reaches it, so the pairs are known
+        after a build."""
+        place = self._navigation_index()
+        later = {
+            (context, item_id)
+            for context, item_id in self._code_answer_reads
+            if context in place and item_id in place and place[item_id] > place[context]
+        }
+        if later <= self._later_reads:
+            return False
+        self._later_reads |= later
+        return True
+
+    def _asked_after(self, item_id: str, context_id: str) -> bool:
+        """Whether some build's walk asked ``item_id`` after ``context_id``,
+        whose codeBlock reads its answer: the block then reads ``None`` on a
+        first pass whatever is answered later (#2775). Records the read so
+        ``_note_walk_order`` can judge it against this build's walk."""
+        if item_id == context_id:
+            return False
+        self._code_answer_reads.add((context_id, item_id))
+        return (context_id, item_id) in self._later_reads
+
+    def _not_asked_yet_choice(self, item_id: str) -> BoolRef:
+        """A fresh free Bool: one codeBlock's read of ``item_id`` is ``None``
+        for a reason no other choice of the model stands for."""
+        self._code_raise_count += 1
+        # ``@`` cannot occur in an item id, so no item or variable shares the name.
+        return Bool(f"none@{item_id}#{self._code_raise_count}", self.ctx)
+
+    def _code_state_items(self) -> list[str]:
+        """The items, in file order, whose relative order numbers SSA
+        versions: a codeBlock, a condition reading a variable, or an answer
+        code stores into, whose submission orders its versions (#2257)."""
+        graph = self.topology.asking.census.graph
+        return [
             item_id
             for item_id in self.item_order
             if self.item_details[item_id].get("code_block")
-            or any(dep.startswith("var:") for dep in self.dependency_graph.get(item_id, ()))
-            # A code-written answer's versions follow its submission (#2257).
+            or any(dep.startswith("var:") for dep in graph.get(item_id, ()))
             or item_id in self._code_written_items()
         ]
-        if len(code_state) < 2:
-            return None
-        topology = self.topology
-        if topology.has_cycles:
-            return None
-        order = topology.get_topological_order()
-        members = set(code_state)
-        if [item_id for item_id in order if item_id in members] == code_state:
-            return None
-        return order
 
-    def _build_internal(self, order: list[str] | None):
+    def _build_internal(self, order: list[str]):
         """Internal build implementation; ``order`` is the item order of the
-        condition and codeBlock pass (``None``: file order, see ``_build``)."""
+        condition and codeBlock pass (the walk's, see ``_build``)."""
         # First pass: create item outcome variables, extract domain constraints, populate item details
         # Textarea controls have string outcomes — no Z3 integer variable is created for them.
         for item in self.state.get_all_items():
@@ -2633,7 +2916,8 @@ class StaticBuilder:
 
         # Process each item in the build order (``_build``; Textarea items
         # have no Z3 variable to constrain).
-        items = self.state.get_all_items() if order is None else [self.state.get_item(i) for i in order]
+        by_id = {item["id"]: item for item in self.state.get_all_items() if item.get("id")}
+        items = [by_id[item_id] for item_id in order]
         for item in items:
             item_id = item.get("id")
             if not item_id:
@@ -3098,9 +3382,9 @@ class StaticBuilder:
         the loader's direct-reference check — is the rule's only enforcement.
 
         Soundness over the loader's name-match: this reads the REAL resolved
-        item-to-item dependency graph (``get_item_dependencies()`` resolves
-        transitive / variable-mediated edges — q_b → var:x → q_a collapses to
-        q_b → q_a), so it catches the variable-mediated case the loader's AST
+        item-to-item dependency graph (the asking order's ``topology.dependencies``
+        resolves transitive / variable-mediated edges — q_b → var:x → q_a
+        collapses to q_b → q_a), so it catches the variable-mediated case the loader's AST
         name view structurally cannot. Cross-block edges are allowed: an edge is
         flagged ONLY when BOTH endpoints are inner items of the SAME capped
         Group (the dependant's ``_group_block_id`` equals the dependency's).
@@ -3135,7 +3419,7 @@ class StaticBuilder:
                     item_to_block[item_id] = block_id
 
         # Resolved item-to-item dependencies (transitive through variables).
-        resolved_deps = self.get_item_dependencies()
+        resolved_deps = self.topology.dependencies
 
         for item_id, block_id in item_to_block.items():
             for dep_id in sorted(resolved_deps.get(item_id, set())):
@@ -3144,7 +3428,7 @@ class StaticBuilder:
                 # edges into items of a *different* capped Group) are allowed.
                 if item_to_block.get(dep_id) != block_id:
                     continue
-                # `get_item_dependencies` already discards self-edges, but guard
+                # The asking order already discards self-edges, but guard
                 # defensively — a self-reference is not an independence breach.
                 if dep_id == item_id:
                     continue
@@ -3765,23 +4049,36 @@ class StaticBuilder:
         (a cell, an answer this block writes, a variable another block may
         have left ``None``): either branch may then be taken, wider than the
         runtime."""
-        effects = {
-            effect for node, effect, _, _ in reads._reads.get(id(statement), []) if reads._within(node, statement.test)
+        in_test = [
+            (node, effect) for node, effect, _, _ in reads._reads.get(id(statement), []) if reads._within(node, statement.test)
+        ]
+        # A comparison or truth test on a variable holding exactly a copy of
+        # the block's own answer (``exact_copy_items``, #2774) is that test on
+        # the answer, which the lowering reads None-aware
+        # (``_skip_aware_equality``): the copy is ``None`` exactly where the
+        # answer is, and no code stores into that answer. Read as the
+        # variable it would be a fresh Int on a blank, which ``not k and k !=
+        # 0`` (both true of a ``None``) could never satisfy.
+        copies = {
+            id(node): reads.exact_copy_items[id(node)]
+            for node, effect in in_test
+            if effect == "flow" and id(node) in reads.exact_copy_items
         }
+        effects = {effect for node, effect in in_test if id(node) not in copies}
         unheld = bool(effects & {"other", "flow"}) or (
             "raise" in effects and not reads.raises_exactly()
         )
         unverified = outside or self._unverified_test(statement.test, context_id, reads, held=not unheld)
         test = None
         if not unheld and unverified is None:
-            self._predicate_skipped = reads.choices
+            self._predicate_skipped, self._predicate_held = reads.choices, reads.held_reads
             try:
-                test = self._ast_to_z3_bool(statement.test, context_id)
+                test = self._ast_to_z3_bool(_as_answer_reads(statement.test, copies), context_id)
             except Exception:
                 # A test the lowering faults on is one it does not hold.
                 test = None
             finally:
-                self._predicate_skipped = {}
+                self._predicate_skipped, self._predicate_held = {}, set()
             if test is None:
                 unverified = _UNHELD_VALUE
         if test is None:
@@ -4204,7 +4501,29 @@ class StaticBuilder:
         gets one fresh unconstrained version named by the construct, in place
         of what it computes (#1843); an outcome it writes keeps only its
         dependency edges."""
+        # Local import: ``askalot_qml.core`` imports the engine, which imports this module.
+        from askalot_qml.core.asking_order import bound_names, loop_local_reads
+
         widened: dict[str, set[str]] = {}
+        # A loop's own target read in its body is the loop's binding, no read
+        # of another unit's (the census's rule, ``loop_local_reads``).
+        self._loop_local = loop_local_reads(statement)
+        try:
+            self._widen_code_targets(statement, context_id, parent_map, widened)
+        finally:
+            self._loop_local = frozenset()
+        for name in bound_names(statement):
+            widened.setdefault(name, set())
+        for var_name, deps in widened.items():
+            if var_name not in self.item_vars:
+                self._register_variable_assignment(var_name, None, deps, context_id, unverified=construct)
+
+    def _widen_code_targets(
+        self, statement: ast.stmt, context_id: str, parent_map: dict, widened: dict[str, set[str]]
+    ) -> None:
+        """What each target ``statement`` assigns or loops over reads, into
+        ``widened`` (``_widen_code_statement``); a store into an answer adds
+        the storing item's edges."""
         for node in ast.walk(statement):
             if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -4229,37 +4548,6 @@ class StaticBuilder:
                 for name in ast.walk(node.target):
                     if isinstance(name, ast.Name):
                         widened.setdefault(name.id, set()).update(widened_deps)
-        for name in self._bound_names(statement):
-            widened.setdefault(name, set())
-        for var_name, deps in widened.items():
-            if var_name not in self.item_vars:
-                self._register_variable_assignment(var_name, None, deps, context_id, unverified=construct)
-
-    @staticmethod
-    def _bound_names(node: ast.AST) -> set[str]:
-        """Every name ``node`` may bind where it runs: a store-context name
-        (any target, ``with … as``, a walrus), an ``except … as`` name, a
-        ``match`` capture, and a nested definition's own name. A
-        comprehension's variable is its own scope's and binds nothing."""
-        local = {
-            id(name)
-            for child in ast.walk(node)
-            if isinstance(child, ast.comprehension)
-            for name in ast.walk(child.target)
-        }
-        names: set[str] = set()
-        for child in ast.walk(node):
-            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store) and id(child) not in local:
-                names.add(child.id)
-            elif isinstance(child, ast.ExceptHandler) and child.name:
-                names.add(child.name)
-            elif isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name:
-                names.add(child.name)
-            elif isinstance(child, ast.MatchMapping) and child.rest:
-                names.add(child.rest)
-            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                names.add(child.name)
-        return names
 
     def _widen_walrus_targets(self, statement: ast.stmt, context_id: str, parent_map: dict) -> None:
         """A walrus (``(y := v)``) in a statement's own expressions binds ``y``
@@ -4291,11 +4579,11 @@ class StaticBuilder:
         (``_reads_a_bare_item``)."""
         if self._formula_free or self._reads_a_bare_item(node):
             return None
-        self._predicate_skipped = reads.choices
+        self._predicate_skipped, self._predicate_held = reads.choices, reads.held_reads
         try:
             return self._ast_to_z3(node, context_id)
         finally:
-            self._predicate_skipped = {}
+            self._predicate_skipped, self._predicate_held = {}, set()
 
     def _reads_a_bare_item(self, node: ast.AST) -> bool:
         """Whether ``node`` reads an item id other than as the base of an
@@ -4593,7 +4881,8 @@ class StaticBuilder:
         visited, and the forward walk never asks a visited item. It happened
         where the block ran, on its branch path, past every raise before and
         in the statement (``_CodeReads.stop``), and the value is no ``None``
-        (a ``None`` changes nothing). Exact for a plain writer and a value that
+        (a ``None`` changes nothing; a copy of an answer that may be left
+        blank may be one, #2562). Exact for a plain writer and a value that
         cannot be ``None``, into an answer no code leaves unverified
         (``_unverified_answers``: what it holds before the store is not
         known, and a store of the same value answers nothing), when the block
@@ -4614,9 +4903,9 @@ class StaticBuilder:
             or self._block_unheld
             or item_id in self._unverified_answers
             or not self._plain_writer(context_id)
-            or self._value_kind(value_node, *self._non_number_variables()) != _NUMBER
             or self._init_stores_into(item_id)
             or not self._stores_once(context_id, item_id)
+            or self._value_kind(value_node, *self._blank_non_number_variables(), blank=True) != _NUMBER
         ):
             self._code_raise_count += 1
             # ``@`` cannot occur in an item id, so no item or variable shares the name.
@@ -4935,9 +5224,11 @@ class StaticBuilder:
         ``own_submitted``: the condition is one of ``context``'s own
         postconditions, which the runtime checks on the answer as submitted,
         a number of its domain, before any codeBlock stores into it. Its gate
-        runs before that and reads whatever code left there."""
+        runs before that and reads whatever code left there. A Comment
+        submits no answer (#2778), so its own postconditions read ``None``
+        and stay unverified."""
         parents = self._build_parent_map(tree)
-        own = context if own_submitted else None
+        own = context if own_submitted and self.item_details.get(context, {}).get("kind") != "Comment" else None
         found: list[str] = []
         for part in ast.walk(tree):
             owner = outcome_ref_name(part)
@@ -6986,7 +7277,9 @@ class StaticBuilder:
         if id(node) in self._predicate_slot_safe:
             return self._slot_of(node, local_bindings or {})
         item_id = outcome_ref_name(node)
-        return self._predicate_skipped.get(item_id) if item_id is not None else None
+        if item_id is None or id(node) in self._predicate_held:
+            return None
+        return self._predicate_skipped.get(item_id)
 
     def _skip_aware_equality(
         self, equal: BoolRef, left: ast.AST, right: ast.AST, local_bindings: dict[str, int] | None = None
@@ -7233,27 +7526,78 @@ class StaticBuilder:
                     stores.append((node.name, None, "plain"))
                 elif isinstance(node, (ast.Import, ast.ImportFrom)):
                     stores.extend((alias.asname or alias.name.split(".")[0], None, "plain") for alias in node.names)
-        nones: set[str] = set()
-        others: set[str] = set()
+        self._variable_stores = stores
+        self._non_numbers = self._judge_stores(stores, frozenset(), frozenset(), blank=False)
+        return self._non_numbers
+
+    def _blank_non_number_variables(self) -> tuple[frozenset[str], frozenset[str]]:
+        """``_non_number_variables`` with a blank answer counted as ``None``
+        (``_value_kind(blank=True)``, #2562), grown from it (counting blanks
+        only adds names); computed on first use, by ``_note_pre_store``."""
+        if self._blank_non_numbers is None:
+            nones, others = self._non_number_variables()
+            self._blank_non_numbers = self._judge_stores(self._variable_stores, nones, others, blank=True)
+        return self._blank_non_numbers
+
+    def _copied_none_variables(self) -> frozenset[str]:
+        """The variables only a copied blank or never-answered answer may
+        leave ``None``: ``_blank_non_number_variables`` less
+        ``_non_number_variables`` (#2772), computed once."""
+        if self._copied_nones is None:
+            self._copied_nones = self._blank_non_number_variables()[0] - self._non_number_variables()[0]
+        return self._copied_nones
+
+    def _answer_derived_nones(self) -> frozenset[str]:
+        """The variables ``_non_number_variables`` finds may be ``None`` only
+        because a skipped or code-written answer may be (#2818): those it no
+        longer finds with every scalar answer read as a whole number. A
+        block reads one under a mark of its own unless it copies an answer
+        into it before any read (``_CodeReads._carry_copied_nones``); one
+        ``None`` comes into from
+        anything but an answer (``n = None``) stays the unverified-value
+        report's. Computed once."""
+        if self._answer_nones is None:
+            nones, others = self._non_number_variables()
+            unanswered, _ = self._judge_stores(self._variable_stores, frozenset(), frozenset(), blank=False, answered=True)
+            self._answer_nones = frozenset(nones - unanswered - others)
+        return self._answer_nones
+
+    def _judge_stores(
+        self,
+        stores: list[tuple[str, ast.AST | None, str]],
+        seed_nones: frozenset[str],
+        seed_others: frozenset[str],
+        *,
+        blank: bool,
+        answered: bool = False,
+    ) -> tuple[frozenset[str], frozenset[str]]:
+        """``_non_number_variables``'s fixpoint over ``stores``: the seed
+        sets, grown until no store adds a name; with ``answered``, every
+        scalar answer is read as a whole number (``_answer_derived_nones``)."""
+        nones, others = set(seed_nones), set(seed_others)
         changed = True
         while changed:
             changed = False
             for name, value, how in stores:
                 if name in others:
                     continue
-                kind = _NO_NUMBER if value is None else self._value_kind(value, nones, others)
+                kind = _NO_NUMBER if value is None else self._value_kind(value, nones, others, blank=blank, answered=answered)
                 if how == "augmented":
                     kind = _NO_NUMBER if kind == _NO_NUMBER else _NUMBER
-                elif how == "init":
+                elif how == "init" and not (answered and outcome_reads(value)):
+                    # codeInit runs before any answer, so a value reading one
+                    # is ``None`` there; with ``answered`` that None is the
+                    # answer's (``_answer_derived_nones``).
                     kind = max(kind, _MAYBE_NONE)
                 held = others if kind == _NO_NUMBER else nones if kind == _MAYBE_NONE else None
                 if held is not None and name not in held:
                     held.add(name)
                     changed = True
-        self._non_numbers = (frozenset(nones), frozenset(others))
-        return self._non_numbers
+        return frozenset(nones), frozenset(others)
 
-    def _value_kind(self, node: ast.AST, nones: Collection[str], others: Collection[str]) -> int:
+    def _value_kind(
+        self, node: ast.AST, nones: Collection[str], others: Collection[str], *, blank: bool = False, answered: bool = False
+    ) -> int:
         """What a stored value may be, given the variables already known to
         hold ``None`` (``nones``) or something else that is no whole number
         (``others``): ``_NUMBER``, ``_MAYBE_NONE`` or ``_NO_NUMBER``.
@@ -7269,10 +7613,17 @@ class StaticBuilder:
         them, and the sandbox's ``math`` members and ``random.randint`` /
         ``randrange``. Anything else is no whole number: a string, a list, a
         dict, an item's own name, a sandbox name no code assigns (a function),
-        any other call, subscript or attribute."""
+        any other call, subscript or attribute.
+
+        ``blank`` counts every scalar answer as possibly ``None`` too (a
+        Question may be submitted blank, a Comment is never answered), which a store of the value
+        into another item's answer needs (``_note_pre_store``, #2562). The
+        variable judgement for a block's reads leaves it off: the copying
+        block's own reads model the blank (``_CodeReads._read_none_vars``);
+        another block's read of such a variable is #2772."""
 
         def kind(part: ast.AST) -> int:
-            return self._value_kind(part, nones, others)
+            return self._value_kind(part, nones, others, blank=blank, answered=answered)
 
         if isinstance(node, ast.Constant):
             if node.value is None:
@@ -7297,7 +7648,7 @@ class StaticBuilder:
         if isinstance(node, ast.NamedExpr):
             return kind(node.value)
         if isinstance(node, (ast.Attribute, ast.Subscript)):
-            return self._answer_kind(node)
+            return self._answer_kind(node, blank=blank, answered=answered)
         if isinstance(node, ast.Call) and not node.keywords:
             func = node.func
             if isinstance(func, ast.Name) and func.id not in self._assigned_names():
@@ -7316,10 +7667,11 @@ class StaticBuilder:
                 return _NUMBER
         return _NO_NUMBER
 
-    def _answer_kind(self, node: ast.Attribute | ast.Subscript) -> int:
+    def _answer_kind(self, node: ast.Attribute | ast.Subscript, *, blank: bool = False, answered: bool = False) -> int:
         """``_value_kind`` of an attribute or subscript read: a number, or
         ``None``, only for an answer the model holds as one, that no code
-        leaves unverified (``_unverified_answers``)."""
+        leaves unverified (``_unverified_answers``); with ``blank``, every
+        scalar answer may be ``None`` too."""
         owner = outcome_ref_name(node)
         if owner is not None:
             # A scalar answer; a Textarea's is text, a matrix's, a
@@ -7328,7 +7680,12 @@ class StaticBuilder:
                 return _NO_NUMBER
             details = self.item_details.get(owner, {})
             skippable = details.get("preconditions") or self._is_scoped(owner) or owner in self._code_written_items()
-            return _MAYBE_NONE if skippable else _NUMBER
+            # To a store (``blank``) every scalar answer may be ``None``: a
+            # Question submitted blank, a Comment's never answered. With
+            # ``answered`` none is (``_answer_derived_nones``).
+            if answered:
+                return _NUMBER
+            return _MAYBE_NONE if skippable or blank else _NUMBER
         if isinstance(node, ast.Attribute) and node.attr in _RANGE_ENDS:
             owner = outcome_ref_name(node.value)
             if owner is None and (found := self._answer_read(node)) is not None:
@@ -7886,15 +8243,14 @@ class StaticBuilder:
         as read there)`` when the walk reaches ``item_id``.
 
         SSA versions are numbered in the build's order (``_submission_versions``),
-        the walk's navigation order (``QMLTopology``) wherever it orders code
-        state differently from the file (#1989, ``_build``); a build with a
-        dependency cycle keeps file order, where an item a condition depends on
-        can come first even when it is written later. So a variable reads the last version of
+        the walk's (``QMLTopology``, #1989, ``_build``). So a variable reads the last version of
         the longest prefix of its versions whose writers (codeInit, or an item
         before ``item_id`` in navigation order; never its own codeBlock) all
         run first, in the same order as they run on the walk. A variable whose earlier writers are not such a prefix
-        (some run after ``item_id``, a later one before it) has no version
-        that is its value there, and reads a fresh unconstrained Int: wider,
+        (some run after ``item_id``, a later one before it; only a build
+        lowered out of the walk's order, which the guard refuses, leaves one)
+        has no version that is its value there, and reads a fresh
+        unconstrained Int: wider,
         never a wrong constant. Before the build is complete the snapshot is
         all there is."""
         versions = dict(self._submission_versions[item_id])
@@ -7954,9 +8310,8 @@ class StaticBuilder:
         return answers
 
     def _navigation_index(self) -> dict[str, int]:
-        """Each item's position in the walk's navigation order (the stable
-        topological order ``QMLTopology`` gives ``FlowProcessor``), computed
-        once from the complete dependency graph."""
+        """Each item's position in the walk's navigation order (the asking
+        order ``QMLTopology`` gives ``FlowProcessor`` and the build lowers in)."""
         if self._navigation_positions is None:
             order = self.topology.get_topological_order()
             self._navigation_positions = {item: index for index, item in enumerate(order)}
@@ -7964,17 +8319,14 @@ class StaticBuilder:
 
     @property
     def topology(self):
-        """The questionnaire's ``QMLTopology`` over this builder's dependency
-        graph, built once (``QMLEngine`` reads this one, so Kahn's order and
-        its cycle warnings are computed a single time). Only after the build:
-        the graph is complete then."""
-        if not self._built:
-            raise RuntimeError("the topology is read only after the StaticBuilder build completes")
+        """The questionnaire's ``QMLTopology``: the asking order computed from
+        the text alone, built once (``QMLEngine`` reads this one). It needs no
+        build, so the build lowers in it from the start."""
         if self._topology is None:
             # Local import: ``askalot_qml.core`` imports the engine, which imports this module.
             from askalot_qml.core.qml_topology import QMLTopology
 
-            self._topology = QMLTopology(self.state, self)
+            self._topology = QMLTopology(self.state)
         return self._topology
 
     def _blank_acceptance(self, item_id: str) -> BoolRef | None:
@@ -8401,6 +8753,77 @@ class StaticBuilder:
                 names.append(outcome_ref_name(node))
         return names
 
+    def _gate_may_reopen(self, item_id: str) -> bool:
+        """Whether the walk may skip ``item_id`` at its place and ask it after
+        a codeBlock store opens its gate (#2806): ``_reopenable_items``."""
+        return item_id in self._reopenable_items()
+
+    def _reopenable_items(self) -> frozenset[str]:
+        """The items whose gate (preconditions, and a Roster member's
+        ``iterateOver``) reads an answer or a variable some code writes, or
+        an answer of another such item, to a fixed point (#2806). Wider than
+        the walk's ``_re_askable``, which needs an order no build has when the
+        first block is read: a write before the item's place counts too, and
+        so does every variable any code binds (a ``match`` capture included,
+        ``_all_bound_code_names``); a store into or ``del`` of a subscript or
+        attribute, or a method call, changes the answer of the item it is
+        made on (``del s.outcome[0]``, ``s.outcome.reverse()``), and made on
+        anything but an item (``answers[0] = 1``, ``answers.sort()`` on an
+        alias of a list answer) may change every answer, as for
+        ``_may_store_through_an_alias``. So too inside a function or lambda
+        codeInit defines: a codeBlock may call it on an answer
+        (``flip(s.outcome)``). Computed once."""
+        if self._reopenable is None:
+            written = set(self._code_written_items()) | set(self._assigned_names())
+            init = self._parsed(self.state.get_code_init() or "", "exec")
+            scopes: list[ast.AST] = [
+                node
+                for node in (ast.walk(init) if init is not None else ())
+                if isinstance(node, (ast.FunctionDef, ast.Lambda))
+            ]
+            for code in [item.get("codeBlock") or "" for item in self.state.get_all_items()]:
+                tree = self._parsed(code, "exec")
+                if tree is not None:
+                    scopes.append(tree)
+            for scope in scopes:
+                for node in ast.walk(scope):
+                    if isinstance(node, (ast.Subscript, ast.Attribute)) and not isinstance(node.ctx, ast.Load):
+                        base = _store_base(node)
+                    elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                        base = _store_base(node.func.value)
+                    else:
+                        continue
+                    if isinstance(base, ast.Name) and base.id in self.item_details:
+                        written.add(base.id)
+                    else:
+                        written |= set(self.item_details)
+            gates: dict[str, set[str]] = {}
+            for item in self.state.get_all_items():
+                item_id = item.get("id")
+                if item_id not in self.item_details:
+                    continue
+                sources = list(self._gate_predicates(item_id))
+                block = self.state.get_block(item["_roster_block_id"]) if item.get("_roster_block_id") else None
+                if block is not None and isinstance(block.get("iterateOver"), str):
+                    sources.append(block["iterateOver"])
+                reads: set[str] = set()
+                for source in sources:
+                    tree = self._parsed(source, "eval")
+                    if tree is not None:
+                        reads |= name_reads(tree) | outcome_reads(tree)
+                if reads:
+                    gates[item_id] = reads
+            reopen: set[str] = set()
+            changed = True
+            while changed:
+                changed = False
+                for item_id, reads in gates.items():
+                    if item_id not in reopen and reads & (written | reopen):
+                        reopen.add(item_id)
+                        changed = True
+            self._reopenable = frozenset(reopen)
+        return self._reopenable
+
     def _code_written_items(self) -> set[str]:
         """Items whose outcome codeInit or a codeBlock stores to (any ``X.outcome``
         target: ``=``, ``+=``, a tuple or ``for`` target, or one answer of it,
@@ -8428,277 +8851,25 @@ class StaticBuilder:
         """Get all Z3 constraints."""
         return self.constraints
 
-    def _resolve_item_dependencies(self, node: str, visited: set[str]) -> set[str]:
-        """Get all item dependencies, following variable paths transitively.
-
-        Walks the dependency graph, following var: nodes to find the ultimate
-        item dependencies. For example:
-        - q2 → var:score → q1 resolves to q2 → q1
-
-        Args:
-            node: Starting node (item_id or "var:variable_name")
-            visited: Set of already visited nodes (to prevent infinite loops)
-
-        Returns:
-            Set of item IDs that this node ultimately depends on
-        """
-        if node in visited:
-            return set()
-        visited.add(node)
-
-        item_deps = set()
-        for dep in self.dependency_graph.get(node, set()):
-            if dep.startswith("var:"):
-                # Follow var: edges with a SHARED visited set (not a per-branch
-                # copy). The top-level return is the union of reachable items:
-                # once a var node is explored, its full contribution is unioned
-                # up to the root caller, so a later branch re-reaching it adds
-                # nothing new. Sharing the set turns the walk from O(depth^2)
-                # copies into a single O(V+E) DFS while returning the same set.
-                item_deps.update(self._resolve_item_dependencies(dep, visited))
-            else:
-                # Direct item dependency
-                item_deps.add(dep)
-        return item_deps
-
-    def get_item_dependencies(self) -> dict[str, set[str]]:
-        """Get item-to-item dependencies (resolved through variables).
-
-        Returns a dictionary mapping each item to the set of items it depends on,
-        with transitive dependencies through variables resolved.
-
-        For example, if:
-        - q1 has codeBlock: score = q1.outcome
-        - q2 has precondition: score > 5
-
-        Then get_item_dependencies() returns {'q2': {'q1'}, ...} because q2
-        depends on q1 transitively through var:score.
-
-        Includes Textarea items (no Z3 var) when they carry dependency_graph
-        entries — e.g. a Textarea inner roster item inheriting iterateOver
-        deps from its Roster. Topology needs these entries to compute
-        a correct evaluation order even when the item itself isn't constrained.
-        """
-        item_ids = self._dependency_item_ids()
-        result = self._dependency_order_resolution(item_ids)
-        accumulators = self._accumulators_of(result)
-        if not accumulators:
-            return result
-        return self._file_order_dependencies(item_ids, accumulators)
-
-    def _dependency_item_ids(self) -> set[str]:
-        """Union of items with Z3 vars and items registered in dependency_graph
-        (the latter covers Textarea items that get deps via roster inheritance
-        or precondition/codeBlock references), without the ``var:`` nodes."""
-        item_ids = set(self.item_vars.keys()) | set(self.dependency_graph.keys())
-        return {i for i in item_ids if not i.startswith("var:")}
-
-    def _dependency_order_resolution(self, item_ids: set[str]) -> dict[str, set[str]]:
-        """Every item's dependencies with each variable read through all its writers."""
-        result = {}
-        for item_id in item_ids:
-            deps = self._resolve_item_dependencies(item_id, set())
-            # An item cannot depend on itself. Direct self-references in
-            # preconditions/postconditions are already filtered, but indirect
-            # paths through variables can create false self-dependencies
-            # (e.g., postcondition reads var:x, codeBlock writes var:x with
-            # self.outcome → transitive self-dep). This is a false positive
-            # because the runtime lifecycle is: precondition → outcome →
-            # postcondition → codeBlock. A postcondition CAN reference any
-            # variable, but it sees the prior value — the current item's
-            # codeBlock hasn't run yet, so it cannot affect the postcondition.
-            deps.discard(item_id)
-            result[item_id] = deps
-        return result
-
-    def _file_positions(self) -> dict[str, int]:
-        """Each item's index in file order (the order ``QMLTopology`` breaks ties by)."""
-        return {item["id"]: index for index, item in enumerate(self.state.get_all_items()) if item.get("id")}
-
     def _variable_readers(self, var_name: str) -> set[str]:
-        """Items whose own or block conditions (or Roster ``iterateOver``) read ``var_name``."""
-        node = f"var:{var_name}"
-        return {
-            node_id
-            for node_id, deps in self.dependency_graph.items()
-            if not node_id.startswith("var:") and node in deps
-        }
+        """Items whose own or block conditions (or Roster ``iterateOver``)
+        read ``var_name``, by the text census the order is computed from."""
+        return self.topology.asking.census.readers(var_name)
 
     def _variable_item_writers(self, var_name: str) -> list[str]:
-        """Items whose codeBlock assigns ``var_name`` (codeInit excluded), each once."""
-        writers: list[str] = []
-        for context, _ in self._variable_writers.get(var_name, []):
-            if self._item_code(context) and context not in writers:
-                writers.append(context)
-        return writers
-
-    def _accumulators_of(self, resolved: dict[str, set[str]]) -> set[str]:
-        """Variables read in a circle under dependency order: accumulators (#1891, D91).
-
-        A variable is one when an item that both reads it in a condition (its
-        own or its block's) and writes it in its codeBlock lies on a common
-        dependency cycle of ``resolved`` (one strongly connected component)
-        with an item writing it LATER in file order, the founding article's
-        block counter being the canonical case: every item's codeBlock
-        increments ``negative_count`` and the block precondition reads it, so
-        every item would wait for every other. Only there is "before"
-        ambiguous, and D91 settles it with file order: a reader sees the
-        writers that precede it in the file. A variable read only after its
-        writers, or read before a later writer with no cycle (the walk then
-        asks the writer first), is not one and keeps dependency order, so a
-        questionnaire without a cycle resolves through every writer; nor
-        is a variable only read by items that do not write it, so two items
-        each gated on what the other writes stay a ``dependency_cycle``.
-        """
-        if not self._variable_writers:
-            return set()
-        component = self._strongly_connected_components(resolved)
-        position = self._file_positions()
-        accumulators: set[str] = set()
-        for var_name in self._variable_writers:
-            writers = self._variable_item_writers(var_name)
-            # Only an item that reads AND writes it makes a variable an
-            # accumulator: two items each reading what only the other writes
-            # (``pa`` / ``pb``) is a real cycle and stays one.
-            for reader in self._variable_readers(var_name) & set(writers):
-                here = position.get(reader)
-                if here is None or reader not in component:
-                    continue
-                if any(
-                    position.get(writer, -1) > here and component.get(writer) == component.get(reader)
-                    for writer in writers
-                ):
-                    accumulators.add(var_name)
-                    break
-        return accumulators
-
-    @staticmethod
-    def _strongly_connected_components(graph: dict[str, set[str]]) -> dict[str, int]:
-        """Tarjan's algorithm, iterative: each node's component number.
-
-        Only nodes that belong to a component of two or more get a number, so
-        a node missing from the result sits on no cycle."""
-        index: dict[str, int] = {}
-        low: dict[str, int] = {}
-        on_stack: set[str] = set()
-        stack: list[str] = []
-        component: dict[str, int] = {}
-        counter = 0
-        for root in sorted(graph):
-            if root in index:
-                continue
-            work = [(root, iter(sorted(graph.get(root, ()))))]
-            index[root] = low[root] = counter
-            counter += 1
-            stack.append(root)
-            on_stack.add(root)
-            while work:
-                node, successors = work[-1]
-                advanced = False
-                for nxt in successors:
-                    if nxt not in graph:
-                        continue
-                    if nxt not in index:
-                        index[nxt] = low[nxt] = counter
-                        counter += 1
-                        stack.append(nxt)
-                        on_stack.add(nxt)
-                        work.append((nxt, iter(sorted(graph.get(nxt, ())))))
-                        advanced = True
-                        break
-                    if nxt in on_stack:
-                        low[node] = min(low[node], index[nxt])
-                if advanced:
-                    continue
-                work.pop()
-                if work:
-                    parent = work[-1][0]
-                    low[parent] = min(low[parent], low[node])
-                if low[node] == index[node]:
-                    members = []
-                    while True:
-                        member = stack.pop()
-                        on_stack.discard(member)
-                        members.append(member)
-                        if member == node:
-                            break
-                    if len(members) > 1:
-                        number = len(set(component.values()))
-                        for member in members:
-                            component[member] = number
-        return component
-
-    def _file_order_dependencies(self, item_ids: set[str], accumulators: set[str]) -> dict[str, set[str]]:
-        """Item dependencies when ``accumulators`` are read in file order (D91).
-
-        A reader of an accumulator depends only on its writers before the
-        reader in file order (codeInit always runs first); a writer's own
-        reads resolve at the writer's position; every other variable resolves
-        through all its writers, as ``_resolve_item_dependencies`` does.
-
-        Each item writer of an accumulator also waits for every earlier item
-        that reads or writes it (an ordering edge), so the walk's topological
-        order keeps file order among them even where another dependency would
-        let Kahn's order ask a later writer first: a reader then never sees a
-        later writer's update at runtime, and its versions in Z3 are the file
-        order prefix ``_runtime_versions`` reads. A reader that needs a later
-        writer's ANSWER as well closes a real cycle and stays refused.
-        """
-        position = self._file_positions()
-        result: dict[str, set[str]] = {}
-        for item_id in item_ids:
-            here = position.get(item_id, len(position))
-            found: set[str] = set()
-            seen: set[tuple[str, int]] = set()
-            stack = [(dep, here) for dep in self.dependency_graph.get(item_id, ())]
-            while stack:
-                dep, bound = stack.pop()
-                if (dep, bound) in seen:
-                    continue
-                seen.add((dep, bound))
-                if not dep.startswith("var:"):
-                    found.add(dep)
-                    continue
-                var_name = dep[len("var:"):]
-                ordered = var_name in accumulators
-                for context, value_deps in self._variable_writers.get(var_name, []):
-                    at = -1
-                    if context != "__init__":
-                        at = position.get(context, len(position))
-                        if ordered and at >= bound:
-                            continue
-                        if self._item_code(context):
-                            found.add(context)
-                    stack.extend((value_dep, at) for value_dep in value_deps)
-            found.discard(item_id)
-            result[item_id] = found
-
-        for var_name in sorted(accumulators):
-            participants = self._variable_readers(var_name) | set(self._variable_item_writers(var_name))
-            for writer in self._variable_item_writers(var_name):
-                at = position.get(writer, len(position))
-                result.setdefault(writer, set()).update(
-                    other for other in participants if position.get(other, len(position)) < at
-                )
-        return result
+        """Items whose codeBlock may bind ``var_name`` (codeInit excluded), by
+        the text census the order is computed from."""
+        return self.topology.asking.census.item_binders(var_name)
 
     def accumulator_variables(self) -> set[str]:
-        """Variables read in file order (``_accumulators_of``), for the
-        reachability model; only after the build, when the graph is complete."""
-        if not self._built:
-            raise RuntimeError("accumulators are read only after the StaticBuilder build completes")
-        if self._accumulators is None:
-            self._accumulators = self._accumulators_of(
-                self._dependency_order_resolution(self._dependency_item_ids())
-            )
-        return self._accumulators
+        """Variables read in file order (D91, #1891): the asking order's, so
+        the model and the walk agree on who takes part."""
+        return set(self.topology.accumulators)
 
     def get_dependency_graph(self) -> dict[str, set[str]]:
-        """Get full dependency graph including variable nodes.
-
-        Returns the raw dependency graph with both item nodes and var: nodes.
-        Useful for debugging and visualization.
-        """
+        """What the lowering read, with item nodes and ``var:`` nodes (see
+        ``dependency_graph``). Nothing orders by it: the asking order is the
+        text census's (``topology``)."""
         return {k: v.copy() for k, v in self.dependency_graph.items()}
 
     def get_all_z3_vars(self) -> dict[str, ExprRef]:
@@ -8831,8 +9002,9 @@ class StaticBuilder:
         bases hold, computed once after the build: each version's value is
         lowered over what the build had written before it, which is the
         walk's state only where the walk runs the writers in the build's
-        order. So none on a dependency cycle (the build keeps file order
-        there, #1979, and the walk may ask a writer earlier), and none whose
+        order. So none on a dependency cycle (#1979: the order breaks one of
+        its edges, so a member may read an item the walk asks later; kept
+        conservative), and none whose
         value reads an accumulator (#1891: the walk keeps only its
         participants in file order, so a writer taking no part in it may run
         on either side of the version it read). A version left out is free,
@@ -8868,8 +9040,8 @@ class StaticBuilder:
         from item 4, and ``negative_count < 0`` is NEVER everywhere.
 
         A precondition reads an accumulator at the file-order prefix its item
-        sees (``_runtime_versions``; ``_file_order_dependencies`` keeps the
-        walk in that order). Version ``x@j`` written by item ``W`` is
+        sees (``_runtime_versions``; the asking order keeps its participants
+        in file order, ``asking_order.file_order_dependencies``). Version ``x@j`` written by item ``W`` is
         ``If(ran@W, value, x@before)``, ``x@before`` being the version at
         ``W``'s submission: a skipped item's codeBlock does not run, so
         ``ran@W`` is a free Bool for an item with any effective precondition
@@ -8879,7 +9051,11 @@ class StaticBuilder:
         codeBlock runs per iteration or per draw) and that no codeBlock the
         build leaves unlowered assigns or that a codeBlock deletes
         (``_unmodelled_writers``, a ``del``): any other keeps its free versions, wider,
-        never a false NEVER. A value that reads ANOTHER accumulator its writer
+        never a false NEVER. Nor for one a Textarea writer of which the walk may
+        skip at its place and ask later (``_re_askable``): no Textarea gate is
+        lowered, so nothing in the model says when it runs, and its write may
+        come after a later writer's, which the file-order chain does not hold.
+        A value that reads ANOTHER accumulator its writer
         takes no part in is left free too: the codeBlock read that accumulator
         at its file-order version, but nothing keeps the walk in file order
         between that writer and the other accumulator's writers, so the version
@@ -8896,8 +9072,14 @@ class StaticBuilder:
         }
         constraints: list[BoolRef] = []
         for var_name in sorted(accumulators):
-            if self._unmodelled_writers(var_name) or not all(
-                self._plain_writer(writer) for writer in self._variable_item_writers(var_name)
+            writers = self._variable_item_writers(var_name)
+            if (
+                self._unmodelled_writers(var_name)
+                or not all(self._plain_writer(writer) for writer in writers)
+                or any(
+                    self.item_details[writer]["control"] == "Textarea" and self._re_askable(writer)
+                    for writer in writers
+                )
             ):
                 continue
             for name, version, context, value, deps in self._assignment_values:
@@ -8934,7 +9116,7 @@ class StaticBuilder:
         codeBlock deleting it (``del x`` unbinds it, so a later read raises,
         while the model keeps the previous version). The model cannot see such
         a change, so an accumulator it touches is left open, never bounded."""
-        modelled = set(self._variable_item_writers(var_name))
+        modelled = {context for context, _ in self._variable_writers.get(var_name, ()) if self._item_code(context)}
         unseen: list[str] = []
         for item in self.state.get_all_items():
             item_id, code = item.get("id"), item.get("codeBlock")
@@ -9683,7 +9865,7 @@ class StaticBuilder:
                     lines.append(f"    v{v} at {ctx}")
 
         lines.append(f"\n📦 Item Variables ({len(self.item_vars)} items):")
-        resolved_deps = self.get_item_dependencies()
+        resolved_deps = self.topology.dependencies
         for item_id in sorted(self.item_vars.keys()):
             deps = resolved_deps.get(item_id, set())
             if deps:

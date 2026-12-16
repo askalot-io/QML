@@ -6,7 +6,7 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
 - `version` is valid three-part semver
 - `QML_SCHEMA_VERSION` is read from (never hardcoded apart from) the schema
   file — the single-source-of-truth / no-drift guarantee
-- the current contract version is 2.9.0 (the 2.0.0 breaking collapse of block
+- the current contract version is 2.9.2 (the 2.0.0 breaking collapse of block
   kinds to Group + Roster, the 2.1.0 backward-compatible addition of the optional
   Roster `subjectFrom` key, the 2.1.1 PATCH tightening that closes the
   Item and Condition objects with `unevaluatedProperties: false`, the 2.2.0
@@ -16,8 +16,10 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
   of `Input`, and the 2.6.1–2.6.4 PATCH tightenings: identifier item ids,
   whole-number arithmetic, whole-number Range defaults, in-domain defaults,
   the 2.7.0 backward-compatible optional `invented` postcondition marker, and
-  the 2.8.0 backward-compatible optional Item `scale`, and the 2.9.0
-  structural form of that declaration)
+  the 2.8.0 backward-compatible optional Item `scale`, the 2.9.0
+  structural form of that declaration, the 2.9.1 PATCH refusal of a
+  condition that can change an answer, and the 2.9.2 PATCH asking order
+  computed from the text alone)
 - the schema version is independent of the askalot_qml package version
 - `$defs.Input` is closed (2.6.0): a misspelt or retired key is refused, while
   the keys stored documents carry (Textarea `minLength`, Switch `left` /
@@ -89,7 +91,7 @@ class TestSchemaVersionContract:
         # sourced from the schema and cannot drift from a hardcoded copy.
         assert QML_SCHEMA_VERSION == self._schema()["version"]
 
-    def test_current_contract_version_is_2_9_0(self):
+    def test_current_contract_version_is_2_9_2(self):
         # 2.0.0 was the first breaking (MAJOR) change: block kinds collapse to
         # Group + Roster (Sequence/Sample removed, is_random dropped, kind made
         # optional). 2.1.0 is a backward-compatible (MINOR) addition: the
@@ -175,7 +177,28 @@ class TestSchemaVersionContract:
         # the lowered `optOut` flag, and no library template or bundled asset
         # declares a scale. `Item` is closed, so an old-shape `scale` is
         # refused by the schema itself and needs no leftover guard.
-        assert QML_SCHEMA_VERSION == "2.9.0"
+        # 2.9.1 refuses a condition or iterateOver that can change an answer
+        # (#2779, ``impure_construct``: a method called on anything but a
+        # sandbox module, an attribute outside an item's data, a store into an
+        # attribute or subscript, a walrus); conditions are pure (owner
+        # decision 2026-12-15). PATCH: checked 2026-12-15, the conditions and
+        # iterateOvers of 3,413 QML versions on dev, 1 on eu1 and 2,594
+        # library templates and test fixtures read only `outcome`, `low`,
+        # `high` and `rows` and call no method on a value.
+        # 2.9.2 asks the items in the order computed from the text alone
+        # (`core/asking_order.py`), which the validator lowers in too: a
+        # condition waits for a Textarea answer it reads, a Textarea's own
+        # gate orders it like any other, a condition waits for every
+        # codeBlock that may bind what it reads wherever it sits in the file,
+        # and a loop's own target read in its body makes no edge. PATCH, no
+        # `qmlVersion` gate (owner decision 2026-12-16): no document's syntax
+        # or meaning changes, and a survey already started keeps its stored
+        # order. Checked 2026-12-16 against the previous engine's order and
+        # verdicts: 836 library templates, 1,622 dev heads and 261 dev
+        # campaign-pinned versions; no verdict, cycle or accumulator moved,
+        # and one dev head (no pinned version) is asked in another order, by
+        # Textarea edges alone. eu1's stored versions were not compared.
+        assert QML_SCHEMA_VERSION == "2.9.2"
 
     def test_schema_version_decoupled_from_package_version(self):
         # Decoupled by policy: a code-only release moves the package version

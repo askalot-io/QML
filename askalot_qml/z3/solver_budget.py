@@ -73,6 +73,19 @@ class SolverBudget:
         #: caused. The solver and the formula are held so neither id can be
         #: reused by another object while it is a key here.
         self._gate_answers: dict[tuple[str, int, int], tuple[Solver, BoolRef, CheckSatResult]] = {}
+        #: Set by ``withhold``: the model itself cannot be stood behind, so
+        #: every check answers ``unknown`` unsolved and nothing is claimed.
+        self.withheld = False
+
+    def withhold(self) -> None:
+        """Answer every later check ``unknown`` without solving it.
+
+        The builder calls it when its model was lowered in an order its own
+        walk does not follow (#2829): the versions a read sees are then not
+        the walk's, so any verdict, error or proof, could be wrong. Each check
+        is still recorded as undecided, so the finding says what was withheld.
+        """
+        self.withheld = True
 
     def end_by(self, deadline: float) -> None:
         """Bring the whole-analysis deadline forward to ``deadline`` (``time.monotonic``).
@@ -114,6 +127,9 @@ class SolverBudget:
         ask of the same gate gets the remembered answer without solving; an
         ``unknown`` is recorded against the asking item each time.
         """
+        if self.withheld:
+            self._record(item_id, what)
+            return unknown
         key = (scope, id(solver), gate.get_id())
         if key in self._gate_answers:
             result = self._gate_answers[key][2]
@@ -132,6 +148,9 @@ class SolverBudget:
 
     def _check(self, solver: Solver, *, item_id: str | None, what: str) -> tuple[CheckSatResult, bool]:
         """``(result, by_deadline)``: ``by_deadline`` when the whole-analysis deadline, not Z3, left it undecided."""
+        if self.withheld:
+            self._record(item_id, what)
+            return unknown, False
         remaining_ms = int((self._started_deadline() - time.monotonic()) * 1000)
         if remaining_ms <= 0:
             self.cut_short = True

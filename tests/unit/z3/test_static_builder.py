@@ -445,7 +445,7 @@ class TestStaticBuilderDependencyDiscovery(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         self.assertIn("q1", deps.get("q2", set()))
 
     def test_independent_items_no_dependencies(self):
@@ -453,7 +453,7 @@ class TestStaticBuilderDependencyDiscovery(unittest.TestCase):
         state = create_questionnaire([{"id": "q1"}, {"id": "q2"}, {"id": "q3"}])
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         self.assertEqual(len(deps.get("q1", set())), 0)
         self.assertEqual(len(deps.get("q2", set())), 0)
         self.assertEqual(len(deps.get("q3", set())), 0)
@@ -472,7 +472,7 @@ class TestStaticBuilderDependencyDiscovery(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         q3_deps = deps.get("q3", set())
         self.assertIn("q1", q3_deps)
         self.assertIn("q2", q3_deps)
@@ -494,7 +494,7 @@ class TestStaticBuilderDependencyDiscovery(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         q3_deps = deps.get("q3", set())
         self.assertIn("q1", q3_deps)
         self.assertIn("q2", q3_deps)
@@ -650,7 +650,7 @@ class TestStaticBuilderASTToZ3(unittest.TestCase):
         # item_vars should contain q1
         self.assertIn("q1", builder.item_vars)
         # q2 should depend on q1
-        self.assertIn("q1", builder.get_item_dependencies().get("q2", set()))
+        self.assertIn("q1", builder.topology.dependencies.get("q2", set()))
 
 
 @pytest.mark.unit
@@ -865,7 +865,7 @@ class TestStaticBuilderTransitiveResolution(unittest.TestCase):
             ]
         )
         builder = StaticBuilder(state)
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         self.assertIn("q1", deps["q2"])
 
@@ -881,7 +881,7 @@ class TestStaticBuilderTransitiveResolution(unittest.TestCase):
             code_init="risk_level = 0",
         )
         builder = StaticBuilder(state)
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         # q_result should depend on all items that modify risk_level
         self.assertIn("q_age", deps["q_result"])
@@ -898,7 +898,7 @@ class TestStaticBuilderTransitiveResolution(unittest.TestCase):
             ]
         )
         builder = StaticBuilder(state)
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         # q3 depends on q1 through the chain: q3 → var:total → var:score → q1
         self.assertIn("q1", deps["q3"])
@@ -914,7 +914,7 @@ class TestStaticBuilderTransitiveResolution(unittest.TestCase):
             ]
         )
         builder = StaticBuilder(state)
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         # q2 depends on q1 through var:total
         self.assertIn("q1", deps["q2"])
@@ -949,8 +949,8 @@ class TestStaticBuilderDependencyGraphEdgeCases(unittest.TestCase):
         self.assertIn("q1", builder.dependency_graph)
         self.assertNotIn("var:undefined_var", builder.dependency_graph.get("q1", set()))
 
-    def test_get_item_dependencies_returns_items_only(self):
-        """Test that get_item_dependencies() returns item IDs, not var: nodes."""
+    def test_the_topology_dependencies_are_items_only(self):
+        """The topology's dependencies name item IDs, never var: nodes."""
         state = create_questionnaire(
             [
                 {"id": "q1", "codeBlock": "score = q1.outcome"},
@@ -958,7 +958,7 @@ class TestStaticBuilderDependencyGraphEdgeCases(unittest.TestCase):
             ]
         )
         builder = StaticBuilder(state)
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         # All dependencies should be item IDs, not var: nodes
         for _item_id, item_deps in deps.items():
@@ -988,7 +988,7 @@ class TestStaticBuilderDependencyGraphEdgeCases(unittest.TestCase):
             code_init="counter = 0",
         )
         builder = StaticBuilder(state)
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         # q3 should depend on both q1 and q2 transitively through var:counter
         self.assertIn("q1", deps["q3"])
@@ -1023,7 +1023,7 @@ class TestStaticBuilderRegressions(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         # q3 depends on q1 transitively through var:score
         self.assertIn(
             "q1",
@@ -1042,7 +1042,7 @@ class TestStaticBuilderRegressions(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         # q_total depends on q1 and q2
         self.assertIn(
             "q1",
@@ -1125,7 +1125,7 @@ class TestStaticBuilderRegressions(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         # q3 should depend on both q1 and q2 through var:total
         self.assertIn(
             "q1",
@@ -1145,7 +1145,7 @@ class TestStaticBuilderRegressions(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         # q_score should depend on q1
         self.assertIn(
             "q1",
@@ -1173,7 +1173,7 @@ class TestStaticBuilderRegressions(unittest.TestCase):
         )
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         # q3 should depend on q1 transitively (score depends on q1 via the if-condition)
         self.assertIn(
             "q1",
@@ -1434,7 +1434,7 @@ class TestPresentPrimitiveBehavior(unittest.TestCase):
             ]
         )
         engine = QMLEngine(state)
-        builder = engine.topology.static_builder
+        builder = engine.static_builder
         builder.mark_conditionally_present("q_sampled", 0)
         validator = PathBasedValidator(builder, engine.topology)
         result = validator.validate()
@@ -3098,14 +3098,24 @@ class TestCodeStateFollowsNavigationOrder(unittest.TestCase):
 
         self.assertEqual(_invariant(builder, "r"), "CONSTRAINING")
 
-    def test_the_rebuild_reproduces_its_own_order(self):
-        """The second build's topology is the order it was built in (the fixed
-        point ``_build`` relies on): t's write precedes q's read in the SSA history."""
-        builder = _later_writer_asked_first("flag = x")
+    def test_the_build_is_lowered_once_in_the_walks_order(self):
+        """The order comes from the text before anything is lowered, so one
+        build in it suffices: t's write precedes q's read in the SSA history,
+        and with no unverified answer and no later read nothing is rebuilt."""
+        calls = []
+        original = StaticBuilder._build_internal
 
+        def counted(builder, order):
+            calls.append(list(order))
+            return original(builder, order)
+
+        with unittest.mock.patch.object(StaticBuilder, "_build_internal", counted):
+            builder = _later_writer_asked_first("flag = x")
+
+        self.assertEqual(calls, [["t", "q", "r"]])
         self.assertEqual([context for _, context in builder.version_history["x"]], ["__init__", "t"])
         self.assertEqual([context for _, context in builder.version_history["flag"]], ["__init__", "q"])
-        self.assertEqual(builder.topology.get_topological_order(), builder._navigation_build_order())
+        self.assertEqual(builder._lowered_order, builder.topology.get_topological_order())
 
     def test_the_blocks_are_lowered_in_navigation_order(self):
         """The order the build lowered in, not the order it would derive:
@@ -3124,11 +3134,12 @@ class TestCodeStateFollowsNavigationOrder(unittest.TestCase):
         self.assertEqual(builder.topology.get_topological_order(), ["q", "t", "r"])
         self.assertEqual(_invariant(builder, "r"), "INFEASIBLE")
 
-    def test_a_cycle_keeps_the_file_order_build(self):
+    def test_a_cycle_is_lowered_in_its_walks_order(self):
         """The #1989 shape plus two items gated on each other's answer: a real
-        cycle (#1979), so the topology is no order of the graph and the build
-        stays in file order, although the walk still asks t before q (the
-        questionnaire is refused as a `dependency_cycle` either way)."""
+        cycle (#1979), refused as a `dependency_cycle`. The build is lowered
+        in the walk's total order all the same (t before q), so the model
+        reads t's x as every walk does and nothing is withheld: r's check is
+        INFEASIBLE beside the cycle error, as on the acyclic shape."""
         builder = _later_writer_asked_first("flag = x")
         for item_id, other in (("a", "b"), ("b", "a")):
             builder.state.get_all_items().append(
@@ -3139,8 +3150,9 @@ class TestCodeStateFollowsNavigationOrder(unittest.TestCase):
 
         self.assertTrue(cyclic.topology.has_cycles)
         self.assertEqual(cyclic.topology.get_topological_order()[:2], ["t", "q"])
-        self.assertIsNone(cyclic._navigation_build_order())
-        self.assertEqual(_invariant(cyclic, "r"), "INFEASIBLE")
+        self.assertEqual(cyclic._lowered_order, cyclic.topology.get_topological_order())
+        self.assertFalse(cyclic.solver_budget.withheld)
+        self.assertEqual(_invariant(cyclic, "r"), _invariant(builder, "r"))
 
 
 def _radio_writer(code: str, post: str, *, gate: str | None = None) -> StaticBuilder:
@@ -3326,7 +3338,7 @@ class TestSkippedItemCodeBlocksAreLowered(unittest.TestCase):
     def test_the_reader_depends_on_the_textarea(self):
         builder = _textarea_writer("x = 1", "x == 1")
 
-        self.assertEqual(builder.get_item_dependencies()["r"], {"t"})
+        self.assertEqual(builder.topology.dependencies["r"], {"t"})
 
     def test_a_gated_textarea_may_not_run_its_codeblock(self):
         """Skipped by its gate, t runs nothing and x stays 0, so neither value
@@ -3709,7 +3721,7 @@ class TestRangePairModel(unittest.TestCase):
         self.assertEqual((status["q_span"], status["qg"]), ("NEVER", "NEVER"))
         self.assertEqual(status["q_later"], "CONDITIONAL")
         self.assertEqual(status["q_after_group"], "CONDITIONAL")
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         self.assertIn("q_span", deps["q_later"])
         self.assertIn("qg", deps["q_after_group"])
         self.assertIn("q_age", deps["q_span"])
@@ -5021,21 +5033,32 @@ class TestBlankAnswer(unittest.TestCase):
         """PR #1986 review: ``s`` and ``a`` write ``x`` in an order the walk
         reverses, so no SSA version is ``x``'s value at ``q`` and ``q`` reads a
         fresh Int. Its precondition and postcondition read the SAME one, so
-        ``x > 5`` then ``x < 3`` is INFEASIBLE, not CONSTRAINING."""
+        ``x > 5`` then ``x < 3`` cannot both hold. The build lowers in the
+        walk's order, so the reversal is forced through the lowering order;
+        the model's verdicts are then withheld (#2829), and the formulas are
+        read directly."""
         state = create_questionnaire(
             [
-                {"id": "a", "codeBlock": "x = 9", "precondition": [{"predicate": "q.outcome == 1"}],
-                 "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}},
+                {"id": "a", "codeBlock": "x = 9", "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}},
                 {"id": "q", "precondition": [{"predicate": "x > 5"}], "postcondition": [{"predicate": "x < 3"}],
                  "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}},
                 {"id": "s", "codeBlock": "x = 1", "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}},
             ],
             code_init="x = 0",
         )
-        builder = StaticBuilder(state)
+        with unittest.mock.patch.object(StaticBuilder, "_lowering_order", lambda self: ["s", "a", "q"]):
+            builder = StaticBuilder(state)
+
+        self.assertEqual(builder.topology.get_topological_order(), ["a", "s", "q"])
+        self.assertTrue(builder.solver_budget.withheld)
 
         self.assertIn("x", builder._runtime_versions("q")[1])
-        self.assertEqual(_invariant(builder, "q"), "INFEASIBLE")
+        details = builder.item_details["q"]
+        pre, _ = builder.compile_conditions_exactly("q", details["preconditions"], kind="precondition")
+        post, _ = builder.compile_conditions_exactly("q", details["postconditions"], kind="postcondition")
+        solver = Solver(ctx=builder.ctx)
+        solver.add(builder.get_domain_base(), pre, post)
+        self.assertEqual(solver.check(), unsat)
 
     def test_the_engine_reads_the_builders_one_topology(self):
         """The navigation order the builder judges against is the engine's:

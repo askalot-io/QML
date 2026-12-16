@@ -196,15 +196,8 @@ class _FakeRepo:
             return None
         return self._survey
 
-    def update_preview_run_state(
-        self, run_id, *, qml_state, current_block_id=None, current_item_id=None, status=None
-    ):
-        self._survey.qml_state = qml_state
-        self._survey.current_block_id = current_block_id
-        self._survey.current_item_id = current_item_id
-        if status is not None:
-            self._survey.status = status
-        return True
+    def save_preview_walk(self, run):
+        """The walk and the stored run are one object here; nothing to copy."""
 
     def head_content_within(self, document_id, *, max_bytes):
         """The real one-read probe: id, number and size always, body only when it fits.

@@ -466,6 +466,22 @@ def create_flow_blueprint(
         message = gettext(locale, "Something went wrong on our side. Please try again in a moment.")
         return jsonify({"error": "flow_failed", "message": message}), 500
 
+    def _conflict():
+        """The 409 of a step whose write lost a race (``_conflict_walk_response``).
+
+        A preview run goes with its questionnaire (the foreign key cascades), so
+        a questionnaire deleted under a step is one way the write finds its row
+        gone. ``_locale`` then has no questionnaire to read the language from,
+        and the browser's language decides, as in ``_failed``.
+        """
+        try:
+            locale = _locale()
+        except LookupError:
+            locale = respondent_locale(
+                repository, survey=None, accept_language=request.headers.get("Accept-Language")
+            )
+        return _conflict_walk_response(locale)
+
     def _http_error(error: HTTPException):
         """An HTTP error with its own status and headers but never its description.
 
@@ -626,7 +642,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("current_item", e)
 
@@ -712,7 +728,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("evaluate_item", e)
 
@@ -763,7 +779,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("choose_language", e)
 
@@ -800,7 +816,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("previous_item", e)
 
@@ -857,7 +873,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("stepper", e)
 
@@ -900,7 +916,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("navigation_path", e)
 
@@ -964,7 +980,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("navigate_to_item", e)
 
@@ -1082,7 +1098,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("reset", e)
 
@@ -1135,7 +1151,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("finish", e)
 
@@ -1208,7 +1224,7 @@ def create_flow_blueprint(
         except OrganizationSealedError:
             return _sealed_walk_response(_locale())
         except SurveyStateConflictError:
-            return _conflict_walk_response(_locale())
+            return _conflict()
         except Exception as e:
             return _failed("resume", e)
 

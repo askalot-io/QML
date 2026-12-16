@@ -1,0 +1,19 @@
+issue: 2792
+title: A Roster item's unsatisfiable check counts as no valid completion
+violation: "a walk completed, but the validator says the questionnaire has no valid completion"
+answers: {x: [0, 1], q: [1, 2], z: [1]}
+doc:
+  title: known 2792
+  blocks:
+    - {id: b1, kind: Group, title: B}
+    - {id: r1, kind: Roster, title: R, iterateOver: x.outcome, labels: {1: one, 2: two}}
+    - {id: b2, kind: Group, title: E}
+  items:
+    - {id: x, blockId: b1, kind: Question, title: x, input: {control: Checkbox, labels: {1: one, 2: two}}}
+    - id: q
+      blockId: r1
+      kind: Question
+      title: q
+      input: {control: Radio, labels: {1: one, 2: two}}
+      postcondition: [{predicate: "q.outcome == 0", hint: h}]
+    - {id: z, blockId: b2, kind: Question, title: z, input: {control: Radio, labels: {1: one, 2: two}}, precondition: [{predicate: "x.outcome == 0"}]}

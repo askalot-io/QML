@@ -179,25 +179,25 @@ def _validation_payload(
     origin: str,
     language: str | None = None,
     deadline: float | None = None,
+    processor: ValidationProcessor | None = None,
 ) -> dict:
     """The full validation answer for a loaded questionnaire.
 
     ``qml_name`` is the name echoed back (and the title's stand-in),
     ``origin`` the copy the content came from, ``language`` the
     questionnaire's language when the host knows it (``ValidationProcessor``).
+    ``processor`` is a processor already built over ``questionnaire_data``
+    by a caller that reads more from it afterwards; ``None`` builds one.
     """
     # Human-readable title sourced from the QML top-level field.
     # Fallback to the filename so the client's tab title always has
     # *something* to display; this mirrors the old UUID-basename behavior.
     questionnaire_title = questionnaire_data.get("title") or qml_name
 
-    # Create questionnaire state
-    state = QMLState(questionnaire_data)
-
     logger.debug(f"Starting validation processing for {qml_name}")
 
-    # Initialize ValidationProcessor
-    processor = ValidationProcessor(state, language=language)
+    if processor is None:
+        processor = ValidationProcessor(QMLState(questionnaire_data), language=language)
     budget = processor.engine.static_builder.solver_budget
     if deadline is not None:
         # The request's cap bounds the solver work itself, not only the phase
@@ -278,7 +278,16 @@ def _validation_payload(
         "item_classifications": item_classifications,
         "validation_report": validation_report,
         "validation_issues": validation_issues,
+        **_proposed_order_field(processor),
     }
+
+
+def _proposed_order_field(processor: ValidationProcessor) -> dict:
+    """``{"proposed_order": [...]}`` when the order that also honours
+    codeBlock reads differs from the asking order, else nothing: the key is
+    advice and absent when there is none to give."""
+    advice = processor.get_proposed_order().advice
+    return {} if advice is None else {"proposed_order": advice}
 
 
 def guard_tree_answer(content: str, name: str, *, content_origin: str) -> tuple[dict, int]:
@@ -340,6 +349,37 @@ def validation_answer(
         raise
     except Exception as e:
         return _fault(name, e, loader, content_origin)
+
+
+def validation_and_guard_tree_answer(
+    content: str,
+    name: str,
+    *,
+    content_origin: str,
+    language: str | None = None,
+) -> tuple[dict, int, dict | None]:
+    """``validation_answer`` and the guard tree of one questionnaire text, from ONE analysis.
+
+    ``validation_answer`` followed by ``guard_tree_answer`` parses the text and
+    runs the whole Z3 analysis twice: on a 1,284-item questionnaire that was
+    about 47 s where one pass is about 19 s, too long for an MCP Apps view
+    that loads the diagram itself. Here one processor answers both.
+
+    Returns ``(body, status, guard_tree)``: ``validation_answer``'s body and
+    status, and ``ValidationProcessor.get_guard_tree`` (the tree, or
+    ``{"error": ...}``), which is ``None`` when the text does not load.
+    """
+    loader = QMLLoader(logger=logger)
+    try:
+        questionnaire_data = loader.load_from_string(content)
+        processor = ValidationProcessor(QMLState(questionnaire_data), language=language)
+        body = _validation_payload(
+            name, questionnaire_data, content_origin, language, processor=processor
+        )
+    except Exception as e:
+        body, status = _fault(name, e, loader, content_origin)
+        return body, status, None
+    return body, 200, processor.get_guard_tree()
 
 
 def create_validation_blueprint(

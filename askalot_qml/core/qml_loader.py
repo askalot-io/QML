@@ -14,7 +14,12 @@ import yaml
 from jsonschema.validators import validator_for
 
 from askalot_qml.core.domain_validator import default_refusal
-from askalot_qml.core.python_runner import WHOLE_NUMBER_FIX, fractional_construct, sandbox_names
+from askalot_qml.core.python_runner import (
+    WHOLE_NUMBER_FIX,
+    fractional_construct,
+    impure_construct,
+    sandbox_names,
+)
 from askalot_qml.core.scales import ScaleError, name_codes, parse_scale
 from askalot_qml.schema import schema_refusal
 
@@ -714,7 +719,9 @@ class QMLLoader:
                     )
 
     def _validate_whole_number_arithmetic(self, questionnaire: dict[str, Any]) -> None:
-        """Refuse author code that can produce a fraction (#1813).
+        """Refuse author code that can produce a fraction (#1813), and a
+        condition or ``iterateOver`` that can change an answer (#2779,
+        ``impure_construct``).
 
         QML arithmetic is whole numbers (``python_runner.fractional_construct``
         names the constructs): every answer is whole and the Z3 model holds
@@ -727,24 +734,26 @@ class QMLLoader:
         Raises:
             ValueError: naming the construct, where it is, and the fix.
         """
-        units: list[tuple[str, Any, str]] = []
+        # (where, code, parse mode, whether it must be pure: a condition or an
+        # iterateOver, #2779)
+        units: list[tuple[str, Any, str, bool]] = []
         if questionnaire.get("codeInit"):
-            units.append(("codeInit", questionnaire["codeInit"], "exec"))
+            units.append(("codeInit", questionnaire["codeInit"], "exec", False))
         for block in questionnaire.get("blocks", []):
             owners = [(f"block '{block.get('id')}'", block)] + [
                 (f"'{item.get('id')}'", item) for item in block.get("items", [])
             ]
             if block.get("iterateOver"):
-                units.append((f"the iterateOver of block '{block.get('id')}'", block["iterateOver"], "eval"))
+                units.append((f"the iterateOver of block '{block.get('id')}'", block["iterateOver"], "eval", True))
             for owner, entry in owners:
                 if entry.get("codeBlock"):
-                    units.append((f"the codeBlock of {owner}", entry["codeBlock"], "exec"))
+                    units.append((f"the codeBlock of {owner}", entry["codeBlock"], "exec", False))
                 for kind in ("precondition", "postcondition"):
                     for condition in entry.get(kind) or []:
                         predicate = condition.get("predicate") if isinstance(condition, dict) else None
                         if isinstance(predicate, str):
-                            units.append((f"a {kind} of {owner}", predicate, "eval"))
-        for where, code, mode in units:
+                            units.append((f"a {kind} of {owner}", predicate, "eval", True))
+        for where, code, mode, pure in units:
             try:
                 tree = ast.parse(str(code), mode=mode)
             except SyntaxError:
@@ -754,6 +763,14 @@ class QMLLoader:
                 raise ValueError(
                     f"QML arithmetic is whole numbers: {construct} in {where} can "
                     f"produce a fraction; {WHOLE_NUMBER_FIX}."
+                )
+            # Conditions and iterateOver are pure (#2779): one that could
+            # change an answer is refused; the model reads them as reads only.
+            impure = impure_construct(tree) if pure else None
+            if impure:
+                raise ValueError(
+                    f"A condition must not change an answer: {impure} in {where}; "
+                    "read the answer (for example 'q.outcome') instead."
                 )
 
     def _validate_roster_and_checkbox_constraints(self, questionnaire: dict[str, Any]) -> None:

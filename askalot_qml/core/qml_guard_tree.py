@@ -345,7 +345,8 @@ class QMLGuardTree:
         """
         if self._budget_exhausted:
             return True
-        if time.monotonic() >= self._deadline:
+        # A model the builder withheld (#2829) is no ground for any relation.
+        if self.builder.solver_budget.withheld or time.monotonic() >= self._deadline:
             self._budget_exhausted = True
         return self._budget_exhausted
 

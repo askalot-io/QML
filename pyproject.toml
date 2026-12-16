@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "askalot_qml"
-version = "1.135.2"
+version = "1.153.0"
 description = "QML processing and analysis engine for Askalot platform"
 authors = [
     {name = "Askalot IO", email = "info@askalot.io"}
@@ -55,6 +55,7 @@ python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = ["-v", "--tb=short"]
 markers = [
+    "fuzz: the seeded soundness fuzz lanes (tests/integration/test_static_soundness_fuzz.py)",
     "unit: Unit tests",
     "integration: Integration tests",
     "z3: Z3 constraint solver tests",

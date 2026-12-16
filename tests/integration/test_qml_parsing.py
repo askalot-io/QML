@@ -291,6 +291,70 @@ class TestWholeNumberArithmetic(unittest.TestCase):
                 self.assertIn(where, message)
                 self.assertIn("'//'", message)
 
+class TestConditionsArePure(unittest.TestCase):
+    """#2779 (owner decision 2026-12-15): a condition or an iterateOver never
+    changes an answer, so the loader refuses one that could, naming the
+    construct and where it is: an allow-list of calls (sandbox module
+    members) and attributes (an item's data), never a store or a walrus."""
+
+    WHOLE = 'predicate: "total % 2 == 0"'
+
+    def test_a_condition_that_changes_an_answer_is_refused(self):
+        cases = {
+            "a method on an item": ("q.from_outcome(2) is None", "'.from_outcome', which a condition may not read or call"),
+            "a comprehension target on an item": (
+                "[1 for p in [q] for p.outcome in [2]]",
+                "a store into an attribute or a subscript",
+            ),
+            "a subscript store": ("[1 for x in [[0]] for x[0] in [1]]", "a store into an attribute or a subscript"),
+            "a walrus": ("(t := 1) == 1", "an assignment expression (:=)"),
+            # Codex on the PR: a write hides behind any receiver.
+            "a method on an answer list": ("q.outcome.reverse() is None", "'.reverse'"),
+            "a lambda's parameter": ("(lambda p: p.from_outcome(2))(q) is None", "'.from_outcome'"),
+            "a method passed to map": ("list(map(q.from_outcome, [2]))", "'.from_outcome'"),
+            "a private attribute": ("q._item.update(outcome=2) is None", "which a condition may not read or call"),
+            # A module member that writes through its argument.
+            "a shuffle of an answer": ("random.shuffle(q.outcome) or True", "'random.shuffle'"),
+            "a reseed": ("random.seed(0) or True", "'random.seed'"),
+        }
+        assert _WHOLE_DOC.count(self.WHOLE) == 1
+        for name, (predicate, construct) in cases.items():
+            with self.subTest(case=name):
+                with self.assertRaises(ValueError) as caught:
+                    QMLLoader().load_from_string(_WHOLE_DOC.replace(self.WHOLE, f'predicate: "{predicate}"'))
+                message = str(caught.exception)
+                self.assertIn("A condition must not change an answer", message)
+                self.assertIn(construct, message)
+                self.assertIn("in a precondition of 'q'", message)
+
+    def test_an_iterate_over_that_changes_an_answer_is_refused(self):
+        whole = 'iterateOver: "2 ** total - 1"'
+        assert _WHOLE_DOC.count(whole) == 1
+        with self.assertRaises(ValueError) as caught:
+            QMLLoader().load_from_string(_WHOLE_DOC.replace(whole, 'iterateOver: "q.raw_outcome.clear() or 1"'))
+        self.assertIn("in the iterateOver of block 'r'", str(caught.exception))
+
+    def test_a_pure_condition_loads(self):
+        """A module member, a data attribute, a comprehension read and the
+        documented mapping read (``q.outcomes.get(4, 0)``) stay allowed; any
+        other method on a value is refused (no stored condition calls one,
+        checked 2026-12-15)."""
+        for predicate in (
+            "math.floor(total) >= 0",
+            "any(x >= 0 for x in [total])",
+            "q.outcome is None or q.min <= 0",
+            "q.labels.get(1) is not None and len(q.labels.keys()) > 0",
+        ):
+            with self.subTest(predicate=predicate):
+                QMLLoader().load_from_string(_WHOLE_DOC.replace(self.WHOLE, f'predicate: "{predicate}"'))
+
+    def test_a_codeblock_may_still_store(self):
+        """Only conditions are pure: a codeBlock's stores are modelled."""
+        QMLLoader().load_from_string(
+            _WHOLE_DOC.replace('codeBlock: "total = q.outcome // 2"', 'codeBlock: "q.outcome = 1"')
+        )
+
+
 @pytest.mark.integration
 class TestQMLStateInitialization(unittest.TestCase):
     """Tests for QMLState correct initialization."""
@@ -364,7 +428,7 @@ class TestZ3ConstraintGeneration(unittest.TestCase):
         self.assertGreater(len(builder.constraints), 0)
 
         # q_job_title depends on q_employed
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         self.assertIn("q_employed", deps.get("q_job_title", set()))
 
     def test_code_init_variable_creation(self):
@@ -410,7 +474,7 @@ class TestDependencyDiscovery(unittest.TestCase):
         state = load_qml_fixture("basic.qml")
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
         for _item_id, item_deps in deps.items():
             self.assertEqual(len(item_deps), 0)
 
@@ -419,7 +483,7 @@ class TestDependencyDiscovery(unittest.TestCase):
         state = load_qml_fixture("dependencies.qml")
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         # q_job_title depends on q_employed
         self.assertIn("q_employed", deps.get("q_job_title", set()))
@@ -433,8 +497,7 @@ class TestDependencyDiscovery(unittest.TestCase):
     def test_topological_order(self):
         """Test topological ordering respects dependencies."""
         state = load_qml_fixture("dependencies.qml")
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -455,8 +518,7 @@ class TestCycleDetection(unittest.TestCase):
     def test_no_cycles_in_valid_qml(self):
         """Test that valid QML has no cycles."""
         state = load_qml_fixture("dependencies.qml")
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertFalse(topology.has_cycles)
         self.assertEqual(len(topology.cycles), 0)
@@ -464,8 +526,7 @@ class TestCycleDetection(unittest.TestCase):
     def test_cycle_detection(self):
         """Test that cyclic dependencies are detected."""
         state = load_qml_fixture("cycles.qml")
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
         self.assertGreater(len(topology.cycles), 0)
@@ -473,8 +534,7 @@ class TestCycleDetection(unittest.TestCase):
     def test_topological_order_complete_with_cycles(self):
         """Topological order includes all items even when cycles exist."""
         state = load_qml_fixture("cycles.qml")
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -537,11 +597,8 @@ class TestEndToEndPipeline(unittest.TestCase):
         # Load
         state = load_qml_fixture("basic.qml")
 
-        # Build constraints
-        builder = StaticBuilder(state)
-
-        # Build topology
-        topology = QMLTopology(state, builder)
+        # The builder lowers in the order its topology computed from the text.
+        topology = StaticBuilder(state).topology
 
         # Verify
         self.assertFalse(topology.has_cycles)
@@ -560,7 +617,7 @@ class TestEndToEndPipeline(unittest.TestCase):
         self.assertIn("risk_level", builder.version_map)
 
         # Build topology
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
         self.assertFalse(topology.has_cycles)
 
         # Classify items
@@ -574,11 +631,10 @@ class TestEndToEndPipeline(unittest.TestCase):
         state = load_qml_fixture("dependencies.qml")
 
         # Build
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = StaticBuilder(state).topology
 
         # Verify dependency chain
-        deps = builder.get_item_dependencies()
+        deps = topology.dependencies
 
         # Employed → Job Title → (end of chain)
         self.assertIn("q_employed", deps.get("q_job_title", set()))
@@ -821,7 +877,7 @@ class TestBlockPreconditionPipeline(unittest.TestCase):
         state = load_qml_fixture("block_preconditions.qml")
         builder = StaticBuilder(state)
 
-        deps = builder.get_item_dependencies()
+        deps = builder.topology.dependencies
 
         # q_employed inherits block precondition referencing q_age
         self.assertIn("q_age", deps.get("q_employed", set()))
@@ -840,8 +896,7 @@ class TestBlockPreconditionPipeline(unittest.TestCase):
     def test_block_precondition_topological_order(self):
         """Block-inherited dependencies are respected in topological order."""
         state = load_qml_fixture("block_preconditions.qml")
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertFalse(topology.has_cycles)

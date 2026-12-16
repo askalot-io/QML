@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Unit tests for QMLTopology - Dependency graph and cycle detection.
 
-This test suite verifies the QMLTopology class which handles:
+This test suite verifies the QMLTopology class, the asking order computed
+from the questionnaire text alone, which handles:
 1. Building dependency graphs from questionnaire items
 2. Detecting cycles via Kahn's algorithm and DFS path discovery
 3. Computing topological order for navigation
@@ -23,10 +24,11 @@ This test suite verifies the QMLTopology class which handles:
 - Multiple cycles
 - Self-referencing item
 
-### Cycle-Tolerant Topology (3 tests)
+### Cycle-Tolerant Topology (4 tests)
 - Complete order produced even with cycles
 - Downstream items ordered after cycle members
 - get_topological_order() never returns None
+- A cycle is broken only at one of its own edges
 
 ### Topological Ordering (4 tests)
 - Correct order for linear dependencies
@@ -90,8 +92,7 @@ class TestQMLTopologyDependencyGraph(unittest.TestCase):
     def test_empty_questionnaire(self):
         """Test topology with no items."""
         state = QMLState({"title": "Empty", "blocks": [], "items": []})
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertEqual(len(topology.items), 0)
         self.assertFalse(topology.has_cycles)
@@ -106,8 +107,7 @@ class TestQMLTopologyDependencyGraph(unittest.TestCase):
                 {"id": "q3", "precondition": [{"predicate": "q2.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         # Check dependencies
         self.assertIn("q1", topology.dependencies.get("q2", set()))
@@ -117,8 +117,7 @@ class TestQMLTopologyDependencyGraph(unittest.TestCase):
     def test_independent_items(self):
         """Test items with no dependencies."""
         state = create_questionnaire([{"id": "q1"}, {"id": "q2"}, {"id": "q3"}])
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         # No dependencies between items
         for item_id in ["q1", "q2", "q3"]:
@@ -136,8 +135,7 @@ class TestQMLTopologyDependencyGraph(unittest.TestCase):
                 {"id": "q4", "precondition": [{"predicate": "q2.outcome == 1 or q3.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         # Check diamond structure
         self.assertIn("q1", topology.dependencies.get("q2", set()))
@@ -163,8 +161,7 @@ class TestQMLTopologyCycleDetection(unittest.TestCase):
                 {"id": "q3", "precondition": [{"predicate": "q2.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertFalse(topology.has_cycles)
         self.assertEqual(len(topology.cycles), 0)
@@ -177,8 +174,7 @@ class TestQMLTopologyCycleDetection(unittest.TestCase):
                 {"id": "q2", "precondition": [{"predicate": "q1.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
         self.assertGreater(len(topology.cycles), 0)
@@ -192,8 +188,7 @@ class TestQMLTopologyCycleDetection(unittest.TestCase):
                 {"id": "q3", "precondition": [{"predicate": "q2.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
 
@@ -209,8 +204,7 @@ class TestQMLTopologyCycleDetection(unittest.TestCase):
                 {"id": "q4", "precondition": [{"predicate": "q3.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
 
@@ -224,8 +218,7 @@ class TestQMLTopologyCycleDetection(unittest.TestCase):
         state = create_questionnaire(
             [{"id": "q1", "precondition": [{"predicate": "q1.outcome == 1"}]}]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         # Self-references in preconditions are filtered out, so no cycle
         self.assertFalse(topology.has_cycles)
@@ -254,8 +247,7 @@ class TestCycleTolerantTopology(unittest.TestCase):
                 {"id": "q5"},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
         # All items appear in order
@@ -275,8 +267,7 @@ class TestCycleTolerantTopology(unittest.TestCase):
                 {"id": "q3", "precondition": [{"predicate": "q2.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
         order = topology.topological_order
@@ -292,12 +283,35 @@ class TestCycleTolerantTopology(unittest.TestCase):
                 {"id": "q2", "precondition": [{"predicate": "q1.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
         self.assertEqual(set(order), {"q1", "q2"})
+
+
+    def test_a_cycle_is_broken_only_at_one_of_its_own_edges(self):
+        """``a`` waits for ``b`` and ``d``; ``a -> b -> c -> a`` is a cycle
+        whose first and last members in file order (``a``, ``c``) are joined
+        by no edge ``a -> c``. Breaking it must drop an edge of the cycle, not
+        a missing one, so ``a`` still waits for ``d`` on the other cycle."""
+        state = create_questionnaire(
+            [
+                {"id": "a", "precondition": [{"predicate": "b.outcome == 1 and d.outcome == 1"}]},
+                {"id": "b", "precondition": [{"predicate": "c.outcome == 1"}]},
+                {"id": "c", "precondition": [{"predicate": "a.outcome == 1"}]},
+                {"id": "d", "precondition": [{"predicate": "e.outcome == 1"}]},
+                {"id": "e", "precondition": [{"predicate": "d.outcome == 1"}]},
+            ]
+        )
+        topology = QMLTopology(state)
+
+        self.assertTrue(topology.has_cycles)
+        order = topology.get_topological_order()
+        self.assertLess(order.index("d"), order.index("a"))
+        for cycle in topology.get_cycles():
+            for here, after in zip(cycle, cycle[1:], strict=False):
+                self.assertIn(after, topology.dependencies[here])
 
 
 @pytest.mark.unit
@@ -314,8 +328,7 @@ class TestQMLTopologyTopologicalOrder(unittest.TestCase):
                 {"id": "q3", "precondition": [{"predicate": "q2.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -327,8 +340,7 @@ class TestQMLTopologyTopologicalOrder(unittest.TestCase):
     def test_preserves_qml_order_for_independent(self):
         """Test that QML file order is preserved for independent items."""
         state = create_questionnaire([{"id": "q1"}, {"id": "q2"}, {"id": "q3"}])
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -353,8 +365,7 @@ class TestQMLTopologyTopologicalOrder(unittest.TestCase):
                 },
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -374,8 +385,7 @@ class TestQMLTopologyTopologicalOrder(unittest.TestCase):
                 {"id": "q2", "precondition": [{"predicate": "q1.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -400,8 +410,7 @@ class TestQMLTopologyAnalysis(unittest.TestCase):
                 {"id": "q4", "precondition": [{"predicate": "q3.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         components = topology.get_components()
         self.assertEqual(len(components), 2)
@@ -416,8 +425,7 @@ class TestQMLTopologyAnalysis(unittest.TestCase):
                 {"id": "q4", "precondition": [{"predicate": "q3.outcome == 1"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         layers = topology.get_dependency_layers()
 
@@ -440,8 +448,7 @@ class TestQMLTopologyAnalysis(unittest.TestCase):
                 {"id": "q4"},  # Independent
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         # q3 can reach q1 through dependencies
         self.assertTrue(topology.can_reach("q3", "q1"))
@@ -472,8 +479,7 @@ class TestQMLTopologyTransitiveDependencies(unittest.TestCase):
                 {"id": "q2", "precondition": [{"predicate": "score > 5"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -491,8 +497,7 @@ class TestQMLTopologyTransitiveDependencies(unittest.TestCase):
             ],
             code_init="risk = 0",
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -513,8 +518,7 @@ class TestQMLTopologyTransitiveDependencies(unittest.TestCase):
                 {"id": "q3", "precondition": [{"predicate": "total > 20"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -531,8 +535,7 @@ class TestQMLTopologyTransitiveDependencies(unittest.TestCase):
                 {"id": "q2", "postcondition": [{"predicate": "total > 0"}]},
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -555,8 +558,7 @@ class TestQMLTopologyTransitiveDependencies(unittest.TestCase):
                 },
             ]
         )
-        builder = StaticBuilder(state)
-        topology = QMLTopology(state, builder)
+        topology = QMLTopology(state)
 
         order = topology.get_topological_order()
         self.assertIsNotNone(order)
@@ -567,7 +569,7 @@ class TestQMLTopologyTransitiveDependencies(unittest.TestCase):
 
 
 def _topology(state: QMLState) -> QMLTopology:
-    return QMLTopology(state, StaticBuilder(state))
+    return QMLTopology(state)
 
 
 @pytest.mark.unit
@@ -608,7 +610,7 @@ class TestAccumulatorIsNotACycle(unittest.TestCase):
         builder = StaticBuilder(state)
 
         self.assertEqual(builder.accumulator_variables(), set())
-        self.assertEqual(builder.get_item_dependencies()["q_why"], {"q1", "q2", "q3"})
+        self.assertEqual(builder.topology.dependencies["q_why"], {"q1", "q2", "q3"})
 
     def test_a_cycle_through_answers_is_still_a_cycle(self):
         state = create_questionnaire(
@@ -637,7 +639,7 @@ class TestAccumulatorIsNotACycle(unittest.TestCase):
             ],
         )
 
-        self.assertEqual(StaticBuilder(state).get_item_dependencies()["r"], {"w", "q1", "q2"})
+        self.assertEqual(QMLTopology(state).dependencies["r"], {"w", "q1", "q2"})
 
     def test_a_self_reading_writer_with_no_cycle_keeps_dependency_order(self):
         """q1 reads and writes ``x``, q2 sets it later, nothing waits for q1:
