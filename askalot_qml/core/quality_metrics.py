@@ -25,6 +25,13 @@ Architectural constraints (plan 2026-07-06-002):
   from ``ValidationProcessor.to_issues()`` output so the hygiene exemptions
   (self-only accumulators, two-producer consolidations) stay single-sited in
   the issue policy rather than being re-implemented here.
+- **Only computed verdicts are graded (#2832).** A check the solver budget
+  left undecided (``z3/solver_budget.py``) claims nothing: the classifier
+  still writes CONDITIONAL / CONSTRAINING for it, which is a default, not a
+  verdict. So an item with an undecided classification check is left out of
+  the classification-based dimensions (D3, D7, D8), and a model whose checks
+  were withheld or cut short by the whole-analysis deadline grades those
+  dimensions ``not_applicable`` with a reason naming the cause.
 
 Dimension ids run D2–D8. D1 (KPI coverage) is deliberately absent: it is
 read from the item inventory's KPI links against the project's paper
@@ -52,10 +59,31 @@ logger = logging.getLogger(__name__)
 # the whole sentence keyed to it, in the reader's language (#2166).
 REASON_NO_CLASSIFICATIONS = "no Z3 classifications"
 REASON_NO_NUMERIC_INPUTS = "no numeric-input items to bound"
+REASON_CHECKS_WITHHELD = "the logic check withheld every verdict"
+REASON_CHECKS_CUT_SHORT = "the logic check ran out of its time budget"
+REASON_ALL_UNDECIDED = "the logic check left every item this dimension grades undecided"
 UNGRADED_REASON_SENTENCES: dict[str, str] = {
     REASON_NO_CLASSIFICATIONS: N_("Not graded: the logic check classified no items."),
     REASON_NO_NUMERIC_INPUTS: N_("Not graded: there are no numeric-input items to bound."),
+    REASON_CHECKS_WITHHELD: N_(
+        "Not graded: the logic check could not follow the order an interview asks "
+        "the items in, so it classified no item."
+    ),
+    REASON_CHECKS_CUT_SHORT: N_(
+        "Not graded: the logic check ran out of its time budget, so it did not finish."
+    ),
+    REASON_ALL_UNDECIDED: N_(
+        "Not graded: the logic check left every item this dimension grades undecided."
+    ),
 }
+
+# The solver checks whose answer an item's classification is made of
+# (``z3/item_classifier.py``): its reachability, its postcondition invariant,
+# and whether code answers it before it is asked (its NEVER reading). An item
+# the budget left one of these open for is not graded by D3, D7 or D8. The
+# other per-item checks (dead code, reference safety, uninitialized reads)
+# feed findings, not the classification.
+CLASSIFICATION_CHECKS = frozenset({"reachability", "postcondition", "code_answered"})
 
 # Grade vocabulary — the only values a dimension's ``grade`` field may take.
 GRADE_STRONG = "strong"
@@ -164,7 +192,10 @@ def compute_quality_report(
 
     Returns:
         ``{"dimensions": {<name>: {"id", "grade", "metrics", "offenders",
-        "truncated"}}, "item_count": int, "notes": [str, ...]}``
+        "truncated"}}, "item_count": int, "notes": [str, ...]}``. When the
+        solver budget left classification checks open, D3, D7 and D8 carry
+        ``metrics["undecided_items"]`` (how many items they left out) and a
+        note names those items; a fully decided report has neither.
     """
     items = [item for item in state.get_all_items() if item.get("id")]
     notes: list[str] = []
@@ -174,16 +205,70 @@ def compute_quality_report(
             "so order-coherence (D6) reads as a best-effort measure"
         )
 
+    budget = builder.solver_budget
+    if budget.withheld:
+        ungraded_reason: str | None = REASON_CHECKS_WITHHELD
+    elif budget.cut_short:
+        ungraded_reason = REASON_CHECKS_CUT_SHORT
+    else:
+        ungraded_reason = None
+    undecided = sorted(
+        item_id
+        for item_id, checks in budget.undecided.items()
+        if item_id is not None and CLASSIFICATION_CHECKS.intersection(checks)
+    )
+
+    if ungraded_reason is not None:
+        # The whole model's verdicts are defaults, not answers: nothing the
+        # classification-based dimensions would count was computed.
+        notes.append(
+            f"{ungraded_reason}, so quality-gate density (D3), path diversity (D7) "
+            "and burden balance (D8) are not graded"
+        )
+        gate_density = _dimension("D3", GRADE_NA, {"reason": ungraded_reason}, [])
+        path_diversity = _dimension("D7", GRADE_NA, {"reason": ungraded_reason}, [])
+        burden_balance = _dimension("D8", GRADE_NA, {"reason": ungraded_reason}, [])
+    else:
+        left_out = set(undecided)
+        decided_items = [item for item in items if item["id"] not in left_out]
+        decided = {
+            item_id: classification
+            for item_id, classification in classifications.items()
+            if item_id not in left_out
+        }
+        decided_records = [r for r in postcondition_records if r["item_id"] not in left_out]
+        # A dimension whose whole population is undecided would otherwise
+        # report the empty set's own reason ("no numeric inputs", "no
+        # items"), which is false of the questionnaire.
+        if _gateable_item_ids(items) and not _gateable_item_ids(decided_items):
+            gate_density = _dimension("D3", GRADE_NA, {"reason": REASON_ALL_UNDECIDED}, [])
+        else:
+            gate_density = _quality_gate_density(decided_items, decided, decided_records)
+        if classifications and not decided:
+            path_diversity = _dimension("D7", GRADE_NA, {"reason": REASON_ALL_UNDECIDED}, [])
+        else:
+            path_diversity = _path_diversity(decided, topology)
+        if items and not decided_items:
+            burden_balance = _dimension("D8", GRADE_NA, {"reason": REASON_ALL_UNDECIDED}, [])
+        else:
+            burden_balance = _burden_balance(decided_items, decided, topology)
+        if undecided:
+            notes.append(
+                f"{len(undecided)} item(s) left out of quality-gate density (D3), "
+                "path diversity (D7) and burden balance (D8) because a logic check "
+                f"left their classification undecided: {', '.join(undecided)}"
+            )
+            for dimension in (gate_density, path_diversity, burden_balance):
+                dimension["metrics"]["undecided_items"] = len(undecided)
+
     dimensions = {
         "instrument_economy": _instrument_economy(builder, issues),
-        "quality_gate_density": _quality_gate_density(
-            items, classifications, postcondition_records
-        ),
+        "quality_gate_density": gate_density,
         "verification_coverage": _verification_coverage(state, builder),
         "structural_complexity": _structural_complexity(state, topology, items),
         "order_coherence": _order_coherence(items, topology),
-        "path_diversity": _path_diversity(classifications, topology),
-        "burden_balance": _burden_balance(items, classifications, topology),
+        "path_diversity": path_diversity,
+        "burden_balance": burden_balance,
     }
 
     return {

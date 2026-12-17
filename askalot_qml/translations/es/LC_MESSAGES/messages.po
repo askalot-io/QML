@@ -279,6 +279,26 @@ msgstr "Ningún encuestado puede completar el cuestionario"
 msgid "Not graded: the logic check classified no items."
 msgstr "Sin evaluar: la comprobación lógica no clasificó ningún elemento."
 
+msgid ""
+"Not graded: the logic check could not follow the order an interview asks "
+"the items in, so it classified no item."
+msgstr ""
+"Sin evaluar: la comprobación lógica no pudo seguir el orden en que una "
+"entrevista formula los elementos, por lo que no clasificó ningún elemento."
+
+msgid ""
+"Not graded: the logic check left every item this dimension grades undecided."
+msgstr ""
+"Sin evaluar: la comprobación lógica dejó sin decidir todos los elementos que"
+" esta dimensión evalúa."
+
+msgid ""
+"Not graded: the logic check ran out of its time budget, so it did not "
+"finish."
+msgstr ""
+"Sin evaluar: la comprobación lógica agotó su tiempo disponible, por lo que "
+"no terminó."
+
 msgid "Not graded: there are no numeric-input items to bound."
 msgstr "Sin evaluar: no hay elementos de entrada numérica que acotar."
 

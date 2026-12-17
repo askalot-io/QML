@@ -18,6 +18,11 @@ Tests the D2-D8 mechanical quality dimensions computed over validation artifacts
   so a band-constant regression cannot silently flip good instruments to weak
 - Report shape and determinism: every dimension carries the same envelope and
   two runs over the same file return identical reports
+- Undecided verdicts (#2832): a withheld or cut-short model grades D3, D7 and
+  D8 not_applicable with the cause as reason, and an item a per-check timeout
+  left undecided (its reachability or its postcondition) is left out of their
+  counts and offenders, a dimension whose every item is undecided says so,
+  and a decided model's report carries none of it
 
 These unit tests build real ValidationProcessor pipelines over small synthetic
 fixtures (tests/fixtures/quality_*.qml), so the metrics are exercised against
@@ -36,6 +41,10 @@ from askalot_qml.core.quality_metrics import (
     GRADE_NA,
     GRADE_STRONG,
     GRADE_WEAK,
+    REASON_ALL_UNDECIDED,
+    REASON_CHECKS_CUT_SHORT,
+    REASON_CHECKS_WITHHELD,
+    UNGRADED_REASON_SENTENCES,
     _item_cost,
     _quality_gate_density,
 )
@@ -345,3 +354,177 @@ class TestBurdenBalance(unittest.TestCase):
         self.assertEqual(
             _item_cost({"kind": "MatrixQuestion", "questions": [{}, {}, {}]}), 1.0
         )
+
+
+#: Two Editboxes; ``kids`` is asked only of adults and carries a real bound.
+#: Decided, D3 grades it bound and D7 conditional; every check withheld, the
+#: classifier's defaults would read both postconditions CONSTRAINING and both
+#: items CONDITIONAL.
+_BOUNDED_EDITBOXES_QML = """
+qmlVersion: "2.9"
+questionnaire:
+  title: Scorecard over undecided checks
+  blocks:
+    - id: b
+      title: B
+      items:
+        - id: age
+          kind: Question
+          title: Age?
+          input: {control: Editbox, min: 0, max: 120}
+          postcondition:
+            - predicate: age.outcome >= 0
+              hint: Checked
+        - id: kids
+          kind: Question
+          title: Children?
+          precondition:
+            - predicate: age.outcome >= 18
+          input: {control: Editbox, min: 0, max: 20}
+          postcondition:
+            - predicate: kids.outcome <= 10
+              hint: At most ten
+"""
+
+#: Two factoring problems (1000036000099 = 1000003 x 1000033) the per-check
+#: timeout leaves undecided (#2561): ``r``'s gate (its reachability) and
+#: ``q_b``'s postcondition (whether it always holds), on a numeric input. ``q_a``
+#: decides.
+_NONLINEAR_GATE_QML = """
+qmlVersion: "2.9"
+questionnaire:
+  title: Solver budget
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_a
+          kind: Question
+          title: First factor
+          input: {control: Editbox, min: 2, max: 3000000}
+        - id: q_b
+          kind: Question
+          title: Second factor
+          input: {control: Editbox, min: 2, max: 3000000}
+          postcondition:
+            - predicate: q_a.outcome * q_b.outcome != 1000036000099
+              hint: Not that product
+        - id: r
+          kind: Question
+          title: Shown when the product matches
+          precondition:
+            - predicate: q_a.outcome * q_b.outcome == 1000036000099
+          input: {control: Switch}
+"""
+
+_CLASSIFICATION_DIMENSIONS = ("quality_gate_density", "path_diversity", "burden_balance")
+
+
+def _report_of(content: str) -> dict:
+    """The scorecard of QML text, through the real validation pipeline."""
+    data = QMLLoader(schema_path=None).load_from_string(content)
+    return ValidationProcessor(QMLState(data)).get_quality_report()
+
+
+@pytest.mark.unit
+class TestUndecidedVerdictsAreNotGraded:
+    """#2832: a check the solver budget left open claims nothing, so the
+    classification-based dimensions never grade the classifier's defaults."""
+
+    def test_a_decided_model_is_graded_as_before(self):
+        report = _report_of(_BOUNDED_EDITBOXES_QML)
+
+        dimensions = report["dimensions"]
+        assert dimensions["quality_gate_density"]["metrics"]["postcondition_invariants"] == {
+            "TAUTOLOGICAL": 1,
+            "CONSTRAINING": 1,
+        }
+        assert dimensions["path_diversity"]["metrics"]["reachability_statuses"] == {
+            "ALWAYS": 1,
+            "CONDITIONAL": 1,
+        }
+        for name in _CLASSIFICATION_DIMENSIONS:
+            assert "undecided_items" not in dimensions[name]["metrics"]
+            assert "reason" not in dimensions[name]["metrics"]
+        assert report["notes"] == []
+
+    def test_a_withheld_model_grades_its_classification_dimensions_not_applicable(self, monkeypatch):
+        # The builder withholds every check when its model was lowered out of
+        # the walk's order (#2829); forced here through that same guard.
+        from askalot_qml.z3.static_builder import StaticBuilder
+
+        monkeypatch.setattr(StaticBuilder, "_lowered_out_of_walk_order", lambda self: True)
+        report = _report_of(_BOUNDED_EDITBOXES_QML)
+
+        for name in _CLASSIFICATION_DIMENSIONS:
+            dimension = report["dimensions"][name]
+            assert dimension["grade"] == GRADE_NA, (name, dimension)
+            assert dimension["metrics"] == {"reason": REASON_CHECKS_WITHHELD}
+            assert dimension["offenders"] == []
+        assert REASON_CHECKS_WITHHELD in UNGRADED_REASON_SENTENCES
+        assert any(REASON_CHECKS_WITHHELD in note for note in report["notes"])
+        # Dimensions read off the text, not off verdicts, are still graded.
+        assert report["dimensions"]["structural_complexity"]["grade"] != GRADE_NA
+
+    def test_a_model_cut_short_grades_its_classification_dimensions_not_applicable(self, monkeypatch):
+        from askalot_qml.z3 import solver_budget
+
+        # A deadline that has passed by the first check: nothing is solved.
+        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 1e-9)
+        report = _report_of(_BOUNDED_EDITBOXES_QML)
+
+        for name in _CLASSIFICATION_DIMENSIONS:
+            dimension = report["dimensions"][name]
+            assert dimension["grade"] == GRADE_NA, (name, dimension)
+            assert dimension["metrics"] == {"reason": REASON_CHECKS_CUT_SHORT}
+        assert REASON_CHECKS_CUT_SHORT in UNGRADED_REASON_SENTENCES
+
+    def test_an_item_whose_check_is_undecided_is_left_out_of_the_counts(self, monkeypatch):
+        from askalot_qml.z3 import solver_budget
+
+        monkeypatch.setattr(solver_budget, "CHECK_TIMEOUT_MS", 300)
+        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 20.0)
+        report = _report_of(_NONLINEAR_GATE_QML)
+
+        diversity = report["dimensions"]["path_diversity"]["metrics"]
+        # ``r`` would read CONDITIONAL by default and make the flow look
+        # tailored; only the decided item is counted.
+        assert diversity["reachability_statuses"] == {"ALWAYS": 1}
+        assert diversity["items_total"] == 1
+        assert diversity["conditional_share"] == 0.0
+        burden = report["dimensions"]["burden_balance"]["metrics"]
+        assert burden["items_total"] == 1
+        assert burden["worst_case_burden"] == 1.0
+        # ``q_b``'s undecided postcondition would read CONSTRAINING and count
+        # as a bound; it is left out of the denominator, the counts and the
+        # offenders, so the one decided numeric input is unbounded.
+        gates = report["dimensions"]["quality_gate_density"]
+        assert gates["metrics"]["items_total"] == 1
+        assert gates["metrics"]["gateable_items"] == 1
+        assert gates["metrics"]["bounded_items"] == 0
+        assert gates["metrics"]["local_postconditions"] == 0
+        assert gates["metrics"]["relational_postconditions"] == 0
+        assert gates["metrics"]["postcondition_invariants"] == {"NONE": 1}
+        assert {o["item_id"] for o in gates["offenders"]} == {"q_a"}
+        for name in _CLASSIFICATION_DIMENSIONS:
+            assert report["dimensions"][name]["metrics"]["undecided_items"] == 2
+        assert any(note.endswith("undecided: q_b, r") for note in report["notes"]), report["notes"]
+
+    def test_a_dimension_whose_every_item_is_undecided_says_so(self):
+        # The empty set's own reason ("no numeric inputs", "no items") would
+        # be false of a questionnaire that has both. The budget's record is
+        # written directly here, as the classifier writes it on a timeout,
+        # because no small questionnaire times out on every item.
+        processor = ValidationProcessor(
+            QMLState(QMLLoader(schema_path=None).load_from_string(_BOUNDED_EDITBOXES_QML))
+        )
+        processor.get_item_classifications()
+        budget = processor.engine.static_builder.solver_budget
+        budget.undecided.update({"age": ["postcondition"], "kids": ["reachability"]})
+        report = processor.get_quality_report()
+
+        for name in _CLASSIFICATION_DIMENSIONS:
+            dimension = report["dimensions"][name]
+            assert dimension["grade"] == GRADE_NA, (name, dimension)
+            assert dimension["metrics"] == {"reason": REASON_ALL_UNDECIDED, "undecided_items": 2}
+        assert REASON_ALL_UNDECIDED in UNGRADED_REASON_SENTENCES

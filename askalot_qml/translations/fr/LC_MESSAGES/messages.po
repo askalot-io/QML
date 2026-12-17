@@ -282,6 +282,26 @@ msgstr "Aucun répondant ne peut terminer le questionnaire"
 msgid "Not graded: the logic check classified no items."
 msgstr "Non noté : la vérification logique n'a classé aucun élément."
 
+msgid ""
+"Not graded: the logic check could not follow the order an interview asks "
+"the items in, so it classified no item."
+msgstr ""
+"Non noté : la vérification logique n'a pas pu suivre l'ordre dans lequel un "
+"entretien pose les éléments ; elle n'a donc classé aucun élément."
+
+msgid ""
+"Not graded: the logic check left every item this dimension grades undecided."
+msgstr ""
+"Non noté : la vérification logique a laissé indécis tous les éléments que "
+"cette dimension note."
+
+msgid ""
+"Not graded: the logic check ran out of its time budget, so it did not "
+"finish."
+msgstr ""
+"Non noté : la vérification logique a épuisé son temps imparti et ne s'est "
+"donc pas terminée."
+
 msgid "Not graded: there are no numeric-input items to bound."
 msgstr "Non noté : aucun élément à saisie numérique n'est à borner."
 

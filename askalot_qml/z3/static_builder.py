@@ -205,6 +205,76 @@ def _merge_gaps(*gap_lists: tuple[_ConditionGap, ...]) -> tuple[_ConditionGap, .
     return tuple((idx, fault, unlowered or None) for idx, (fault, unlowered) in sorted(merged.items()))
 
 
+def _is_name(node: ast.AST, name: str) -> bool:
+    return isinstance(node, ast.Name) and node.id == name
+
+
+def _climbing_write(node: ast.AST, name: str) -> bool:
+    """Whether ``node`` binds ``name`` by adding a non-negative whole literal
+    to it (``x = x + 2``, ``x = 2 + x``, ``x += 2``) and nothing else (#2839).
+    An ``int`` literal is never negative: ``-2`` parses as a ``UnaryOp``."""
+    if isinstance(node, ast.AugAssign):
+        return _is_name(node.target, name) and isinstance(node.op, ast.Add) and _int_literal(node.value) is not None
+    if not (isinstance(node, ast.Assign) and len(node.targets) == 1 and _is_name(node.targets[0], name)):
+        return False
+    value = node.value
+    return (
+        isinstance(value, ast.BinOp)
+        and isinstance(value.op, ast.Add)
+        and (
+            (_is_name(value.left, name) and _int_literal(value.right) is not None)
+            or (_int_literal(value.left) is not None and _is_name(value.right, name))
+        )
+    )
+
+
+def _binds_otherwise(tree: ast.AST, name: str) -> bool:
+    """Whether ``tree`` binds, unbinds or rebinds ``name`` in any way but a
+    ``_climbing_write``: any other assignment or target (a loop, a walrus, an
+    unpacking, ``del``), a definition, parameter, import alias, ``except`` or
+    ``match`` capture of that name, or a ``global`` / ``nonlocal`` that lets a
+    function reach it. Wider than Python's scoping on purpose (a
+    comprehension's own target counts too): it only has to be safe."""
+    allowed: set[int] = set()
+    for node in ast.walk(tree):
+        if _climbing_write(node, name):
+            allowed.add(id(node.target if isinstance(node, ast.AugAssign) else node.targets[0]))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, (ast.Store, ast.Del)):
+            if id(node) not in allowed:
+                return True
+        elif isinstance(node, ast.alias) and name in (node.asname, node.name):
+            return True
+        elif name in StaticBuilder._declared_names(node):
+            return True
+    return False
+
+
+def _climbing_bound(node: ast.AST, name: str) -> bool:
+    """Whether the condition ``node`` is nothing but ``and`` / ``or`` over
+    upper bounds of the counter ``name`` by whole literals (``x < 3``,
+    ``x <= 3``, ``3 > x``, ``3 >= x``; #2839). Such a gate can only turn from
+    false to true when the counter falls, so once closed it stays closed.
+    Any other part (a second counter, which may be unbound or hold no number
+    and raise where a short circuit later skips it; a ``not``, a lower bound,
+    an equality, a chained comparison, a call, an answer read, a constant)
+    may raise, be unknown, change with no write (``random``) or decide the
+    gate on a short circuit the counter's rise brings about
+    (``_climbing_counters``)."""
+    if isinstance(node, ast.Expression):
+        node = node.body
+    if isinstance(node, ast.BoolOp):
+        return all(_climbing_bound(value, name) for value in node.values)
+    if not (isinstance(node, ast.Compare) and len(node.ops) == 1):
+        return False
+    left, op, right = node.left, node.ops[0], node.comparators[0]
+    if isinstance(op, (ast.Lt, ast.LtE)):
+        return _is_name(left, name) and _whole_literal(right)
+    if isinstance(op, (ast.Gt, ast.GtE)):
+        return _whole_literal(left) and _is_name(right, name)
+    return False
+
+
 def _bound_in_scope(node: ast.Name, parents: dict[ast.AST, ast.AST], *, functions: bool = True) -> bool:
     """Whether the name ``node`` reads is bound by a comprehension, lambda
     or function around it (#2258), so it is that scope's local, not a
@@ -1882,6 +1952,7 @@ class StaticBuilder:
             str, tuple[set[str], dict[_AnswerKey, list[ExprRef | tuple[ExprRef, ExprRef]]], dict[str, list[int]]]
         ] = {}
         self._re_askable_items: frozenset[str] | None = None
+        self._climbing: frozenset[str] | None = None
         # #2259: per item, when each codeBlock store before the walk asks it
         # happened (``_note_pre_store``), by statement; and whether the block
         # being lowered may have raised where the model cannot tell.
@@ -1971,6 +2042,19 @@ class StaticBuilder:
         # ``version_history`` at accessor time (a later codeBlock assignment to
         # the same name un-freezes it).
         self.codeinit_constant_constraints: dict[str, list[BoolRef]] = {}
+
+        # The gated writes of plain items' codeBlocks (``_gated_write``), keyed
+        # by variable name: ``(version, current, before, ran, constraints)``,
+        # the constraints a subset of ``codeblock_constraints``.
+        # ``get_full_base`` leaves out those of an accumulator the walk may
+        # write out of file order (``_reordered_accumulators``) and frees the
+        # value of a write that may read a later state (``_late_valued_writes``,
+        # #2835).
+        self._variable_write_constraints: dict[
+            str, list[tuple[int, ExprRef, ExprRef | None, BoolRef, list[BoolRef]]]
+        ] = {}
+        self._reordered: frozenset[str] | None = None
+        self._late_valued: frozenset[tuple[str, int]] | None = None
 
         # Behavioral constraints from preconditions and postconditions,
         # used for constraint verification
@@ -4712,8 +4796,11 @@ class StaticBuilder:
             # false INFEASIBLE), as ``_accumulator_reachability`` leaves it.
             if self._plain_writer(context_id):
                 before = self.z3_vars[_ssa_key(var_name, before_version)] if before_version is not None else None
-                self.codeblock_constraints.extend(
-                    _gated_write(z3_var, z3_value, before, self._code_visited(context_id))
+                ran = self._code_visited(context_id)
+                written = _gated_write(z3_var, z3_value, before, ran)
+                self.codeblock_constraints.extend(written)
+                self._variable_write_constraints.setdefault(var_name, []).append(
+                    (new_version, z3_var, before, ran, written)
                 )
         elif z3_value is not None:
             # codeInit assignment: unconditional ``var_i == value``. Recorded
@@ -8155,9 +8242,10 @@ class StaticBuilder:
     def _re_askable(self, item_id: str) -> bool:
         """Whether the walk may skip ``item_id`` at its place and ask it later
         (#2260): it is gated, and its gate reads a variable or an answer a
-        codeBlock may write after its place (``_late_written``). Computed for
-        every item at once, as a fixed point: a re-askable item's codeBlock
-        writes after the place of every item before it too."""
+        codeBlock may write after its place (``_late_written``), or the answer
+        of an item the walk asks after its place (#2835). Computed for every
+        item at once, as a fixed point: a re-askable item's codeBlock and
+        answer come after the place of every item before it too."""
         if self._re_askable_items is None:
             position = self._navigation_index()
             gates = {}
@@ -8179,6 +8267,11 @@ class StaticBuilder:
                 target = key if isinstance(key, str) else key[0]
                 for _, context in history:
                     writes.setdefault(context, set()).add(f"{target}.outcome")
+            # A respondent's answer is written by its own item when the walk
+            # asks it, so an item asked later, or one asked again later, gives
+            # a gate that reads its answer a later value too (#2835).
+            for item in self.item_order:
+                writes.setdefault(item, set()).add(f"{item}.outcome")
             re_askable: set[str] = set()
             changed = True
             while changed:
@@ -8198,6 +8291,65 @@ class StaticBuilder:
                         changed = True
             self._re_askable_items = frozenset(re_askable)
         return item_id in self._re_askable_items
+
+    def _climbing_counters(self) -> frozenset[str]:
+        """Accumulators whose writers the walk always asks at their place, in
+        file order, so their chain holds past the re-ask rule (#2839): a
+        counter that only grows, gated only by upper bounds on itself.
+
+        - Every item codeBlock binds the counter only by adding a whole literal
+          to it (``_climbing_write``: ``x = x + 1``, ``x += 2``, under any
+          ``if`` or loop) and nothing else in one binds, deletes or reaches it
+          (``_binds_otherwise``); codeInit, run before every item, may set it to
+          anything.
+        - Each writer's codeBlock reads nothing but the counter and the
+          writer's own answer, anywhere in it: a statement that may raise
+          (``assert y == 1``) decides a write as much as an ``if`` does.
+        - Every precondition of every gated writer (its block's included) is
+          nothing but ``and`` / ``or`` over whole-literal upper bounds of the
+          counter (``_climbing_bound``).
+        - No code stores an answer, directly or through an alias
+          (``_code_written_items``), and no item is ``external``.
+
+        Then a writer's gate reads only the counter, which never falls in any
+        order of the writes, and a blank answer only marks it unknown (#1044),
+        which no ``x + k`` clears and which skips the gate: a gate closed at the
+        writer's place stays closed, so no writer is asked after a later one.
+        Each writer's own answer, given just before its block runs, is the
+        only other value a write reads, and no code can answer a writer or
+        change an answer between the writes. Every relaxation of these
+        conditions was shown by a reproducing walk to reorder the writes or
+        change what they read (a raising, random or answer-reading gate part,
+        a second counter, a re-asked item rewriting an answer, an aliased
+        answer store, a writer answered by code, an external item prefilled
+        before the walk)."""
+        if self._climbing is None:
+            items = self.state.get_all_items()
+            units = [self.state.get_code_init() or ""] + [item.get("codeBlock") or "" for item in items]
+            trees = [self._parsed(code, "exec") for code in units if code]
+            climbing: set[str] = set()
+            if (
+                all(tree is not None for tree in trees)
+                and not any(item.get("external") for item in items)
+                and not self._code_written_items()
+            ):
+                code_trees = [self._parsed(item["codeBlock"], "exec") for item in items if item.get("codeBlock")]
+                for name in self.accumulator_variables():
+                    if any(_binds_otherwise(tree, name) for tree in code_trees):
+                        continue
+                    writers = self._variable_item_writers(name)
+                    if not all(
+                        name_reads(self._parsed(self.item_details[writer]["code_block"], "exec")) <= {name, writer}
+                        for writer in writers
+                    ):
+                        continue
+                    gates = [
+                        self._parsed(predicate, "eval") for writer in writers for predicate in self._gate_predicates(writer)
+                    ]
+                    if all(tree is not None and _climbing_bound(tree, name) for tree in gates):
+                        climbing.add(name)
+            self._climbing = frozenset(climbing)
+        return self._climbing
 
     def _late_versions(
         self, item_id: str
@@ -9035,9 +9187,8 @@ class StaticBuilder:
 
     def _accumulator_reachability(self) -> list[BoolRef]:
         """Each accumulator version as its writers produce it, for precondition
-        reachability (#1891): a counter-bounded gate is verified, so the
-        article's ``negative_count < 3`` is ALWAYS on items 1–3, CONDITIONAL
-        from item 4, and ``negative_count < 0`` is NEVER everywhere.
+        reachability (#1891): a counter-bounded gate is verified where the walk
+        keeps the counter's writers in file order.
 
         A precondition reads an accumulator at the file-order prefix its item
         sees (``_runtime_versions``; the asking order keeps its participants
@@ -9051,12 +9202,17 @@ class StaticBuilder:
         codeBlock runs per iteration or per draw) and that no codeBlock the
         build leaves unlowered assigns or that a codeBlock deletes
         (``_unmodelled_writers``, a ``del``): any other keeps its free versions, wider,
-        never a false NEVER. Nor for one a Textarea writer of which the walk may
-        skip at its place and ask later (``_re_askable``): no Textarea gate is
-        lowered, so nothing in the model says when it runs, and its write may
-        come after a later writer's, which the file-order chain does not hold.
-        A value that reads ANOTHER accumulator its writer
-        takes no part in is left free too: the codeBlock read that accumulator
+        never a false NEVER. An accumulator with a writer the walk may skip at
+        its place and ask later (``_re_askable``) that has a later writer of
+        the same accumulator in navigation order keeps only its codeInit
+        versions (#2835): the walk can run that write after the later
+        writer's, which the file-order chain does not hold, whatever the
+        writer's control, while codeInit runs before every item in any order.
+        A counter that only grows and gates its writers only by upper bounds
+        on itself (``_climbing_counters``, #2839) has every writer asked at its
+        place, so the article's block counter keeps its chain. A value that reads
+        ANOTHER accumulator its writer takes no part in is left free too: the
+        codeBlock read that accumulator
         at its file-order version, but nothing keeps the walk in file order
         between that writer and the other accumulator's writers, so the version
         it read need not be the one the walk gives it. Other produced variables
@@ -9070,23 +9226,21 @@ class StaticBuilder:
         participants = {
             name: self._variable_readers(name) | set(self._variable_item_writers(name)) for name in accumulators
         }
+        reordered_accumulators = self._reordered_accumulators()
+        late_valued = self._late_valued_writes()
         constraints: list[BoolRef] = []
         for var_name in sorted(accumulators):
             writers = self._variable_item_writers(var_name)
-            if (
-                self._unmodelled_writers(var_name)
-                or not all(self._plain_writer(writer) for writer in writers)
-                or any(
-                    self.item_details[writer]["control"] == "Textarea" and self._re_askable(writer)
-                    for writer in writers
-                )
-            ):
+            if self._unmodelled_writers(var_name) or not all(self._plain_writer(writer) for writer in writers):
                 continue
+            reordered = var_name in reordered_accumulators
             for name, version, context, value, deps in self._assignment_values:
-                if name != var_name:
+                if name != var_name or (reordered and context != "__init__"):
                     continue
                 current = self.z3_vars[_ssa_key(var_name, version)]
                 if value is not None and value.sort() != current.sort():
+                    value = None
+                if (var_name, version) in late_valued:
                     value = None
                 if value is not None and context != "__init__" and any(
                     dep.startswith("var:")
@@ -9107,6 +9261,58 @@ class StaticBuilder:
                 constraints.extend(_gated_write(current, value, before, self._writer_ran(context)))
         self._accumulator_constraints = constraints
         return constraints
+
+    def _reordered_accumulators(self) -> frozenset[str]:
+        """Accumulators with a writer the walk may skip at its place and ask
+        later (``_asked_late``) that has a later writer of the same
+        accumulator in navigation order (#2835): the walk can run that write
+        after the later writer's, so neither base may chain their versions in
+        file order (``_accumulator_reachability``, ``get_full_base``). Empty
+        until the build is done, since re-askability reads every write."""
+        if not self._built:
+            return frozenset()
+        if self._reordered is None:
+            position = self._navigation_index()
+            reordered = set()
+            for var_name in self.accumulator_variables():
+                writers = self._variable_item_writers(var_name)
+                last = max((position.get(writer, -1) for writer in writers), default=-1)
+                if any(position.get(writer, -1) < last and self._asked_late(writer, var_name) for writer in writers):
+                    reordered.add(var_name)
+            self._reordered = frozenset(reordered)
+        return self._reordered
+
+    def _asked_late(self, writer: str, var_name: str) -> bool:
+        """Whether the walk may ask ``writer`` of accumulator ``var_name``
+        after its place, as its chain sees it: ``_re_askable``, except for a
+        climbing counter (``_climbing_counters``, #2839), whose writers the
+        walk always asks at their place. Every late read (``_late_written``)
+        keeps ``_re_askable``."""
+        return var_name not in self._climbing_counters() and self._re_askable(writer)
+
+    def _late_valued_writes(self) -> frozenset[tuple[str, int]]:
+        """``(accumulator, version)`` of each write whose chain is kept but
+        whose writer the walk may skip at its place and ask later
+        (``_asked_late``; only the last writer, else the accumulator is
+        reordered) and whose value reads anything but the accumulator itself
+        (#2835): asked late, the block reads that variable or answer as a later
+        item left it, not at the file-order version the value was lowered at,
+        so where it ran the version is free. Its own accumulator is safe to
+        read: no writer of it runs after its place."""
+        if not self._built:
+            return frozenset()
+        if self._late_valued is None:
+            reordered = self._reordered_accumulators()
+            self._late_valued = frozenset(
+                (name, version)
+                for name, version, context, _value, deps in self._assignment_values
+                if name in self.accumulator_variables()
+                and name not in reordered
+                and context != "__init__"
+                and self._asked_late(context, name)
+                and deps - {f"var:{name}"}
+            )
+        return self._late_valued
 
     def _unmodelled_writers(self, var_name: str) -> list[str]:
         """Items whose codeBlock changes ``var_name`` in a way no SSA version
@@ -9232,9 +9438,31 @@ class StaticBuilder:
         Example: If var1 = q1.outcome + q2.outcome (from codeBlocks),
         and q1 ∈ [0,10], q2 ∈ [10,20], then var1 ∈ [10,30].
         Without codeBlock constraints, var1 would be unconstrained.
+
+        An accumulator the walk may write out of file order
+        (``_reordered_accumulators``, #2835) keeps its codeBlock versions free
+        here too: its readers read the file-order prefix, which the chain of
+        gated writes would pin to a value no walk need give it. A write that
+        may read a later state (``_late_valued_writes``) keeps only its
+        skipped side.
         """
+        reordered = self._reordered_accumulators()
+        late_valued = self._late_valued_writes()
+        dropped: set[int] = set()
+        freed: list[BoolRef] = []
+        for var_name, writes in self._variable_write_constraints.items():
+            for version, current, before, ran, written in writes:
+                if var_name in reordered or (var_name, version) in late_valued:
+                    dropped.update(id(constraint) for constraint in written)
+                if (var_name, version) in late_valued:
+                    # The skipped side still holds: a block that did not run
+                    # leaves the version it found.
+                    freed.extend(_gated_write(current, None, before, ran))
         all_constraints = (
-            list(self.domain_constraints) + list(self.codeblock_constraints) + self._held_answer_constraints()
+            list(self.domain_constraints)
+            + [constraint for constraint in self.codeblock_constraints if id(constraint) not in dropped]
+            + freed
+            + self._held_answer_constraints()
         )
         return self._conjoin(all_constraints)
 
