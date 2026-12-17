@@ -1,22 +1,33 @@
 """
 QMLTopology - the asking order and the dependency graph behind it.
 
-The interview's order is the one ``asking_order`` computes from the
-questionnaire text alone (a census of what each condition and codeBlock reads
-and may bind, the D91 accumulator rule, a stable cycle-tolerant Kahn order
-that breaks a cycle only at one of its own edges). This class is the one
-surface every reader of the order uses: ``FlowProcessor`` freezes
+The interview asks items in file order (owner decision 2026-12-16), so
+``topological_order`` is the questionnaire's item list as written. This class
+is the one surface every reader of the order uses: ``FlowProcessor`` freezes
 ``topological_order`` into a survey's navigation path, ``StaticBuilder``
 lowers its conditions and codeBlocks in it, and the diagram IR, guard tree,
-path-based validation and scorecard read it. It needs no solver model, so the
-builder reads it before it lowers anything, and the model and the walk agree
+path-based validation and scorecard read it, so the model and the walk agree
 on the order by construction.
+
+What the conditions wait for comes from ``asking_order``, computed from the
+text alone (a census of what each condition and codeBlock reads and may bind,
+and the D91 accumulator rule). It is a diagnosis, not an order: an item
+written before what it waits for is a ``file_order_conflict``, a set of items
+waiting for each other a ``dependency_cycle``, and ``dependency_order`` (the
+order the file would satisfy every condition in) feeds the proposed order and
+the scorecard's order coherence.
 """
 
 import logging
 from collections import deque
+from functools import cached_property
 
-from askalot_qml.core.asking_order import AskingOrder, asking_order
+from askalot_qml.core.asking_order import (
+    AskingOrder,
+    OrderConflict,
+    asking_order,
+    file_order_conflicts,
+)
 from askalot_qml.models.qml_state import QMLState
 
 
@@ -26,9 +37,10 @@ class QMLTopology:
 
     ``dependencies`` maps each item to the items it waits for (variables
     resolved through every binder, accumulators read in file order),
-    ``topological_order`` is the asking order (always total: cycle members
-    keep file order at their natural place), and ``cycles`` holds one closed
-    path per cycle the order broke.
+    ``topological_order`` is the asking order (file order),
+    ``dependency_order`` the stable Kahn order of ``dependencies`` (``None``
+    when they are cyclic), and ``cycles`` holds one closed path per set of
+    items that wait for each other.
     """
 
     def __init__(self, questionnaire_state: QMLState):
@@ -42,11 +54,20 @@ class QMLTopology:
             for dep in deps:
                 if dep in self.reverse_dependencies:
                     self.reverse_dependencies[dep].add(item_id)
-        self.topological_order: list[str] = list(self.asking.order)
+        self.topological_order: list[str] = list(self.items)
+        self.dependency_order: list[str] | None = (
+            None if self.asking.dependency_order is None else list(self.asking.dependency_order)
+        )
         self.cycles: list[list[str]] = [list(cycle) for cycle in self.asking.cycles]
         self.has_cycles: bool = self.asking.has_cycles
         for number, cycle in enumerate(self.cycles, 1):
             self.logger.warning(f"  Cycle {number}: {' -> '.join(cycle)}")
+
+    @cached_property
+    def file_order_conflicts(self) -> tuple[OrderConflict, ...]:
+        """The items written before what their conditions wait for
+        (``asking_order.file_order_conflicts``), computed once."""
+        return file_order_conflicts(self.asking)
 
     @property
     def accumulators(self) -> frozenset[str]:
@@ -54,8 +75,7 @@ class QMLTopology:
         return self.asking.accumulators
 
     def get_topological_order(self) -> list[str]:
-        """The asking order: always total, cycle members in file order at
-        their natural place (``has_cycles`` says whether a cycle was broken)."""
+        """The asking order: file order."""
         return self.topological_order.copy()
 
     def get_cycles(self) -> list[list[str]]:
@@ -244,9 +264,9 @@ class QMLTopology:
             if rev_deps:
                 lines.append(f"  {item_id} is depended on by: {', '.join(sorted(rev_deps))}")
 
-        if self.topological_order:
-            lines.append("\n📋 Topological Order (Kahn's Algorithm):")
-            lines.append(f"  {' -> '.join(self.topological_order)}")
+        if self.dependency_order:
+            lines.append("\n📋 Dependency Order (Kahn's Algorithm; the asking order is file order):")
+            lines.append(f"  {' -> '.join(self.dependency_order)}")
 
         # Components
         components = self.get_components()

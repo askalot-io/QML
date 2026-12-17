@@ -834,13 +834,13 @@ class TestSolverBudget:
     def test_a_withheld_budget_answers_a_remembered_gate_unknown(self):
         """A gate solved before the model was withheld (#2829) is not given
         its old answer again: the later ask is unknown, recorded undecided."""
-        from askalot_qml.z3.solver_budget import SolverBudget
+        from askalot_qml.z3.solver_budget import WITHHELD_LOWERING, SolverBudget
         from z3 import Int, Solver, sat, unknown
 
         budget = SolverBudget()
         solver = Solver()
         assert budget.check_gate(solver, Int("x") > 0, scope="s", item_id="a", what="reachability") == sat
-        budget.withhold()
+        budget.withhold(WITHHELD_LOWERING)
 
         assert budget.check_gate(solver, Int("x") > 0, scope="s", item_id="b", what="reachability") == unknown
         assert budget.undecided == {"b": ["reachability"]}

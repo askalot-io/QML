@@ -100,8 +100,16 @@ _COMPOUND_READS = {"m": ("{c}", "m."), "r": ("r.outcome",), "g": ("g.outcome",)}
 
 #: The findings that say an ALWAYS verdict is withheld or may not hold: the
 #: two inexact kinds, a read of a name that may be unbound there, and a
-#: dependency cycle (the walk's order is then not the model's).
-_WITHHELD = {"inexact_condition", "skipped_condition", "undefined_name", "uninitialized_read", "dependency_cycle"}
+#: dependency cycle or a file-order conflict (a condition then reads an
+#: answer the walk has not asked yet, which the model reads as given).
+_WITHHELD = {
+    "inexact_condition",
+    "skipped_condition",
+    "undefined_name",
+    "uninitialized_read",
+    "dependency_cycle",
+    "file_order_conflict",
+}
 
 #: Conditions outside the verified grammar, over a read ``{o}`` of an earlier
 #: answer or a variable (``{a}``: an earlier answer only). Each runs at runtime.

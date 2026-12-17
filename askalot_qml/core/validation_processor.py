@@ -2,7 +2,7 @@
 ValidationProcessor - Validation Mode Implementation for QML Static Validation
 
 This processor handles static validation of questionnaires:
-- Uses topological order + ItemClassifier for Z3 validation
+- Uses the asking order (file order) + ItemClassifier for Z3 validation
 - Determines item availability (ALWAYS/CONDITIONALLY/NEVER)
 - Determines postcondition effects (TAUTOLOGICAL/CONSTRAINING/INFEASIBLE)
 - Generates graph data with classification colors for visualization
@@ -39,7 +39,6 @@ from askalot_qml.core.asking_order import (
     GIVE_WAY_WITH,
     OrderConflict,
     ProposedOrder,
-    file_order_conflicts,
     proposed_order,
 )
 from askalot_qml.core.controls import label_keys
@@ -53,6 +52,7 @@ from askalot_qml.predicate_ast import (
     outcome_ref_name,
 )
 from askalot_qml.z3.item_classifier import ItemClassifier
+from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
 from askalot_qml.z3.static_builder import StaticBuilder
 
 
@@ -1528,12 +1528,33 @@ class ValidationProcessor:
         """
         budget = self.engine.static_builder.solver_budget
         issues: list[dict[str, Any]] = []
+        if budget.withheld_reason == WITHHELD_READS_AHEAD:
+            # A condition is asked before an item it waits for, so the walk
+            # reads that answer as not given yet while the model reads it as
+            # given: nothing is claimed. The ``file_order_conflict`` error
+            # already blocks publication and says how to fix the order, so
+            # this is a warning, one for the questionnaire.
+            return [
+                {
+                    "item_id": None,
+                    "severity": "warning",
+                    "type": "undecided_check",
+                    "message": (
+                        "An item is asked before what its conditions read, so the logic "
+                        "check claims nothing about any item: every item is treated as "
+                        "possibly shown and every check as possibly failing."
+                    ),
+                    "suggestion": (
+                        "Reorder the items as the file_order_conflict errors say, then "
+                        "check again."
+                    ),
+                }
+            ]
         if budget.withheld:
             # Every check was withheld because the model was lowered out of
             # its walk's order (#2829), which the builder's invariant guard
-            # reports and the shared asking order prevents (owner 2026-12-16:
-            # reported as ``undecided_check``): one finding for the questionnaire, not
-            # one per item, because the cause is the model, not an item.
+            # reports: one ``undecided_check`` for the questionnaire, not one
+            # per item, because the cause is the model, not an item.
             # No check was made, so, as when the time budget runs out, a
             # real error may be missing: ``validation_incomplete`` blocks
             # publication (owner, 2026-12-16).
@@ -2233,16 +2254,15 @@ class ValidationProcessor:
           the linear-integer domain), never a false block.
         - **Level 3 — dependency cycles** (computed at engine init, free):
           ``dependency_cycle`` ERROR per cycle — a variable feedback loop makes
-          evaluation order ambiguous. The topology linearizes cycles so the
-          runtime does not crash, but the author must break the loop.
+          evaluation order ambiguous; the author must break the loop.
         - **File order** (free, from the same asking order): a
           ``file_order_conflict`` ERROR per item written before what it
           reads.
         - **Level 4 — accumulated dead code** (``PathBasedValidator``, O(items²)
           solver work): ``accumulated_dead_code`` WARNING per item that is
           CONDITIONAL per-item yet unreachable once predecessor postconditions
-          accumulate. WARNING (not error) because the analysis is
-          topological-order-dependent; gated behind ``deep`` so it never slows the
+          accumulate. WARNING (not error) because the analysis depends on the
+          asking order; gated behind ``deep`` so it never slows the
           interactive validate loop (only the publish gate opts in).
 
         Each level is wrapped defensively (log + skip on failure) so a single
@@ -2255,51 +2275,55 @@ class ValidationProcessor:
         issues: list[dict[str, Any]] = []
         builder = self.engine.static_builder
 
-        # Level 2 — global satisfiability F := B ∧ ∧(P_i ⇒ Q_i).
+        # Level 2 — global satisfiability F := B ∧ ∧(P_i ⇒ Q_i). A build whose
+        # every check is withheld answers it ``unknown`` unsolved; the one
+        # ``undecided_check`` names that cause, and a ``global_unknown`` beside it
+        # would tell the author to simplify postconditions that were never solved.
         try:
-            gf = GlobalFormula(builder)
-            result = gf.check()
-            if result.status == "UNSAT":
-                conflicting = gf.get_conflicting_items()
-                where = (
-                    f" The conflict involves: {', '.join(conflicting)}."
-                    if conflicting
-                    else ""
-                )
-                issues.append(
-                    {
-                        "item_id": None,
-                        "severity": "error",
-                        "type": "global_unsat",
-                        "message": (
-                            "The questionnaire has no valid completion: accumulated "
-                            "postconditions conflict, so every respondent is trapped at "
-                            f"runtime (global formula B ∧ ∧(Pᵢ ⇒ Qᵢ) is UNSAT).{where}"
-                        ),
-                        "suggestion": (
-                            "Relax or remove the conflicting postconditions so at least "
-                            "one set of answers satisfies every reachable item's "
-                            "postcondition simultaneously."
-                        ),
-                    }
-                )
-            elif result.status == "UNKNOWN":
-                issues.append(
-                    {
-                        "item_id": None,
-                        "severity": "warning",
-                        "type": "global_unknown",
-                        "message": (
-                            "Global satisfiability could not be decided by the solver, so "
-                            "the questionnaire's soundness is unproven (it may or may not "
-                            "have a valid completion)."
-                        ),
-                        "suggestion": (
-                            "Simplify the postcondition logic (fewer non-linear or deeply "
-                            "nested constraints) so the solver can decide it."
-                        ),
-                    }
-                )
+            if not builder.solver_budget.withheld:
+                gf = GlobalFormula(builder)
+                result = gf.check()
+                if result.status == "UNSAT":
+                    conflicting = gf.get_conflicting_items()
+                    where = (
+                        f" The conflict involves: {', '.join(conflicting)}."
+                        if conflicting
+                        else ""
+                    )
+                    issues.append(
+                        {
+                            "item_id": None,
+                            "severity": "error",
+                            "type": "global_unsat",
+                            "message": (
+                                "The questionnaire has no valid completion: accumulated "
+                                "postconditions conflict, so every respondent is trapped at "
+                                f"runtime (global formula B ∧ ∧(Pᵢ ⇒ Qᵢ) is UNSAT).{where}"
+                            ),
+                            "suggestion": (
+                                "Relax or remove the conflicting postconditions so at least "
+                                "one set of answers satisfies every reachable item's "
+                                "postcondition simultaneously."
+                            ),
+                        }
+                    )
+                elif result.status == "UNKNOWN":
+                    issues.append(
+                        {
+                            "item_id": None,
+                            "severity": "warning",
+                            "type": "global_unknown",
+                            "message": (
+                                "Global satisfiability could not be decided by the solver, so "
+                                "the questionnaire's soundness is unproven (it may or may not "
+                                "have a valid completion)."
+                            ),
+                            "suggestion": (
+                                "Simplify the postcondition logic (fewer non-linear or deeply "
+                                "nested constraints) so the solver can decide it."
+                            ),
+                        }
+                    )
         except Exception as e:
             self.logger.warning(f"Global satisfiability check failed: {e}", exc_info=True)
 
@@ -2402,7 +2426,7 @@ class ValidationProcessor:
         in that order has no conflict; the validation answer carries the
         whole order as ``proposed_order``.
         """
-        conflicts = file_order_conflicts(self.engine.topology.asking)
+        conflicts = self.engine.topology.file_order_conflicts
         if not conflicts:
             return []
         proposal = self.get_proposed_order()

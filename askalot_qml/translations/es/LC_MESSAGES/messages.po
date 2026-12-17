@@ -282,6 +282,9 @@ msgstr "Ningún encuestado puede completar el cuestionario"
 msgid "Not graded: the logic check classified no items."
 msgstr "Sin evaluar: la comprobación lógica no clasificó ningún elemento."
 
+msgid "Not graded: an item is asked before what its conditions read, so the logic check classified no item."
+msgstr "Sin evaluar: un elemento se formula antes de lo que leen sus condiciones, por lo que la comprobación lógica no clasificó ningún elemento."
+
 msgid ""
 "Not graded: the logic check could not follow the order an interview asks "
 "the items in, so it classified no item."

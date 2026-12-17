@@ -15,7 +15,10 @@ Tests ``askalot_qml.core.asking_order`` (the census, its graph and its order):
 - a block precondition's reads apply to each member, ``iterateOver`` orders a
   Roster's members, and a codeBlock storing into an answer waits for what
   the stored value reads
-- two items gated on what the other writes are a cycle, linearized in file order
+- two items gated on what the other writes are a cycle with no dependency
+  order; the Kahn order of a cyclic graph is none, and two blocks that wait
+  for each other through an acyclic item graph get no whole-block order and
+  no proposed order
 - a Textarea that reads and writes a counter like its siblings is one of
   its accumulator's participants
 - the result is the same for two calls and for items whose keys are written in
@@ -87,6 +90,7 @@ from askalot_qml.core.asking_order import (
     GIVE_WAY_WITH,
     LateRead,
     OrderConflict,
+    _block_order,
     _ordered,
     _rewritten,
     asking_order,
@@ -94,6 +98,7 @@ from askalot_qml.core.asking_order import (
     file_order_conflicts,
     proposed_order,
     soft_edges,
+    stable_order,
 )
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.models.qml_state import QMLState
@@ -127,13 +132,13 @@ def _doc(*items: str, code_init: str = "", block_pre: str = "") -> str:
 
 
 def _order(text: str) -> list[str]:
-    return list(asking_order(_state(text)).order)
+    return list(asking_order(_state(text)).dependency_order)
 
 
 def test_a_reader_between_two_writers_waits_for_the_later_one():
     computed = asking_order(_state((_FIXTURES / "b390" / "1989-later-writer-asked-first.qml").read_text()))
     # ``q`` stands first and reads ``x``, which codeInit sets and ``t`` sets again.
-    assert computed.order == ("t", "q", "r")
+    assert computed.dependency_order == ("t", "q", "r")
     assert computed.dependencies["q"] == {"t"}
     assert computed.dependencies["r"] == {"q", "t"}
     assert not computed.accumulators and not computed.has_cycles
@@ -142,7 +147,7 @@ def test_a_reader_between_two_writers_waits_for_the_later_one():
 def test_the_block_counter_keeps_file_order_with_its_accumulator():
     computed = asking_order(_state((_FIXTURES / "b390" / "1891-block-counter.qml").read_text()))
     assert computed.accumulators == {"negative_count"}
-    assert computed.in_file_order and not computed.has_cycles
+    assert (computed.dependency_order == computed.census.items) and not computed.has_cycles
 
 
 def test_a_textarea_gate_waits_for_the_answer_it_reads():
@@ -180,7 +185,7 @@ def test_codeinit_bindings_add_no_item():
     text = _doc(_item("g", pre="limit > 1"), _item("q"), code_init="limit = 3")
     computed = asking_order(_state(text))
     assert computed.census.binders["limit"] == (CODE_INIT,)
-    assert computed.dependencies["g"] == set() and computed.in_file_order
+    assert computed.dependencies["g"] == set() and (computed.dependency_order == computed.census.items)
 
 
 def test_a_block_precondition_applies_to_each_member():
@@ -191,7 +196,7 @@ def test_a_block_precondition_applies_to_each_member():
     )
     computed = asking_order(_state(text))
     assert computed.dependencies["m1"] == {"q"} and computed.dependencies["m2"] == {"q"}
-    assert computed.order == ("q", "m1", "m2")
+    assert computed.dependency_order == ("q", "m1", "m2")
 
 
 def test_iterate_over_orders_the_roster_members():
@@ -202,17 +207,17 @@ def test_iterate_over_orders_the_roster_members():
     )
     computed = asking_order(_state(text))
     assert computed.dependencies["inner"] == {"k"}
-    assert computed.order == ("k", "inner")
+    assert computed.dependency_order == ("k", "inner")
 
 
 def test_a_store_into_an_answer_waits_for_what_it_reads():
     text = _doc(_item("s", code="t.outcome = w.outcome"), _item("t"), _item("w"))
     computed = asking_order(_state(text))
     assert computed.dependencies["s"] == {"w"}
-    assert computed.order == ("t", "w", "s")
+    assert computed.dependency_order == ("t", "w", "s")
 
 
-def test_two_items_gated_on_each_others_writes_are_a_cycle_in_file_order():
+def test_two_items_gated_on_each_others_writes_are_a_cycle_with_no_dependency_order():
     text = _doc(
         _item("pa", pre="vb > 0", code="va = 1"),
         _item("pb", pre="va > 0", code="vb = 1"),
@@ -221,7 +226,7 @@ def test_two_items_gated_on_each_others_writes_are_a_cycle_in_file_order():
     computed = asking_order(_state(text))
     assert computed.has_cycles and computed.cycles == (("pa", "pb", "pa"),)
     assert not computed.accumulators
-    assert computed.order == ("pa", "pb")
+    assert computed.dependency_order is None
 
 
 def test_the_order_is_the_same_for_two_calls_and_another_key_order():
@@ -232,7 +237,7 @@ def test_the_order_is_the_same_for_two_calls_and_another_key_order():
     shuffled = copy.deepcopy(loaded)
     shuffled["items"] = [dict(reversed(list(item.items()))) for item in shuffled["items"]]
     assert asking_order(QMLState(shuffled)).dependencies == first.dependencies
-    assert asking_order(QMLState(shuffled)).order == first.order
+    assert asking_order(QMLState(shuffled)).dependency_order == first.dependency_order
 
 
 def test_a_textarea_counting_like_the_others_joins_the_accumulator():
@@ -246,7 +251,7 @@ def test_a_textarea_counting_like_the_others_joins_the_accumulator():
     )
     computed = asking_order(_state(text))
     assert computed.accumulators == {"x"}
-    assert computed.order == ("a", "b") and not computed.has_cycles
+    assert computed.dependency_order == ("a", "b") and not computed.has_cycles
 
 
 def _loop_reader(loop: str) -> str:
@@ -283,14 +288,14 @@ def test_an_augmented_store_into_an_answer_in_a_loop_waits_for_the_answer():
     text = _doc(_item("a", code="for i in [0]:\n    g.outcome += 1"), _item("g"))
     computed = asking_order(_state(text))
     assert computed.dependencies["a"] == {"g"}
-    assert computed.order == ("g", "a")
+    assert computed.dependency_order == ("g", "a")
 
 
 def test_a_codeblock_read_of_a_later_answer_is_reported_and_proposed_first():
     text = _doc(_item("q", code="total = w.outcome + 1"), _item("w"))
     computed = asking_order(_state(text))
     proposal = proposed_order(computed)
-    assert computed.order == ("q", "w")
+    assert computed.dependency_order == ("q", "w")
     assert proposal.late_reads == (LateRead(reader="q", name="w", variable=False, suppliers=("w",), conditions=()),)
     assert proposal.order == ("w", "q") and proposal.differs
 
@@ -331,7 +336,7 @@ def test_a_binder_a_condition_reads_stays_in_file_order_and_is_reported():
     conditioned = [(edge.reader, edge.supplier) for edge in soft_edges(computed.census, computed.accumulators) if edge.conditions]
     assert conditioned == [("q", "w")]
     assert computed.dependencies["q"] == set()
-    assert computed.order == ("q", "w", "r") and not computed.has_cycles
+    assert computed.dependency_order == ("q", "w", "r") and not computed.has_cycles
     proposal = proposed_order(computed)
     [late] = proposal.late_reads
     assert (late.reader, late.name, late.conditions) == ("q", "w", ("r",))
@@ -348,7 +353,7 @@ def test_a_binder_reading_a_variable_another_block_sets_gives_way():
     )
     computed = asking_order(_state(text))
     assert proposed_order(computed).give_way == {("q", "p"): GIVE_WAY_CODE}
-    assert computed.order == ("q", "p", "r")
+    assert computed.dependency_order == ("q", "p", "r")
 
 
 def test_a_read_closing_a_cycle_stays_a_late_read_and_names_the_cycle():
@@ -356,7 +361,7 @@ def test_a_read_closing_a_cycle_stays_a_late_read_and_names_the_cycle():
     # no order honours both, and no dependency cycle is claimed.
     text = _doc(_item("q", code="total = w.outcome + 1"), _item("w", pre="total > 0"), code_init="total = 0")
     computed = asking_order(_state(text))
-    assert computed.order == ("q", "w") and not computed.has_cycles
+    assert computed.dependency_order == ("q", "w") and not computed.has_cycles
     proposal = proposed_order(computed)
     [late] = proposal.late_reads
     assert (late.reader, late.name, late.suppliers, late.conditions) == ("q", "w", ("w",), ("w",))
@@ -372,7 +377,7 @@ def test_of_two_contradicting_conditioned_reads_the_one_keeping_file_order_is_pr
     )
     computed = asking_order(_state(text))
     proposal = proposed_order(computed)
-    assert computed.order == proposal.order == ("a", "b", "r1", "r2") and not computed.has_cycles
+    assert computed.dependency_order == proposal.order == ("a", "b", "r1", "r2") and not computed.has_cycles
     assert [(late.reader, late.name) for late in proposal.late_reads] == [("a", "b")]
     assert proposal.give_way == {("a", "b"): GIVE_WAY_CYCLE}
 
@@ -380,7 +385,7 @@ def _adopted(items: dict[str, str], init: str) -> tuple[tuple[str, ...], tuple[s
     """``(proposal, the order of the file rewritten in it, that file's proposal)``."""
     proposal = proposed_order(asking_order(_state(_doc(*items.values(), code_init=init)))).order
     adopted = asking_order(_state(_doc(*(items[item] for item in proposal), code_init=init)))
-    return proposal, adopted.order, proposed_order(adopted).order
+    return proposal, adopted.dependency_order, proposed_order(adopted).order
 
 
 def test_a_proposed_order_is_asked_and_proposed_again_once_adopted():
@@ -441,7 +446,7 @@ def test_a_proposed_edge_that_gave_way_is_honoured_once_a_later_one_moves_the_pa
         code_init="t = 0\nsub = 0\nother = 0",
     )
     computed = asking_order(_state(text))
-    assert computed.order == ("a", "r", "b", "q", "c")
+    assert computed.dependency_order == ("a", "r", "b", "q", "c")
     proposal = proposed_order(computed)
     assert proposal.order == ("a", "q", "r", "b", "c") and proposal.give_way == {}
 
@@ -458,7 +463,7 @@ def test_the_proposal_leaves_a_sum_pair_the_conditions_swapped_and_is_stable():
     }
     computed = asking_order(_state(_doc(*items.values(), code_init="total = 0")))
     proposal = proposed_order(computed)
-    assert computed.order == ("b", "r", "s", "w", "a") and proposal.order == computed.order
+    assert computed.dependency_order == ("b", "r", "s", "w", "a") and proposal.order == computed.dependency_order
     adopted = asking_order(_state(_doc(*(items[i] for i in proposal.order), code_init="total = 0")))
     assert proposed_order(adopted).order == proposal.order
 
@@ -476,7 +481,7 @@ def test_a_read_of_an_unset_variable_is_not_proposed_away_from_its_binder():
     for source in (text, text.replace("x = 0", "x = 0\n    z = 0")):
         computed = asking_order(_state(source))
         proposal = proposed_order(computed)
-        assert computed.order == proposal.order == ("b", "w", "r")
+        assert computed.dependency_order == proposal.order == ("b", "w", "r")
         assert proposal.give_way[("b", "w")] == GIVE_WAY_CODE
 
 def test_a_store_at_an_index_read_of_a_later_answer_stays_a_visible_late_read():
@@ -492,7 +497,7 @@ def test_a_store_at_an_index_read_of_a_later_answer_stays_a_visible_late_read():
     )
     computed = asking_order(_state(text))
     assert "w" not in computed.census.graph["var:values"]
-    assert computed.order == ("q", "w", "r")
+    assert computed.dependency_order == ("q", "w", "r")
     assert [(late.reader, late.name) for late in proposed_order(computed).late_reads] == [("q", "w")]
 
 
@@ -507,7 +512,7 @@ def test_a_read_after_a_store_that_may_not_run_is_a_read_of_the_answer():
     assert computed.census.code_reads["q"] == {"w"}
     # The read is ``w``'s answer, but ``q`` stores into it: no simple block,
     # so it is reported, not moved (moving it would overwrite the answer).
-    assert proposed_order(computed).give_way == {("q", "w"): GIVE_WAY_CODE} and computed.order == ("q", "w", "r")
+    assert proposed_order(computed).give_way == {("q", "w"): GIVE_WAY_CODE} and computed.dependency_order == ("q", "w", "r")
     # A store every run makes still answers the read that follows it, and a
     # read in the storing statement's own value is before the store.
     plain = asking_order(_state(_doc(_item("q", code="w.outcome = 1\ntotal = w.outcome"), _item("w"))))
@@ -535,7 +540,7 @@ def test_a_cycle_of_conditions_is_still_recorded_beside_a_late_read():
     )
     computed = asking_order(_state(text))
     assert computed.cycles == (("pa", "pb", "pa"),)
-    assert computed.order == ("q", "w", "r", "pa", "pb")
+    assert computed.dependency_order is None
     assert [(late.reader, late.name) for late in proposed_order(computed).late_reads] == [("q", "w")]
 
 def test_a_binder_edge_carrying_a_subtotal_past_a_later_binder_gives_way():
@@ -552,7 +557,7 @@ def test_a_binder_edge_carrying_a_subtotal_past_a_later_binder_gives_way():
     )
     computed = asking_order(_state(text))
     assert proposed_order(computed).give_way == {("r", "q"): GIVE_WAY_CODE}
-    assert computed.order == ("a", "r", "b", "q", "c") and not computed.has_cycles
+    assert computed.dependency_order == ("a", "r", "b", "q", "c") and not computed.has_cycles
     assert [(late.reader, late.name) for late in proposed_order(computed).late_reads] == [("r", "q")]
 
 
@@ -598,7 +603,7 @@ def test_a_running_total_and_a_questionnaire_without_code_yield_nothing():
         # ``r``'s gate reads ``total``, which ``b`` sets again after it: a
         # file-order conflict, so the proposal is the order that asks ``b``
         # first, and no codeBlock read adds to it.
-        assert proposal.late_reads == () and proposal.order == computed.order
+        assert proposal.late_reads == () and proposal.order == computed.dependency_order
 
 
 def test_a_name_a_comprehension_or_a_loop_binds_is_not_a_code_read():
@@ -652,7 +657,7 @@ def test_each_name_a_code_unit_binds_or_never_evaluates_is_no_read_and_a_store_i
     [late] = proposed_order(asking_order(_state(late_index))).late_reads
     assert (late.reader, late.name) == ("r", "w")
     answer_index = asking_order(_state(_doc(_item("r", code="m.outcome[w.outcome] = 1"), _item("w"), _item("m"))))
-    assert answer_index.census.code_reads["r"] == {"w"} and answer_index.order == ("w", "r", "m")
+    assert answer_index.census.code_reads["r"] == {"w"} and answer_index.dependency_order == ("w", "r", "m")
 
 
 def test_a_running_sum_added_to_inside_a_loop_is_read_in_file_order_too():
@@ -755,10 +760,12 @@ def test_a_sum_keeps_file_order_among_all_its_readers_and_binders_in_the_proposa
 
 
 def _give_way_of(items: list[str], init: str) -> tuple[tuple[str, ...], tuple[str, ...], dict]:
-    """``(asking order, proposed order, why each proposed edge gave way)``."""
+    """``(dependency order, proposed order, why each proposed edge gave
+    way)``; a cyclic questionnaire has no dependency order, and its file
+    order stands in, which is what it proposes."""
     computed = asking_order(_state(_doc(*items, code_init=init)))
     proposal = proposed_order(computed)
-    return computed.order, proposal.order, dict(proposal.give_way)
+    return computed.dependency_order or computed.census.items, proposal.order, dict(proposal.give_way)
 
 def test_the_third_review_shapes_keep_file_order_with_the_reason():
     """Each shape the third cross-model review found crashing or overwriting
@@ -868,7 +875,7 @@ def test_a_read_of_a_variable_set_only_later_stays_a_reported_late_read():
         _item("q", code="total = x + 1"), _item("p", code="x = p.outcome"), _item("r", pre="total > 0"),
         code_init="total = 0",
     )))
-    assert computed.order == ("q", "p", "r") and proposed_order(computed).give_way == {("q", "p"): GIVE_WAY_CODE}
+    assert computed.dependency_order == ("q", "p", "r") and proposed_order(computed).give_way == {("q", "p"): GIVE_WAY_CODE}
     assert [(late.reader, late.name) for late in proposed_order(computed).late_reads] == [("q", "x")]
 
 
@@ -881,7 +888,7 @@ def test_a_proposal_no_rewrite_reproduces_is_withdrawn(monkeypatch):
     monkeypatch.setattr(module, "_rewritten", lambda found, order: real(found, tuple(reversed(tuple(order)))))
     computed = asking_order(_state(_doc(_item("q", code="total = w.outcome + 1"), _item("w"))))
     proposal = proposed_order(computed)
-    assert proposal.order == computed.order == ("q", "w") and proposal.advice is None
+    assert proposal.order == computed.dependency_order == ("q", "w") and proposal.advice is None
     assert proposal.give_way == {("q", "w"): module.GIVE_WAY_UNSTABLE}
 
 
@@ -934,7 +941,7 @@ def test_a_proposal_never_moves_an_item_out_of_its_block():
     )
     computed = asking_order(_state(text))
     proposal = proposed_order(computed)
-    assert proposal.order == computed.order
+    assert proposal.order == computed.dependency_order
     assert proposal.give_way[("q", "w")] == GIVE_WAY_BLOCK
 
 
@@ -992,7 +999,7 @@ def test_a_late_codeblock_read_is_measured_against_file_order():
     # ``r``'s gate waits for ``t``, so the dependency order asks ``s`` before
     # ``r``; the file writes ``s`` after ``r``, so ``r``'s read of it is late.
     computed = asking_order(_state(_doc(_item("r", pre="t.outcome > 0", code="x = s.outcome"), _item("s"), _item("t"))))
-    assert computed.order == ("s", "t", "r")
+    assert computed.dependency_order == ("s", "t", "r")
     assert proposed_order(computed).late_reads == (
         LateRead(reader="r", name="s", variable=False, suppliers=("s",), conditions=()),
     )
@@ -1045,3 +1052,27 @@ def test_a_block_read_ahead_is_fixed_by_moving_the_whole_block():
     )
     proposal = proposed_order(asking_order(_state(text)))
     assert proposal.clears and proposal.advice == ["p", "s", "d", "a", "r"]
+
+
+def test_the_kahn_order_of_a_cyclic_graph_is_none():
+    assert stable_order(("a", "b", "c"), {"a": {"b"}, "b": {"a"}}) is None
+    assert stable_order(("a", "b", "c"), {"a": {"c"}}) == ["b", "c", "a"]
+
+
+def test_two_blocks_waiting_on_each_other_through_acyclic_items_get_no_whole_block_order():
+    """``a2`` reads ``b1`` and ``b2`` reads ``a1``: no item waits for itself,
+    but block A waits for block B and B for A, so no order keeps both blocks
+    whole. The conflict is reported, and nothing is proposed."""
+    text = (
+        'qmlVersion: "2.0"\nquestionnaire:\n  title: T\n  blocks:\n'
+        "    - id: A\n      title: A\n      items:\n"
+        + _item("a1") + _item("a2", pre="b1.outcome == 1")
+        + "    - id: B\n      title: B\n      items:\n"
+        + _item("b1") + _item("b2", pre="a1.outcome == 1")
+    )
+    computed = asking_order(_state(text))
+    assert not computed.has_cycles and computed.dependency_order == ("a1", "b1", "a2", "b2")
+    assert _block_order(computed.census, computed.dependencies) is None
+    assert [conflict.reader for conflict in file_order_conflicts(computed)] == ["a2"]
+    proposal = proposed_order(computed)
+    assert not proposal.clears and proposal.advice is None

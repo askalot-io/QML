@@ -6,9 +6,9 @@ This suite exercises the U5 deliverable of the block-kind collapse plan
 end-to-end via inline `kind: Group` QML, the real loader, the topology
 builder, and the FlowProcessor. The Sample kind is gone (collapsed into an
 optional `count` on Group); there is no randomization and no frozen per-block
-order. The draw order is the global ``navigation_path`` FILTERED to the
-block's inner item ids — a projection, NOT a positional slice (global
-stable-Kahn can interleave another block's items between this Group's items).
+order. The draw order is the global ``navigation_path`` (file order)
+FILTERED to the block's inner item ids — a projection, NOT a positional
+slice.
 
 Architecture under test:
 
@@ -410,11 +410,10 @@ questionnaire:
 
 # Non-contiguous-projection fixture. The capped Group {gA, gB} has count=2.
 # A FOREIGN item `f_mid` (in a later block) depends on gA, and gB depends on
-# f_mid. Stable-Kahn therefore emits gA → f_mid → gB, so the Group's two items
-# are NOT adjacent in navigation_path. A positional slice of the path would
-# pick up f_mid (wrong); only filtering to the block's members yields the
-# correct draw order [gA, gB]. The deps are all CROSS-BLOCK (f_mid is not a
-# sibling of gA/gB), so the capped-Group independence rule is satisfied.
+# f_mid, which is written after it: a file-order conflict. The walk asks gA,
+# skips gB at its place, asks f_mid and then gB, so the Group's two answers
+# are NOT adjacent. The deps are all CROSS-BLOCK (f_mid is not a sibling of
+# gA/gB), so the capped-Group independence rule is satisfied.
 QML_NONCONTIGUOUS = """
 qmlVersion: "2.0"
 questionnaire:
@@ -458,14 +457,14 @@ questionnaire:
 
 # C1 — late-eligibility fixture. Group `gb` {count:2, items:[a, c]}; `c`'s
 # precondition depends on the variable `g`, which `codeInit` sets to 0 and an
-# OUTER item `f` (in a block that sorts BETWEEN the two group members) sets to
-# 5 via its codeBlock. The cross-block dependency forces stable-Kahn to order
-# the navigation_path as [a, f, c], so `c` is NOT eligible at first block entry
-# (g still 0) but BECOMES eligible once the walk reaches and processes `f`.
+# OUTER item `f`, written after the Group, sets to 5 via its codeBlock: a
+# file-order conflict on `c`, which the validator blocks. The walk asks the
+# file as written, so `c` is NOT eligible at its place (g still 0) but BECOMES
+# eligible once the walk reaches and processes `f`.
 #
 # The frozen-at-entry draw evaluates `c` at first block entry (g=0 → ineligible),
 # never draws it, finalizes the block, and silently drops `c`. The on-reach
-# model evaluates `c` when the walk reaches it (after `f` ran g=5) → drawn.
+# model asks it again once `f` ran g=5, while a slot is free → drawn.
 QML_LATE_ELIGIBLE = """
 qmlVersion: "2.0"
 questionnaire:
@@ -549,7 +548,7 @@ questionnaire:
 
 class TestAE1NoCountAsksAll(unittest.TestCase):
     """A Group with `count` omitted asks every in-scope item, in canonical
-    (stable-Kahn) order — the old Sequence behavior."""
+    (file) order — the old Sequence behavior."""
 
     def test_no_count_group_asks_all_in_canonical_order(self):
         processor, state = _load(QML_NO_COUNT)
@@ -888,20 +887,17 @@ class TestBlockGuardGatesEveryItem(unittest.TestCase):
 
 
 class TestNonContiguousProjection(unittest.TestCase):
-    """A cross-block dependency forces a foreign item between the Group's two
-    items in navigation_path. The on-reach walk decides each member WHERE IT
-    SITS in the global order, so the interleaved foreign item is presented in
-    between and the Group's two members are still both drawn (count=2) in global
-    order — the on-reach analogue of "draw walks members only, not a positional
-    slice that would pick up the foreign item."""
+    """A Group member gated on an item written after the Group (a file-order
+    conflict, which the validator blocks) is skipped at its place and asked
+    again once that item runs, while a slot is free: the foreign item is
+    presented between the Group's two members, and both are still drawn
+    (count=2), in the order the walk reached them."""
 
     def test_group_items_non_contiguous_in_navigation_path(self):
         processor, state = _load(QML_NONCONTIGUOUS)
-        nav = state.get_navigation_path()
-        # gA → f_mid → gB: the Group's items are NOT adjacent — a positional
-        # slice between them would wrongly span the foreign f_mid.
-        self.assertLess(nav.index("gA"), nav.index("f_mid"))
-        self.assertLess(nav.index("f_mid"), nav.index("gB"))
+        # The walk asks the file as written: gB (which needs f_mid) is
+        # written before f_mid, a file-order conflict the validator blocks.
+        self.assertEqual(state.get_navigation_path(), ["gA", "gB", "f_mid", "q_tail"])
         # Observable proof (replaces the old _group_projection direct call): the
         # walk presents the foreign item BETWEEN the two Group members, and both
         # Group members are drawn — neither is dropped (frozen-at-entry would
@@ -943,16 +939,14 @@ class TestC1LateEligibleMember(unittest.TestCase):
     outer item ran, so it never drew the late-eligible member and finalized the
     block — silently dropping the question. The evaluate-on-reach model checks
     eligibility when the forward walk reaches the member, by which point the
-    outer item's codeBlock has run (navigation_path is the stable-Kahn order, so
-    every dependency precedes the member).
+    outer item's codeBlock has run (a member skipped at its place is asked
+    again while a slot is free).
     """
 
     def test_late_eligible_member_is_presented_for_answering(self):
         processor, state = _load(QML_LATE_ELIGIBLE)
-        # nav order is [a, f, c]: the cross-block dep forces f between a and c.
-        nav = state.get_navigation_path()
-        self.assertLess(nav.index("a"), nav.index("f"))
-        self.assertLess(nav.index("f"), nav.index("c"))
+        # The walk asks the file as written: c, which needs f, before f.
+        self.assertEqual(state.get_navigation_path(), ["a", "c", "f"])
 
         # answer a, then f (codeBlock sets g=5), then c MUST be presented for a
         # real answer — not merely shown as an isLast recap with outcome=None.

@@ -222,6 +222,7 @@ from askalot_qml.core.validation_processor import (
     _none_unsafe_item_references,
 )
 from askalot_qml.models.qml_state import QMLState
+from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
 from askalot_qml.z3.static_builder import StaticBuilder
 from z3 import Int
 
@@ -594,19 +595,25 @@ class TestUninitializedVariableRead:
         draw the other member instead, so the read can still find the
         variable unset."""
         issues = _uninitialized_read_issues(
-            _item("reader", '          postcondition:\n            - predicate: "x == 2"\n              hint: h\n'),
-            blocks="    - id: grp\n      count: 1\n      items:\n" + _item("first") + _item("w", _code("x = 1")),
+            _item("start"),
+            blocks="    - id: grp\n      count: 1\n      items:\n" + _item("first") + _item("w", _code("x = 1"))
+            + "    - id: later\n      items:\n"
+            + _item("reader", '          postcondition:\n            - predicate: "x == 2"\n              hint: h\n'),
         )
         assert [i["item_id"] for i in issues] == ["reader"]
 
-    def test_a_read_before_its_only_assignment_in_the_file_waits_for_it(self):
+    def test_a_read_before_its_only_assignment_in_the_file_is_a_file_order_conflict(self):
         """A condition waits for every codeBlock that may bind what it reads,
-        wherever it sits in the file, so ``q_z`` is asked first and the read
-        always sees its assignment."""
-        found = _uninitialized_reads(
-            _item("q_b", _gate("threshold > 10")), _item("q_z", _code("threshold = 20"))
+        wherever it sits in the file; the file asks ``q_b`` first, so the
+        read is a ``file_order_conflict`` (which blocks), not an
+        uninitialized read."""
+        qml = (
+            "questionnaire:\n  title: t\n  blocks:\n    - id: main\n      items:\n"
+            + _item("q_b", _gate("threshold > 10")) + _item("q_z", _code("threshold = 20"))
         )
-        assert found == set()
+        issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+        assert [i["item_id"] for i in issues if i["type"] == "file_order_conflict"] == ["q_b"]
+        assert [i for i in issues if i["type"] == "uninitialized_read"] == []
 
     def test_a_one_branch_assignment_is_flagged(self):
         found = _uninitialized_reads(
@@ -882,9 +889,11 @@ class TestFileOrderConflict:
 
     def test_a_failing_conflict_check_is_validation_incomplete_not_silence(self):
         qml = _main_block(_item("q2", _gate("q5.outcome == 2")), _item("q5"))
-        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
-        with patch("askalot_qml.core.validation_processor.file_order_conflicts", side_effect=RuntimeError("boom")):
+        with patch("askalot_qml.core.qml_topology.file_order_conflicts", side_effect=RuntimeError("boom")):
+            processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
             issues = processor.to_issues()
+        # The builder fails closed too: an unchecked order withholds every verdict.
+        assert processor.engine.static_builder.solver_budget.withheld_reason == WITHHELD_READS_AHEAD
         assert "file_order_conflict" not in [i["type"] for i in issues]
         [incomplete] = [i for i in issues if i["type"] == "validation_incomplete"]
         assert incomplete["severity"] == "error"

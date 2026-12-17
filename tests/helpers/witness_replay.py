@@ -211,8 +211,10 @@ def _free_skips(builder: StaticBuilder, gates: dict[str, BoolRef | None]) -> set
 def replay_gates(doc: dict[str, Any]) -> list[Replay]:
     """Both witnesses of the exact CONDITIONAL gate of every item of the loaded
     questionnaire ``doc``, replayed through the runtime. Nothing for a
-    questionnaire that is not ``replayable`` or whose items form a dependency
-    cycle (its walk order is not the model's), and nothing for a gate whose
+    questionnaire that is not ``replayable`` or whose file order asks a
+    condition before what it waits for (a dependency cycle or a file-order
+    conflict: the walk reads that answer as not given yet, the model as
+    given), and nothing for a gate whose
     showing rests on a skip the model leaves free (``_free_skips``)."""
     replays: list[Replay] = []
     if not replayable(doc):
@@ -221,7 +223,7 @@ def replay_gates(doc: dict[str, Any]) -> list[Replay]:
     logging.disable(logging.CRITICAL)
     try:
         processor = ValidationProcessor(QMLState(copy.deepcopy(doc)))
-        if any(issue["type"] == "dependency_cycle" for issue in processor.to_issues()):
+        if any(issue["type"] in {"dependency_cycle", "file_order_conflict"} for issue in processor.to_issues()):
             return replays
         classes = processor.get_item_classifications()
         builder = processor.engine.static_builder

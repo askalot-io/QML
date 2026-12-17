@@ -283,6 +283,7 @@ from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.models.qml_state import QMLState
 from askalot_qml.z3.item_classifier import ItemClassifier
+from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
 from askalot_qml.z3.static_builder import StaticBuilder
 from tests.helpers.block_counter import NO_YES, counter_questionnaire
 from tests.helpers.flow_walker import walk_and_answer
@@ -3052,19 +3053,23 @@ class TestCodeBlockControlFlow(unittest.TestCase):
 _NEVER_BLANK_RADIO = {"control": "Radio", "labels": {1: "A", 2: "B"}}
 
 
-def _later_writer_asked_first(q_code: str, *, t_code: str = "x = 1", q_gate: str | None = "x >= 0") -> StaticBuilder:
-    """#1989: ``q``, ``t``, ``r`` in file order. ``q``'s gate reads ``x``,
-    which only ``t`` writes, so the walk asks ``t`` first; ``q``'s codeBlock
-    *q_code* derives ``flag`` from ``x`` and ``r`` checks ``flag == 1``."""
+def _later_writer_asked_first(
+    q_code: str, *, t_code: str = "x = 1", q_gate: str | None = "x >= 0", writer_first: bool = True
+) -> StaticBuilder:
+    """#1989: ``q``'s gate reads ``x``, which only ``t`` writes; ``q``'s
+    codeBlock *q_code* derives ``flag`` from ``x`` and ``r`` checks
+    ``flag == 1``. Written ``t``, ``q``, ``r`` (the order the gate needs), or
+    with ``writer_first=False`` ``q``, ``t``, ``r``, a file-order conflict."""
 
     def radio(item_id: str, **extra) -> dict:
         post = [{"predicate": f"{item_id}.outcome is not None"}, *extra.pop("post", [])]
         return {"id": item_id, "postcondition": post, "input": _NEVER_BLANK_RADIO, **extra}
 
     q = radio("q", codeBlock=q_code, **({"precondition": [{"predicate": q_gate}]} if q_gate else {}))
+    t = radio("t", codeBlock=t_code)
     return StaticBuilder(
         create_questionnaire(
-            [q, radio("t", codeBlock=t_code), radio("r", post=[{"predicate": "flag == 1"}])],
+            [*((t, q) if writer_first else (q, t)), radio("r", post=[{"predicate": "flag == 1"}])],
             code_init="x = 0\nflag = 0",
         )
     )
@@ -3074,16 +3079,27 @@ def _later_writer_asked_first(q_code: str, *, t_code: str = "x = 1", q_gate: str
 @pytest.mark.z3
 class TestCodeStateFollowsNavigationOrder(unittest.TestCase):
     """#1989: conditions and codeBlocks are lowered in the walk's navigation
-    order, so SSA versions are numbered as the walk runs them: ``q`` reads
-    ``t``'s ``x = 1``, which the walk runs first, not codeInit's ``x = 0``, so
-    ``r``'s ``flag == 1`` is not INFEASIBLE."""
+    order (file order), so SSA versions are numbered as the walk runs them:
+    written after ``t``, ``q`` reads ``t``'s ``x = 1``, not codeInit's
+    ``x = 0``, so ``r``'s ``flag == 1`` is not INFEASIBLE. Written before
+    ``t``, ``q``'s gate reads ahead of the walk: a file-order conflict, and
+    the model claims nothing."""
 
-    def test_a_straight_line_read_sees_the_later_writer(self):
+    def test_a_straight_line_read_sees_the_earlier_writer(self):
         builder = _later_writer_asked_first("flag = x")
 
         self.assertEqual(builder.topology.get_topological_order(), ["t", "q", "r"])
         # t runs first and sets x = 1; q's gate may still skip it (the model
         # does not decide ``x >= 0`` there), leaving flag 0: CONSTRAINING.
+        self.assertEqual(_invariant(builder, "r"), "CONSTRAINING")
+
+    def test_a_gate_written_before_its_writer_withholds_every_verdict(self):
+        builder = _later_writer_asked_first("flag = x", writer_first=False)
+
+        self.assertEqual(builder.topology.get_topological_order(), ["q", "t", "r"])
+        self.assertEqual(builder._lowered_order, ["q", "t", "r"])
+        self.assertEqual([c.reader for c in builder.topology.file_order_conflicts], ["q"])
+        self.assertEqual(builder.solver_budget.withheld_reason, WITHHELD_READS_AHEAD)
         self.assertEqual(_invariant(builder, "r"), "CONSTRAINING")
 
     def test_a_branch_read_sees_the_later_writer(self):
@@ -3126,20 +3142,22 @@ class TestCodeStateFollowsNavigationOrder(unittest.TestCase):
         self.assertEqual(list(builder._submission_versions), ["t", "q", "r"])
         self.assertEqual(builder._submission_versions["q"]["x"], 1)
 
-    def test_a_questionnaire_already_in_walk_order_is_built_once(self):
-        """With no gate on x, the walk keeps file order: q reads codeInit's x
-        (flag is 0) and r's check is INFEASIBLE, as the runtime agrees."""
-        builder = _later_writer_asked_first("flag = x", q_gate=None)
+    def test_a_codeblock_read_of_a_later_writer_reads_its_earlier_value(self):
+        """With no gate on x, q's read is a codeBlock read, which orders
+        nothing: q reads codeInit's x (flag is 0) and r's check is
+        INFEASIBLE, as the runtime agrees, with nothing withheld."""
+        builder = _later_writer_asked_first("flag = x", q_gate=None, writer_first=False)
 
         self.assertEqual(builder.topology.get_topological_order(), ["q", "t", "r"])
+        self.assertFalse(builder.solver_budget.withheld)
         self.assertEqual(_invariant(builder, "r"), "INFEASIBLE")
 
     def test_a_cycle_is_lowered_in_its_walks_order(self):
         """The #1989 shape plus two items gated on each other's answer: a real
         cycle (#1979), refused as a `dependency_cycle`. The build is lowered
-        in the walk's total order all the same (t before q), so the model
-        reads t's x as every walk does and nothing is withheld: r's check is
-        INFEASIBLE beside the cycle error, as on the acyclic shape."""
+        in file order all the same, so the model reads t's x as every walk
+        does and nothing is withheld: r's verdict beside the cycle error is
+        the acyclic shape's."""
         builder = _later_writer_asked_first("flag = x")
         for item_id, other in (("a", "b"), ("b", "a")):
             builder.state.get_all_items().append(
@@ -5009,19 +5027,18 @@ class TestBlankAnswer(unittest.TestCase):
 
 
     def test_an_items_own_postcondition_reads_variables_in_navigation_order(self):
-        """Codex on PR #1986: ``q`` reads ``x``, which ``t`` writes later in the
-        file, so the walk asks ``t`` first and ``x`` is 1 when ``q``'s check
-        runs: TAUTOLOGICAL, not the INFEASIBLE that the file-order snapshot
-        (``x`` still 0) gave."""
+        """Codex on PR #1986: ``q`` reads ``x``, which ``t`` writes before it,
+        so ``x`` is 1 when ``q``'s check runs: TAUTOLOGICAL, not the
+        INFEASIBLE that codeInit's ``x = 0`` would give."""
         builder = StaticBuilder(
             create_questionnaire(
                 [
+                    {"id": "t", "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}, "codeBlock": "x = 1"},
                     {
                         "id": "q",
                         "input": {"control": "Radio", "labels": {1: "A", 2: "B"}},
                         "postcondition": [{"predicate": "x == 1"}],
                     },
-                    {"id": "t", "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}, "codeBlock": "x = 1"},
                 ],
                 code_init="x = 0",
             )
@@ -5030,13 +5047,13 @@ class TestBlankAnswer(unittest.TestCase):
         self.assertEqual(_invariant(builder, "q"), "TAUTOLOGICAL")
 
     def test_an_open_variable_is_one_value_for_all_of_an_items_conditions(self):
-        """PR #1986 review: ``s`` and ``a`` write ``x`` in an order the walk
-        reverses, so no SSA version is ``x``'s value at ``q`` and ``q`` reads a
-        fresh Int. Its precondition and postcondition read the SAME one, so
-        ``x > 5`` then ``x < 3`` cannot both hold. The build lowers in the
-        walk's order, so the reversal is forced through the lowering order;
-        the model's verdicts are then withheld (#2829), and the formulas are
-        read directly."""
+        """PR #1986 review: ``s`` and ``a`` write ``x`` in an order the
+        lowering reverses, so no SSA version is ``x``'s value at ``q`` and
+        ``q`` reads a fresh Int. Its precondition and postcondition read the
+        SAME one, so ``x > 5`` then ``x < 3`` cannot both hold. The build
+        lowers in the walk's order (file order), so the reversal is forced
+        through the lowering order; the model's verdicts are then withheld
+        (#2829), and the formulas are read directly."""
         state = create_questionnaire(
             [
                 {"id": "a", "codeBlock": "x = 9", "input": {"control": "Radio", "labels": {1: "A", 2: "B"}}},
@@ -5049,7 +5066,7 @@ class TestBlankAnswer(unittest.TestCase):
         with unittest.mock.patch.object(StaticBuilder, "_lowering_order", lambda self: ["s", "a", "q"]):
             builder = StaticBuilder(state)
 
-        self.assertEqual(builder.topology.get_topological_order(), ["a", "s", "q"])
+        self.assertEqual(builder.topology.get_topological_order(), ["a", "q", "s"])
         self.assertTrue(builder.solver_budget.withheld)
 
         self.assertIn("x", builder._runtime_versions("q")[1])

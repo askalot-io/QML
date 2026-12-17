@@ -4,8 +4,8 @@
   "code_value_case": {"tight": 154, "total": 200},
   "checkbox_case": {"tight": 139, "total": 164},
   "compound_case": {"tight": 153, "total": 169},
-  "block_case": {"tight": 118, "total": 162},
+  "block_case": {"tight": 99, "total": 162},
   "controls_case": {"tight": 119, "total": 157},
   "roster_case": {"tight": 153, "total": 161},
-  "blank_case": {"tight": 145, "total": 171}
+  "blank_case": {"tight": 139, "total": 171}
 }

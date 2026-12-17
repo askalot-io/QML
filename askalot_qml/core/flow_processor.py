@@ -2,17 +2,15 @@
 FlowProcessor - Flow Mode Implementation for QML Navigation
 
 This processor handles runtime navigation for survey flow:
-- Uses pre-computed topological order from QMLTopology for navigation path
+- Walks the items in file order, the navigation path QMLTopology gives
 - Evaluates preconditions dynamically at runtime (NOT using Z3)
 - Optimized for performance (no expensive Z3 item classification during navigation)
 - Tracks full navigation history for robust backward navigation
 - Skips visited items when unvisited items remain ahead
 
 Architecture:
-1. Z3 Usage (initialization only):
-   - Builds dependency graph via StaticBuilder
-   - Detects cycles via QMLTopology
-   - Computes stable topological order (Kahn's algorithm)
+1. Initialization:
+   - Freezes the navigation path (file order, from QMLTopology) into the state
 
 2. Runtime Navigation (no Z3):
    - Iterates through pre-computed navigation path
@@ -452,16 +450,14 @@ class FlowProcessor:
     Flow mode processor for runtime survey navigation.
 
     Provides:
-    - Pre-computed topological navigation path
+    - A navigation path in file order, frozen at initialization
     - Graph data generation for flow visualization
     - Current item tracking and bidirectional navigation
     - Performance-optimized (no Z3 during navigation)
 
     Navigation strategy:
-    1. Initialization (uses Z3 once):
-       - Builds dependency graph from preconditions/postconditions/code blocks
-       - Detects cycles via Z3 satisfiability checking
-       - Computes stable topological order (Kahn's algorithm preserving QML order)
+    1. Initialization:
+       - Freezes the navigation path (file order) into the state
 
     2. Forward Navigation (no Z3):
        - Iterates through pre-computed navigation path
@@ -866,7 +862,7 @@ class FlowProcessor:
         Args:
             questionnaire_state: The questionnaire state object
         """
-        # Topological order is always available (cycle members linearized in file order)
+        # The walk asks in file order, frozen here for the survey's lifetime
         questionnaire_state.set_navigation_path(self.topology.topological_order)
         self.logger.info(f"Stored navigation path ({len(self.topology.topological_order)} items)")
 
@@ -1246,11 +1242,11 @@ class FlowProcessor:
         The draw is NOT frozen at entry. The forward walk
         (``_group_reach_decision``) evaluates each member's precondition *when it
         reaches the member in navigation_path order* and consumes one of the N
-        slots per asked member. This is the only correct model when a member's
-        precondition depends on a cross-block (outer) item that sorts BETWEEN
-        the Group's members in stable-Kahn order: such a member is ineligible at
-        first block entry but becomes eligible once the walk has run the outer
-        item (every dependency precedes the member in navigation_path).
+        slots per asked member. A member is judged where the walk reaches it,
+        never at first block entry, so one whose precondition reads an item
+        answered after the Group's first member (a file-order conflict, which
+        the validator blocks, in a survey started before it did) is not
+        decided before that item can have run.
 
         ``group_asked`` therefore becomes the RUNNING list of members the group
         has actually asked this pass (not a precomputed frozen draw). It starts
@@ -1474,7 +1470,7 @@ class FlowProcessor:
         Get the current item based on preconditions and navigation history.
 
         Forward navigation strategy:
-        1. Iterates through pre-computed navigation path (topological order)
+        1. Iterates through the navigation path (file order, frozen at init)
         2. Skips visited items if unvisited items remain ahead
         3. Evaluates preconditions dynamically via Python expressions (NOT Z3)
         4. Items with unsatisfied preconditions are skipped (not shown to user)
@@ -2170,9 +2166,9 @@ class FlowProcessor:
              postcondition failure) leave it unresolved — no history entry, no
              provenance — so it is asked in the flow (fail-safe, KTD5).
 
-        Ordering: because externals are processed in navigation order and
-        each one's history entry derives from the one before, an external item whose
-        codeBlock feeds a *later* external item resolves in dependency order.
+        Ordering: externals are processed in navigation order and each one's
+        history entry derives from the one before, so an external item's
+        codeBlock is seen by every external item after it.
 
         Idempotent via the ``external_inputs_applied`` sentinel — both runtimes
         re-construct the FlowProcessor on every call, so a re-entrant init must
@@ -2500,8 +2496,7 @@ class FlowProcessor:
     def get_navigation_path(self) -> list[str]:
         """The order this survey walks: the navigation path frozen into its
         state when it was first materialized (``_initialize_questionnaire``),
-        which a survey started before the asking order changed keeps. The
-        order computed now is the engine's ``get_topological_order``."""
+        which a survey started before the asking order changed keeps."""
         return list(self.state.get_navigation_path())
 
     def get_statistics(self) -> dict[str, Any]:
@@ -2520,7 +2515,6 @@ class FlowProcessor:
                 "flow_mode": True,
                 "navigation_path_length": len(navigation_path),
                 "navigation_path": navigation_path,
-                "can_use_topological_order": not self.engine.has_cycles(),
             }
         )
 
@@ -2536,7 +2530,6 @@ class FlowProcessor:
         stats = self.get_statistics()
         lines.append("\n📊 Flow Summary:")
         lines.append(f"  Navigation path length: {stats['navigation_path_length']}")
-        lines.append(f"  Using topological order: {stats['can_use_topological_order']}")
         lines.append(f"  Has cycles: {self.engine.has_cycles()}")
 
         if self.engine.has_cycles():

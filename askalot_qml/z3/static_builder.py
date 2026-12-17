@@ -64,7 +64,7 @@ from askalot_qml.z3.grammar import (
     outside_code_grammar,
     outside_grammar,
 )
-from askalot_qml.z3.solver_budget import SolverBudget
+from askalot_qml.z3.solver_budget import WITHHELD_LOWERING, WITHHELD_READS_AHEAD, SolverBudget
 
 #: The prefix of the Bool a None test mints per predicate (``_lower_none_test``):
 #: ``answered@{item_id}#{n}``; ``StaticBuilder.answered_mint`` says what each was minted for.
@@ -1740,8 +1740,8 @@ class StaticBuilder:
     This class provides the foundation for Z3-driven questionnaire analysis by:
     1. Creating SSA versions for all variable assignments
     2. Building Z3 constraints from preconditions, postconditions, and code blocks
-    3. Lowering them in the asking order its ``topology`` computes from the
-       text, the order the interview asks
+    3. Lowering them in the asking order its ``topology`` gives (file
+       order), the order the interview asks
     4. Providing compatibility interface for ItemClassifier
     """
 
@@ -2756,14 +2756,12 @@ class StaticBuilder:
     def _build(self):
         """Build SSA versioning and Z3 constraints from questionnaire state.
 
-        Conditions and codeBlocks are lowered in the walk's order, the asking
-        order ``topology`` computes from the text alone (``asking_order``):
-        SSA versions are numbered in the order the build lowers assignments,
-        and a read sees the version current at that point, so the lowering
-        must ask what the interview asks, in the order it asks it. The order
-        needs no solver model, so it is known before the first lowering and
-        no build can move it; a cyclic questionnaire is lowered in its total
-        order too (cycle members in file order at their natural place).
+        Conditions and codeBlocks are lowered in the walk's order, file order
+        (``topology``): SSA versions are numbered in the order the build
+        lowers assignments, and a read sees the version current at that
+        point, so the lowering must ask what the interview asks, in the order
+        it asks it. The order needs no solver model, so it is known before
+        the first lowering and no build can move it.
 
         A build that finds an answer some code leaves unverified
         (``_judge_answer_store``) read that answer as a number in everything
@@ -2776,7 +2774,9 @@ class StaticBuilder:
         The lowering order is still compared with the walk's afterwards
         (``_lowered_out_of_walk_order``): an invariant that holds by
         construction, kept because a model lowered in another order than its
-        walk would claim verdicts no walk shows (#2829).
+        walk would claim verdicts no walk shows (#2829). A questionnaire with
+        a file-order conflict withholds every verdict the same way
+        (``_walk_reads_ahead``).
         """
         with profile_block("z3_static_builder_build"):
             held = len(self._unverified_answers)
@@ -2786,7 +2786,9 @@ class StaticBuilder:
             if len(self._unverified_answers) != held or later:
                 self._build_until_settled(order)
             if self._lowered_out_of_walk_order():
-                self.solver_budget.withhold()
+                self.solver_budget.withhold(WITHHELD_LOWERING)
+            elif self._walk_reads_ahead():
+                self.solver_budget.withhold(WITHHELD_READS_AHEAD)
 
     def _lowering_order(self) -> list[str]:
         """The item order the build lowers conditions and codeBlocks in: the
@@ -2817,13 +2819,26 @@ class StaticBuilder:
         walk = self.topology.get_topological_order()
         return [i for i in self._lowered_order if i in members] != [i for i in walk if i in members]
 
+    def _walk_reads_ahead(self) -> bool:
+        """Whether the walk asks a condition before an item it waits for (a
+        ``file_order_conflict``, which blocks publishing). The walk then
+        reads that item's answer as not given yet, while the model reads it
+        as the answer submitted, so the model must claim nothing. A
+        conflict check that fails counts as one: the verdicts are withheld,
+        never trusted unchecked."""
+        try:
+            return bool(self.topology.file_order_conflicts)
+        except Exception:
+            self.logger.exception("File-order conflict check failed; withholding every verdict")
+            return True
+
     def _note_walk_order(self) -> bool:
         """Add the codeBlock reads this build's walk asks after the block's
         own item to ``_later_reads``, and say whether any is new, which calls
         for another build (#2775).
 
         The order is the one ``FlowProcessor`` walks (``topological_order``,
-        cycle members in file order), which the build lowers in too; a read
+        file order), which the build lowers in too; a read
         is recorded only as the build reaches it, so the pairs are known
         after a build."""
         place = self._navigation_index()
@@ -8462,8 +8477,8 @@ class StaticBuilder:
         return answers
 
     def _navigation_index(self) -> dict[str, int]:
-        """Each item's position in the walk's navigation order (the asking
-        order ``QMLTopology`` gives ``FlowProcessor`` and the build lowers in)."""
+        """Each item's position in the walk's navigation order (file order,
+        which ``QMLTopology`` gives ``FlowProcessor`` and the build lowers in)."""
         if self._navigation_positions is None:
             order = self.topology.get_topological_order()
             self._navigation_positions = {item: index for index, item in enumerate(order)}
@@ -8471,9 +8486,10 @@ class StaticBuilder:
 
     @property
     def topology(self):
-        """The questionnaire's ``QMLTopology``: the asking order computed from
-        the text alone, built once (``QMLEngine`` reads this one). It needs no
-        build, so the build lowers in it from the start."""
+        """The questionnaire's ``QMLTopology``: the asking order (file order)
+        and what its conditions wait for, from the text alone, built once
+        (``QMLEngine`` reads this one). It needs no build, so the build
+        lowers in it from the start."""
         if self._topology is None:
             # Local import: ``askalot_qml.core`` imports the engine, which imports this module.
             from askalot_qml.core.qml_topology import QMLTopology

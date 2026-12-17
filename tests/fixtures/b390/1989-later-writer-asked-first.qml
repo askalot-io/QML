@@ -1,8 +1,8 @@
-# #1989: A variable written by an item later in the file that the walk asks first.
-# Runtime: q's gate reads x, which t writes, so the walk asks t before q; t sets x, q copies
-# its answer into flag, and r's postcondition flag == 1 holds for a cyclist.
-# Why: The builder numbered SSA versions in file order, so q read codeInit's x = 0 and r's check
-# was INFEASIBLE (publish refused); the build now lowers in the walk's navigation order.
+# #1989: A condition reads a variable that an item later in the file writes.
+# Runtime: the walk asks the file as written, so q is asked before t sets x; q copies
+# codeInit's x = 0 into flag, and r's postcondition flag == 1 refuses every answer.
+# Why: q's gate waits for t, which is written after it: a blocking file_order_conflict on q,
+# whose proposed order asks t first. The model withholds its verdicts, so r stays CONSTRAINING.
 qmlVersion: "2.6.2"
 questionnaire:
   title: later writer asked first

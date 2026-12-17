@@ -6,7 +6,7 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
 - `version` is valid three-part semver
 - `QML_SCHEMA_VERSION` is read from (never hardcoded apart from) the schema
   file — the single-source-of-truth / no-drift guarantee
-- the current contract version is 2.9.2 (the 2.0.0 breaking collapse of block
+- the current contract version is 2.9.3 (the 2.0.0 breaking collapse of block
   kinds to Group + Roster, the 2.1.0 backward-compatible addition of the optional
   Roster `subjectFrom` key, the 2.1.1 PATCH tightening that closes the
   Item and Condition objects with `unevaluatedProperties: false`, the 2.2.0
@@ -18,8 +18,9 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
   the 2.7.0 backward-compatible optional `invented` postcondition marker, and
   the 2.8.0 backward-compatible optional Item `scale`, the 2.9.0
   structural form of that declaration, the 2.9.1 PATCH refusal of a
-  condition that can change an answer, and the 2.9.2 PATCH asking order
-  computed from the text alone)
+  condition that can change an answer, the 2.9.2 PATCH asking order
+  computed from the text alone, and the 2.9.3 PATCH file-order asking with
+  its blocking file-order conflict)
 - the schema version is independent of the askalot_qml package version
 - `$defs.Input` is closed (2.6.0): a misspelt or retired key is refused, while
   the keys stored documents carry (Textarea `minLength`, Switch `left` /
@@ -198,7 +199,20 @@ class TestSchemaVersionContract:
         # campaign-pinned versions; no verdict, cycle or accumulator moved,
         # and one dev head (no pinned version) is asked in another order, by
         # Textarea edges alone. eu1's stored versions were not compared.
-        assert QML_SCHEMA_VERSION == "2.9.2"
+        # 2.9.3 asks the items in file order (owner decisions 2026-12-16 and
+        # 2026-12-17): the walk and the validator follow the order the author
+        # wrote, and a condition written before an item it waits for is a
+        # blocking `file_order_conflict`, a read between two writers of a
+        # variable included. PATCH, as 2.9.1 was: no syntax changes, and a
+        # MAJOR bump would make the loader refuse every stored 2.x document,
+        # which would need the migration the owner ruled out. The refusal
+        # shipped first, so no version published since it is asked in
+        # another order; a blocked document stays blocked until its author
+        # reorders it, and none is rewritten. Checked 2026-12-17: 0 of 836 library templates blocked;
+        # 4 dev heads blocked, none pinned by a campaign (0 of 323 pinned
+        # versions) and none behind an in-progress survey; eu1 0 of 1 head, no
+        # campaigns. A survey already started keeps its stored order.
+        assert QML_SCHEMA_VERSION == "2.9.3"
 
     def test_schema_version_decoupled_from_package_version(self):
         # Decoupled by policy: a code-only release moves the package version

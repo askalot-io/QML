@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Questionnaire Markup Language",
-  "version": "2.9.2",
+  "version": "2.9.3",
   "type": "object",
   "required": [
     "qmlVersion",

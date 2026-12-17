@@ -49,6 +49,14 @@ CHECK_TIMEOUT_MS = 2_000
 #: Whole-analysis bound, in seconds, from the first check.
 TOTAL_SECONDS = 180.0
 
+#: Why a budget withholds every verdict: the model was lowered in another
+#: order than its walk asks (#2829), a fault of the checker.
+WITHHELD_LOWERING = "lowering_order"
+#: Why a budget withholds every verdict: the walk asks a condition before an
+#: item it waits for (a file-order conflict), a fault of the questionnaire.
+WITHHELD_READS_AHEAD = "reads_ahead"
+
+
 class SolverBudget:
     """Bounds every solver check of one analysis and remembers what it left undecided."""
 
@@ -73,19 +81,27 @@ class SolverBudget:
         #: caused. The solver and the formula are held so neither id can be
         #: reused by another object while it is a key here.
         self._gate_answers: dict[tuple[str, int, int], tuple[Solver, BoolRef, CheckSatResult]] = {}
-        #: Set by ``withhold``: the model itself cannot be stood behind, so
-        #: every check answers ``unknown`` unsolved and nothing is claimed.
-        self.withheld = False
+        #: Set by ``withhold``: why the model itself cannot be stood behind
+        #: (``WITHHELD_LOWERING`` or ``WITHHELD_READS_AHEAD``), so every check
+        #: answers ``unknown`` unsolved and nothing is claimed.
+        self.withheld_reason: str | None = None
 
-    def withhold(self) -> None:
+    @property
+    def withheld(self) -> bool:
+        """Whether ``withhold`` was called."""
+        return self.withheld_reason is not None
+
+    def withhold(self, reason: str) -> None:
         """Answer every later check ``unknown`` without solving it.
 
         The builder calls it when its model was lowered in an order its own
-        walk does not follow (#2829): the versions a read sees are then not
-        the walk's, so any verdict, error or proof, could be wrong. Each check
-        is still recorded as undecided, so the finding says what was withheld.
+        walk does not follow (#2829), or when the walk asks a condition
+        before an item it waits for (a file-order conflict): what a read sees
+        is then not the walk's, so any verdict, error or proof, could be
+        wrong. Each check is still recorded as undecided, so the finding says
+        what was withheld. ``reason`` says which of the two it was.
         """
-        self.withheld = True
+        self.withheld_reason = reason
 
     def end_by(self, deadline: float) -> None:
         """Bring the whole-analysis deadline forward to ``deadline`` (``time.monotonic``).

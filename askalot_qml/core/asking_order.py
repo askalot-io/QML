@@ -1,12 +1,14 @@
 """
-The asking order of a questionnaire, computed from its text alone.
+What a questionnaire's conditions wait for, computed from its text alone.
 
-The interview asks items in a dependency order: a condition is evaluated only
-after the answers it reads and the codeBlocks that may bind the variables it
-reads, and every tie goes to file order. This module derives that order from
-the loaded questionnaire without building any solver model, so the order
-depends on nothing but the text (no SSA version, no verified/unverified
-judgement, no build order).
+The interview asks items in file order (owner decision 2026-12-16): the walk
+and the solver model follow the order the author wrote, so an author reading
+the file sees what respondents get. A condition must therefore come after
+the answers it reads and the codeBlocks that may bind the variables it
+reads. This module derives what each condition waits for from the loaded
+questionnaire without building any solver model, so the result depends on
+nothing but the text (no SSA version, no verified/unverified judgement, no
+build order), and reports where the file breaks it.
 
 It walks the questionnaire once and records, per unit (codeInit, each item's
 conditions, each codeBlock), what the unit reads and what it may bind or store
@@ -34,10 +36,13 @@ cycle with a writer later in the file, is an accumulator (the block counter):
 its readers see only the writers before them in the file, and its writers keep
 file order among its participants. A Textarea's gate takes part like any other, so a
 Textarea that reads and writes a counter makes it an accumulator even where
-the builder, which lowers no Textarea gate, sees none. The order is a stable Kahn order that
-always asks the earliest-in-file item whose dependencies are met; a cycle is
-broken at one of its own edges, so the order stays total and cycle members
-keep file order at their natural place.
+the builder, which lowers no Textarea gate, sees none. The dependency order
+(``AskingOrder.dependency_order``) is the stable Kahn order that always takes
+the earliest-in-file item whose dependencies are met: the order the file
+would satisfy every condition in. It orders nothing at runtime. A cyclic
+questionnaire has none; each set of items that wait for each other is
+reported with one closed path (``dependency_cycles``, the
+``dependency_cycle`` error).
 
 A read of a ``for`` loop's own target inside the loop's body reads that
 loop's binding, so it makes no edge to the name's other binders
@@ -47,10 +52,10 @@ An item that waits for an item written later in the file is a file-order
 conflict (``file_order_conflicts``, the blocking ``file_order_conflict``
 error): the author must write what a condition reads before the condition
 (owner decision 2026-12-17), a read between two writers of a variable
-included. An acyclic questionnaire has none exactly when its stable order
-is file order.
-An accumulator's reads and an edge inside a dependency cycle are none; the
-cycle has its own error.
+included. An acyclic questionnaire has none exactly when its dependency
+order is file order. An accumulator's reads of its later writers are no
+conflict, and neither is an edge inside a dependency cycle, which has its
+own error.
 
 What a codeBlock reads orders nothing here (owner decision 2026-12-17,
 "warnings only"), since moving an item away from where the author wrote it
@@ -66,9 +71,9 @@ in file order. A read of a running sum some codeBlock builds (``x += …``)
 waits only for the binders before it, so a subtotal copied midway stays
 one.
 
-This is the only source of the order: ``QMLTopology`` wraps it, the walk
-freezes it into a survey's navigation path, and ``StaticBuilder`` lowers its
-conditions and codeBlocks in it.
+``QMLTopology`` wraps it: its ``topological_order`` is file order, which the
+walk freezes into a survey's navigation path and ``StaticBuilder`` lowers
+its conditions and codeBlocks in; its ``dependency_order`` is this one.
 ``tests/integration/test_asking_order_agrees_with_the_build.py`` holds the
 census to cover every read the lowering performs, with the same
 accumulators, on every fixture and fuzz seed. It imports no solver.
@@ -104,7 +109,7 @@ class Census:
     that one binding's value, enclosing ``if`` tests and indices read, since
     the accumulator rule follows only the bindings before a reader.
     ``code_reads`` feeds only the late reads and the proposed order, never
-    the asking order.
+    the dependencies.
     """
 
     items: tuple[str, ...]
@@ -153,26 +158,27 @@ class Census:
 
 @dataclass(frozen=True)
 class AskingOrder:
-    """The order the items are asked in, and what decides it.
+    """What a questionnaire's conditions wait for. The items are asked in
+    file order (``census.items``); this is the diagnosis of that order.
 
     ``dependencies`` maps every item to the items it waits for, after the
-    accumulator rule. ``cycles`` holds one closed path per cycle the order
-    broke (``[a, b, a]``), so ``has_cycles`` is whether the graph is cyclic.
+    accumulator rule. ``dependency_order`` is their stable Kahn order, the
+    order the file would have to be written in for every condition to come
+    after what it reads; ``None`` for a cyclic questionnaire, which no order
+    satisfies. ``cycles`` holds one closed path per set of items that wait
+    for each other (``[a, b, a]``), so ``has_cycles`` is whether the graph
+    is cyclic.
     """
 
     census: Census
     dependencies: Mapping[str, frozenset[str]]
-    order: tuple[str, ...]
+    dependency_order: tuple[str, ...] | None
     cycles: tuple[tuple[str, ...], ...]
     accumulators: frozenset[str]
 
     @property
     def has_cycles(self) -> bool:
         return bool(self.cycles)
-
-    @property
-    def in_file_order(self) -> bool:
-        return self.order == self.census.items
 
 
 def bound_names(node: ast.AST) -> set[str]:
@@ -706,6 +712,15 @@ def resolved_dependencies(found: Census) -> dict[str, set[str]]:
     return result
 
 
+def cyclic_components(graph: Mapping[str, Iterable[str]]) -> list[set[str]]:
+    """The sets of nodes that wait for each other (each a strongly
+    connected component of two or more), in no particular order."""
+    members: dict[int, set[str]] = {}
+    for node, number in strongly_connected_components(graph).items():
+        members.setdefault(number, set()).add(node)
+    return list(members.values())
+
+
 def strongly_connected_components(graph: Mapping[str, Iterable[str]]) -> dict[str, int]:
     """Tarjan's algorithm, iterative: each node's component number. Only
     nodes on a component of two or more get one, so a node missing from the
@@ -854,14 +869,10 @@ def file_order_dependencies(found: Census, accumulators: set[str]) -> dict[str, 
     return result
 
 
-def stable_order(items: tuple[str, ...], dependencies: Mapping[str, Iterable[str]]) -> tuple[list[str], list[list[str]]]:
-    """``(order, cycles)``: the cycle-tolerant Kahn order that always takes
-    the earliest-in-file item whose dependencies are met. When none is, one
-    cycle among the rest is found (depth first, from the earliest item) and
-    broken where its first member in file order waits for its last, or, when
-    it does not, at the first member's own edge along the cycle, so only an
-    edge of the cycle is ever dropped; each cycle is recorded as a closed
-    path."""
+def stable_order(items: tuple[str, ...], dependencies: Mapping[str, Iterable[str]]) -> list[str] | None:
+    """The Kahn order of ``items`` that always takes the earliest-in-file
+    item whose dependencies are met, or ``None`` when some of them wait for
+    each other in a cycle (no order then satisfies every edge)."""
     position = {item: index for index, item in enumerate(items)}
     deps = {item: {d for d in dependencies.get(item, ()) if d in position} for item in items}
     dependents: dict[str, set[str]] = {item: set() for item in items}
@@ -871,44 +882,38 @@ def stable_order(items: tuple[str, ...], dependencies: Mapping[str, Iterable[str
     in_degree = {item: len(deps[item]) for item in items}
     heap = [(position[item], item) for item in items if in_degree[item] == 0]
     heapq.heapify(heap)
-    remaining = set(items)
     order: list[str] = []
-    cycles: list[list[str]] = []
-    while remaining:
-        while heap:
-            _, current = heapq.heappop(heap)
-            if current not in remaining:
-                continue
-            order.append(current)
-            remaining.remove(current)
-            for dependent in dependents[current]:
-                if dependent in remaining:
-                    in_degree[dependent] -= 1
-                    if in_degree[dependent] == 0:
-                        heapq.heappush(heap, (position[dependent], dependent))
-        if not remaining:
-            break
-        cycle = _find_cycle(items, remaining, deps)
+    while heap:
+        _, current = heapq.heappop(heap)
+        order.append(current)
+        for dependent in dependents[current]:
+            in_degree[dependent] -= 1
+            if in_degree[dependent] == 0:
+                heapq.heappush(heap, (position[dependent], dependent))
+    return order if len(order) == len(items) else None
+
+
+def dependency_cycles(items: tuple[str, ...], dependencies: Mapping[str, Iterable[str]]) -> list[list[str]]:
+    """One closed path (``[a, b, a]``) per set of items that wait for each
+    other (a strongly connected component of ``dependencies``), in file
+    order of each set's earliest member: the witness the ``dependency_cycle``
+    error names."""
+    position = {item: index for index, item in enumerate(items)}
+    deps = {item: {d for d in dependencies.get(item, ()) if d in position} for item in items}
+    cycles = []
+    for group in sorted(cyclic_components(deps), key=lambda group: min(position[item] for item in group)):
+        cycle = _find_cycle(items, group, deps)
         cycles.append([*cycle, cycle[0]])
-        ranked = sorted(cycle, key=position.__getitem__)
-        source, target = ranked[-1], ranked[0]
-        if source not in deps[target]:
-            # A member waits for the next one along the found path.
-            source = cycle[(cycle.index(target) + 1) % len(cycle)]
-        deps[target].discard(source)
-        dependents[source].discard(target)
-        in_degree[target] -= 1
-        if in_degree[target] == 0:
-            heapq.heappush(heap, (position[target], target))
-    return order, cycles
+    return cycles
 
 
-def _find_cycle(items: tuple[str, ...], remaining: set[str], deps: Mapping[str, set[str]]) -> list[str]:
-    """One cycle among ``remaining``, every one of which waits for another of
-    them, found depth first from the earliest remaining item in file order."""
+def _find_cycle(items: tuple[str, ...], members: set[str], deps: Mapping[str, set[str]]) -> list[str]:
+    """One cycle among ``members``, every one of which waits for another of
+    them (one strongly connected component), found depth first from its
+    earliest item in file order."""
     visited: set[str] = set()
     for start in items:
-        if start not in remaining or start in visited:
+        if start not in members or start in visited:
             continue
         path: list[str] = []
         on_path: set[str] = set()
@@ -919,7 +924,7 @@ def _find_cycle(items: tuple[str, ...], remaining: set[str], deps: Mapping[str, 
         while work:
             node, successors = work[-1]
             for nxt in successors:
-                if nxt not in remaining:
+                if nxt not in members:
                     continue
                 if nxt in on_path:
                     return path[path.index(nxt):]
@@ -932,24 +937,25 @@ def _find_cycle(items: tuple[str, ...], remaining: set[str], deps: Mapping[str, 
             else:
                 work.pop()
                 on_path.discard(path.pop())
-    raise AssertionError("every remaining item waits for another, so a cycle exists")
+    raise AssertionError("every member waits for another, so a cycle exists")
 
 
 def asking_order(state: Any) -> AskingOrder:
-    """The order the loaded questionnaire ``state`` is asked in (``AskingOrder``)."""
+    """What the loaded questionnaire ``state``'s conditions wait for (``AskingOrder``)."""
     return _ordered(census(state))
 
 
 def _ordered(found: Census) -> AskingOrder:
-    """The asking order of the questionnaire ``found`` is the census of."""
+    """The ``AskingOrder`` of the questionnaire ``found`` is the census of."""
     resolved = resolved_dependencies(found)
     accumulators = accumulators_of(found, resolved)
     dependencies = file_order_dependencies(found, accumulators) if accumulators else resolved
-    order, cycles = stable_order(found.items, dependencies)
+    order = stable_order(found.items, dependencies)
+    cycles = dependency_cycles(found.items, dependencies) if order is None else []
     return AskingOrder(
         census=found,
         dependencies={item: frozenset(deps) for item, deps in dependencies.items()},
-        order=tuple(order),
+        dependency_order=None if order is None else tuple(order),
         cycles=tuple(tuple(cycle) for cycle in cycles),
         accumulators=frozenset(accumulators),
     )
@@ -975,15 +981,15 @@ class OrderConflict:
 
 def file_order_conflicts(computed: AskingOrder) -> tuple[OrderConflict, ...]:
     """One ``OrderConflict`` per item that waits for an item later in the
-    file, in file order of the reader. Its dependencies are resolved as the
-    asking order's are, after the accumulator rule, so an accumulator's
+    file, in file order of the reader. Its dependencies are resolved as
+    ``AskingOrder.dependencies`` are, after the accumulator rule, so an accumulator's
     reads of its later writers are none. The reader's own codeBlock is left
     out (``_waited_for``'s ``own``): its conditions run before it, so what
     that codeBlock reads is a codeBlock read, which never blocks. A
     dependency on a name that is no item of the questionnaire is not one
     (``undefined_name`` reports it), and an edge inside a dependency cycle
-    is left to the cycle's own finding. An acyclic questionnaire with none
-    is asked in file order."""
+    is left to the cycle's own finding. An acyclic questionnaire has none
+    exactly when its dependency order is file order."""
     found = computed.census
     position = {item: index for index, item in enumerate(found.items)}
     component = strongly_connected_components(computed.dependencies)
@@ -1155,7 +1161,8 @@ def _try_group(
 def _keeps_blocks(found: Census, dependencies: Mapping[str, Iterable[str]]) -> bool:
     """Whether the order of ``dependencies`` keeps every block's items in one
     run (``_contiguous``)."""
-    return _contiguous(found, stable_order(found.items, dependencies)[0])
+    order = stable_order(found.items, dependencies)
+    return order is not None and _contiguous(found, order)
 
 
 def _block_order(found: Census, dependencies: Mapping[str, Iterable[str]]) -> tuple[str, ...] | None:
@@ -1171,14 +1178,14 @@ def _block_order(found: Census, dependencies: Mapping[str, Iterable[str]]) -> tu
         members[key].append(item)
         waits[key].update(keys[found.blocks.get(dep)] for dep in dependencies.get(item, ()) if dep in found.blocks)
         waits[key].discard(key)
-    order, cycles = stable_order(tuple(members), waits)
-    if cycles:
+    order = stable_order(tuple(members), waits)
+    if order is None:
         return None
     result: list[str] = []
     for key in order:
         inside = tuple(members[key])
-        within, loops = stable_order(inside, {item: set(dependencies.get(item, ())) & set(inside) for item in inside})
-        if loops:
+        within = stable_order(inside, {item: set(dependencies.get(item, ())) & set(inside) for item in inside})
+        if within is None:
             return None
         result.extend(within)
     return tuple(result)
@@ -1236,7 +1243,10 @@ def _breaks_a_pair(
 ) -> bool:
     """Whether the order of ``dependencies`` asks some ``(earlier, later)``
     pair's ``later`` first."""
-    place = {item: index for index, item in enumerate(stable_order(items, dependencies)[0])}
+    order = stable_order(items, dependencies)
+    if order is None:
+        return True
+    place = {item: index for index, item in enumerate(order)}
     return any(place[later] < place[earlier] for earlier, later in pairs)
 
 
@@ -1274,7 +1284,7 @@ class ProposedOrder:
     """The order to rewrite the file in: one with no file-order conflict
     that also honours the codeBlock reads it safely can.
 
-    ``order`` is the stable order of the asking order's dependencies plus the
+    ``order`` is the stable order of the dependencies plus the
     soft edges that fit, ``skipped`` the ``(reader, supplier)`` edges left
     out (``_try_edges``), and ``late_reads`` the codeBlock reads written
     before their supplier. ``written`` is the file order the proposal is
@@ -1282,8 +1292,9 @@ class ProposedOrder:
     it reorders distinct items, keeps every block in one run, and the file
     rewritten in it has no file-order conflict (``file_order_conflicts``). A cyclic
     questionnaire gets no proposal (``order`` is ``written``): no order
-    satisfies a cycle. Nothing at runtime reads it: an author who writes the
-    file in this order gets it asked so.
+    satisfies a cycle. Nothing at runtime reads it: the file is asked in the
+    order it is written, so an author who writes it in this order gets it
+    asked so.
     """
 
     order: tuple[str, ...]
@@ -1334,8 +1345,7 @@ def soft_edges(found: Census, accumulators: frozenset[str]) -> list[SoftEdge]:
     move an item. A variable some codeBlock accumulates into (it reads the
     variable while binding it, a running sum) is read in file order too: a
     read of it waits only for the binders before it in the file. It needs
-    only the census and its ``accumulators``, so the asking order takes its
-    conditioned-binder edges from it before it orders anything."""
+    only the census and its ``accumulators``."""
     position = {item: index for index, item in enumerate(found.items)}
     # Which items' conditions read each variable; which variables each (code
     # unit, read) binds; and which variables are bound from each variable,
@@ -1400,15 +1410,20 @@ def _waits_for(dependencies: Mapping[str, Iterable[str]], start: str, target: st
     return False
 
 
-def _proposal(computed: AskingOrder) -> tuple[list[str], dict[tuple[str, str], str]]:
-    """The asking order's dependencies plus each soft edge ``_try_edges``
-    honours over them, ordered; and why each other edge was skipped."""
+def _proposal(computed: AskingOrder, base: tuple[str, ...]) -> tuple[list[str], dict[tuple[str, str], str]]:
+    """The dependencies of the acyclic ``computed`` plus each soft edge
+    ``_try_edges`` honours over them, ordered; and why each other edge was
+    skipped. ``base`` is its dependency order. Every honoured edge closes no
+    cycle, so the order always exists."""
     found = computed.census
     edges = soft_edges(found, computed.accumulators)
     dependencies = {item: set(deps) for item, deps in computed.dependencies.items()}
     wanted = [(edge.reader, edge.supplier) for edge in edges if edge.supplier not in dependencies.get(edge.reader, ())]
-    skipped = _try_edges(found, dependencies, wanted, list(computed.order)) if wanted else {}
-    return stable_order(found.items, dependencies)[0], skipped
+    skipped = _try_edges(found, dependencies, wanted, list(base)) if wanted else {}
+    order = stable_order(found.items, dependencies)
+    if order is None:
+        raise AssertionError("an honoured soft edge closed a cycle")
+    return order, skipped
 
 
 def _rewritten(found: Census, order: Iterable[str]) -> Census:
@@ -1435,14 +1450,16 @@ GIVE_WAY_CYCLIC = "cyclic"
 
 def proposed_order(computed: AskingOrder) -> ProposedOrder:
     """The proposed order of ``computed``'s questionnaire (``ProposedOrder``):
-    the asking order's dependencies plus each soft edge ``_try_edges``
-    honours over them. The proposal is advice to rewrite the file, so it is
-    checked by rewriting: the census with its items in the proposed order
-    must be asked in it and propose it again. A proposal that is not is
-    replaced by the order that rewrite gives or proposes, a few times at
-    most; if none holds, the proposal is the dependency order (the asking
-    order), which keeps every hard edge, and the skipped reads say so
-    (``GIVE_WAY_UNSTABLE``). A cyclic questionnaire gets none: a late read
+    the dependencies plus each soft edge ``_try_edges`` honours over them.
+    The proposal is advice to rewrite the file, so it is checked by
+    rewriting: the census with its items in the proposed order must have
+    that order as its own dependency order and propose it again. A proposal
+    that is not is replaced by the order that rewrite gives or proposes, a
+    few times at most; if none holds, the proposal is the dependency order,
+    which keeps every hard edge, and the skipped reads say so
+    (``GIVE_WAY_UNSTABLE``). The check compares dependency orders, never
+    file order: the rewritten file is asked in its own file order whatever
+    it waits for. A cyclic questionnaire gets none: a late read
     on the cycle gives way to it (``GIVE_WAY_ON_CYCLE``), every other one to
     the cycle being there at all (``GIVE_WAY_CYCLIC``)."""
     found = computed.census
@@ -1462,22 +1479,29 @@ def proposed_order(computed: AskingOrder) -> ProposedOrder:
             for edge in edges
         }
     else:
-        order, skipped = _proposal(computed)
+        base = computed.dependency_order
+        if base is None:
+            raise AssertionError("an acyclic questionnaire has no dependency order")
+        order, skipped = _proposal(computed, base)
         candidate = tuple(order)
         for _ in range(4):
-            if candidate == computed.order:
+            if candidate == base:
                 break
             adopted = _ordered(_rewritten(found, candidate))
-            again, _ = _proposal(adopted)
-            if adopted.order == candidate and tuple(again) == candidate:
+            if adopted.dependency_order is None:
+                # Rewritten, the file waits in a cycle: no proposal holds.
+                candidate = base
+                break
+            again, _ = _proposal(adopted, adopted.dependency_order)
+            if adopted.dependency_order == candidate and tuple(again) == candidate:
                 converged = adopted
                 break
-            # Follow the rewrite: its order, or, when it is asked as written,
-            # what it proposes in turn.
-            candidate = adopted.order if adopted.order != candidate else tuple(again)
+            # Follow the rewrite: its dependency order, or, when that is the
+            # candidate itself, what it proposes in turn.
+            candidate = adopted.dependency_order if adopted.dependency_order != candidate else tuple(again)
         else:
-            candidate = computed.order
-        if candidate == computed.order and tuple(order) != computed.order:
+            candidate = base
+        if candidate == base and tuple(order) != base:
             skipped = {
                 **{(edge.reader, edge.supplier): GIVE_WAY_UNSTABLE for edge in edges},
                 **skipped,
@@ -1493,7 +1517,7 @@ def proposed_order(computed: AskingOrder) -> ProposedOrder:
     skipped = {edge: why for edge, why in skipped.items() if final[edge[1]] > final[edge[0]]}
     if candidate == found.items:
         rewritten = computed
-    elif converged is not None and converged.order == candidate:
+    elif converged is not None and converged.dependency_order == candidate:
         rewritten = converged
     else:
         rewritten = _ordered(_rewritten(found, candidate))

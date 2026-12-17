@@ -285,6 +285,9 @@ msgstr "Aucun répondant ne peut terminer le questionnaire"
 msgid "Not graded: the logic check classified no items."
 msgstr "Non noté : la vérification logique n'a classé aucun élément."
 
+msgid "Not graded: an item is asked before what its conditions read, so the logic check classified no item."
+msgstr "Non noté : un élément est posé avant ce que lisent ses conditions ; la vérification logique n'a donc classé aucun élément."
+
 msgid ""
 "Not graded: the logic check could not follow the order an interview asks "
 "the items in, so it classified no item."

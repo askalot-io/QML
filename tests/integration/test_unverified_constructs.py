@@ -126,6 +126,7 @@ from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.models.qml_state import SOURCE_RESPONDENT, QMLState
 from askalot_qml.z3 import ItemClassifier
+from askalot_qml.z3.solver_budget import WITHHELD_LOWERING
 from askalot_qml.z3.static_builder import UNMODELLED_FORM, StaticBuilder
 from z3 import Solver, sat, unsat
 
@@ -505,21 +506,6 @@ RAISE_BESIDE_AN_UNTRACKED_READ: dict[str, tuple[list[dict], dict[str, list], str
         ],
         {"a": [None, 1, 2], "b": [1], "g": [1]},
         "x = 0\n",
-    ),
-    "an_answer_a_condition_moves_later_in_the_walk": (
-        [
-            _radio_item(
-                "q",
-                postcondition=[
-                    {"predicate": "q.outcome is not None", "hint": "h"},
-                    {"predicate": "a.outcome == 1", "hint": "h"},
-                ],
-            ),
-            _radio_item("a", codeBlock="if a.outcome > 0 and not q.outcome:\n    v = 1\n", postcondition=[{"predicate": "a.outcome is not None", "hint": "h"}]),
-            _radio_item("g", postcondition=[{"predicate": "v == 1", "hint": "h"}]),
-        ],
-        {"q": [1, 2], "a": [1, 2], "g": [1]},
-        "v = 0\n",
     ),
     "a_copy_of_a_variable_a_branch_set": (
         [
@@ -2790,7 +2776,9 @@ def test_a_scalar_the_file_puts_first_and_the_walk_asks_later_is_none_too() -> N
 _CHECK = "            - predicate: '{}'\n              hint: h\n"
 
 #: The shapes whose builds, while the order came from the lowering, each asked
-#: for another order (#2827, #2829): ``(items, codeInit, the walk's order)``.
+#: for another order (#2827, #2829): ``(items, codeInit, their dependency
+#: order)``. Each is written against its hard edges, so it is now asked as
+#: written and blocked by its file-order conflicts.
 _ORDER_SHAPES = {
     # ``b``'s read of ``x`` puts ``q`` (checked against ``x``) behind ``w``,
     # so ``a``'s read of ``q`` is of an item asked later.
@@ -2855,28 +2843,32 @@ def _every_walk(document: str, items: list[str]) -> list[tuple[list[str], list[s
 @pytest.mark.integration
 @pytest.mark.z3
 @pytest.mark.parametrize("shape", list(_ORDER_SHAPES), ids=list(_ORDER_SHAPES))
-def test_a_shape_whose_builds_moved_the_order_is_lowered_in_its_walks_order(shape: str) -> None:
-    """The order comes from the text, so the one build is lowered in the order
-    every walk asks, nothing is withheld, and ``g``'s check is proved exactly
-    where every walk that reaches ``g`` accepts it and refused nowhere."""
+def test_a_shape_whose_builds_moved_the_order_is_asked_as_written_and_claims_nothing(shape: str) -> None:
+    """The walk and the one build follow file order. Each shape asks a
+    condition before an item it waits for, a blocking file-order conflict,
+    so the model withholds every verdict: one questionnaire-wide
+    ``undecided_check`` warning, no ``validation_incomplete`` (the conflict
+    already blocks), no ``global_unknown``, and no verdict on ``g`` any walk
+    could refute."""
     items, init, order = _ORDER_SHAPES[shape]
     document = _items_document(items, init)
     builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    written = list(builder.topology.items)
 
-    assert builder.topology.get_topological_order() == order
-    assert builder._lowered_order == order
-    assert not builder.solver_budget.withheld
-    walks = _every_walk(document, order)
-    assert all(shown[: len(accepted)] == order[: len(accepted)] for shown, accepted in walks)
-    reaching = [accepted for shown, accepted in walks if "g" in shown]
-    assert reaching, shape
+    assert builder.topology.dependency_order == order
+    assert builder.topology.get_topological_order() == builder._lowered_order == written
+    assert builder.solver_budget.withheld
+    walks = _every_walk(document, written)
+    assert all(shown[: len(accepted)] == written[: len(accepted)] for shown, accepted in walks)
 
     result = evaluate_publish_gate_content(document)
-    found = {i["type"] for i in result.issues if i["item_id"] == "g"}
-    assert "infeasible_postcondition" not in found, result.issues
-    assert not [i for i in result.issues if i["type"] in ("undecided_check", "validation_incomplete")], result.issues
-    if "tautological_postcondition" in found:
-        assert all("g" in accepted for accepted in reaching), shape
+    assert not result.ok
+    assert {i["type"] for i in result.errors} == {"file_order_conflict"}, result.issues
+    assert [i["item_id"] for i in result.issues if i["type"] == "undecided_check"] == [None], result.issues
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["type"].endswith("_postcondition")], result.issues
+    # The whole-questionnaire check was withheld too: no ``global_unknown``
+    # telling the author to simplify postconditions no solver read.
+    assert "global_unknown" not in {i["type"] for i in result.issues}, result.issues
 
 
 @pytest.mark.integration
@@ -2885,15 +2877,15 @@ def test_a_model_lowered_out_of_its_walks_order_claims_nothing(monkeypatch) -> N
     """Lowering and walk share one order, so this guard never fires on its
     own; it stays because a model lowered in another order than its walk
     claims verdicts no walk shows (#2829). Forced here by lowering the chain
-    in file order: the model then calls ``g``'s check impossible while every
-    walk passes it, so it must claim nothing, error or proof, say so once,
-    and block publication as an unfinished check (owner, 2026-12-16)."""
+    in its dependency order while the walk asks it as written: the model
+    must claim nothing, error or proof, say so once, and block publication
+    as an unfinished check (owner, 2026-12-16), whatever else is wrong with
+    the order."""
     items, init, order = _ORDER_SHAPES["chain"]
-    monkeypatch.setattr(StaticBuilder, "_lowering_order", lambda self: list(self.topology.items))
+    monkeypatch.setattr(StaticBuilder, "_lowering_order", lambda self: list(self.topology.dependency_order))
     document = _items_document(items, init)
-
-    shown, accepted = _walk(document, dict.fromkeys(order, 1))
-    assert (shown, accepted) == (order, order)
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert builder.solver_budget.withheld_reason == WITHHELD_LOWERING
 
     result = evaluate_publish_gate_content(document)
     # The chain is written against its hard edges, so its file-order
@@ -3356,14 +3348,15 @@ def test_an_answer_given_late_reopens_an_earlier_counter_writer() -> None:
 @pytest.mark.integration
 @pytest.mark.z3
 def test_a_cycle_is_lowered_in_its_walks_order_and_keeps_its_other_verdicts() -> None:
-    """``q`` and ``w`` read each other: a ``dependency_cycle`` (#1979). Its
-    total order, members in file order, is the one the build lowers too, so
-    no verdict beside the cycle error is withheld for order (#2831): an item
+    """``q`` and ``w`` read each other: a ``dependency_cycle`` (#1979). It is
+    asked in file order, the order the build lowers too, and nothing but the
+    cycle reads ahead, so no verdict beside the cycle error is withheld
+    (#2831): an item
     gated on a variable only codeInit sets is still found unreachable, and
     one checked against it still has its impossible check refused."""
     document = _items_document(
-        _radio("q", _code("pass"), _post("q.outcome is not None"), _CHECK.format("b.outcome == x"))
-        + _radio("b", _code("t = x if b.outcome == 2 else 1"))
+        _radio("b", _code("t = x if b.outcome == 2 else 1"))
+        + _radio("q", _code("pass"), _post("q.outcome is not None"), _CHECK.format("b.outcome == x"))
         + _radio("a", _code("early = q.outcome"))
         + _radio("w", _code("x = 1"), _post("w.outcome is not None"), _CHECK.format("q.outcome == 1"))
         + _radio("n", _pre("never == 1"))

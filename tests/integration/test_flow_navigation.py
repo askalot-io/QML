@@ -7,8 +7,9 @@ Tests survey flow including:
   stored float answered again and a float default are stored and read as
   ints (#2776)
 - Outcome persistence when navigating backward and taking different paths
-- Topological order respecting dependencies; a survey reports the stored
-  navigation path it started with, not the order computed now
+- File order respecting dependencies; a survey reports the stored
+  navigation path it started with, not the order computed now, and a survey
+  materialized under the earlier dependency order keeps walking that path
 - Response timing captured at the answer seam: a forward answer records one
   committed event, a backward convenience save records an uncommitted one that
   does not count as an attempt, a re-answer records a second event beside the
@@ -129,6 +130,24 @@ class TestFlowInitialization:
 
         assert processor.get_navigation_path() == started
         assert processor.engine.get_topological_order() != started
+
+    def test_a_survey_started_in_dependency_order_keeps_walking_it(self):
+        """#1989 is asked in file order now (q, t, r), but a survey
+        materialized when the walk asked t first keeps its stored path on
+        every later answer: nothing recomputes it."""
+        state = load_qml_fixture("b390/1989-later-writer-asked-first.qml")
+        FlowProcessor(state)
+        assert state.get_navigation_path() == ["q", "t", "r"]
+        state.set_navigation_path(["t", "q", "r"])
+
+        shown = []
+        for _ in range(2):
+            processor = FlowProcessor.from_cached_state(state)
+            item = processor.get_current_item(state)
+            shown.append(item["id"])
+            assert processor.process_item(state, item["id"], 1, source=SOURCE_SYNTHETIC).get("success")
+        assert shown == ["t", "q"]
+        assert FlowProcessor.from_cached_state(state).get_navigation_path() == ["t", "q", "r"]
 
 
 @pytest.mark.integration

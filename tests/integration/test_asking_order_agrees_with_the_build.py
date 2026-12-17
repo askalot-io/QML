@@ -1,30 +1,31 @@
 """
 The text-only asking order covers every read the build's lowering performs.
 
-Tests ``askalot_qml.core.asking_order``, the only source of the order the walk
-asks and the build lowers in, against what ``StaticBuilder``'s lowering read
-(its ``dependency_graph`` record):
+Tests ``askalot_qml.core.asking_order``, the one description of what each
+condition waits for, against what ``StaticBuilder``'s lowering read (its
+``dependency_graph`` record):
 - over the questionnaires of ``tests/fixtures/`` and ``tests/fixtures/b390/``
   that load, every edge the lowering records (an item's condition and
   ``iterateOver`` reads and answer stores, each variable's binders and what
   their values read) is an edge of the census too, the census's resolution
   and D91 rule run over the lowering's record give dependencies inside the
-  census's, and the same accumulators; and the build is lowered in its
-  walk's order, so its order guard never withholds a verdict
+  census's, and the same accumulators; the walk and the build both follow
+  file order, so the order guard never withholds a verdict, and only a
+  file-order conflict does
 - the same over the soundness fuzzer's CI seeds of every lane (``fuzz``)
 - each edge the census adds to an item beyond the builder's is a known
   widening: a Textarea's gate, a read of a Textarea answer, or a variable
   read before the build had lowered any of its binders; the two Textarea widenings are
   each drawn by a questionnaire made for them
 - the four shapes whose builds asked for each other's orders (#2827, #2829:
-  read again, lowered next, the back-and-forth, the chain) each get one order
-  from the text, the order their hard edges leave
+  read again, lowered next, the back-and-forth, the chain) each get one
+  dependency order from the text, the order their hard edges leave
 - a census that leaves ``for`` targets out misses a binder the build sees,
   and the guard says so
 - a read of a ``for`` loop's own target inside its body makes no edge in
   either, wherever another codeBlock's loop over the same name sits
-- on every fixture and fuzz seed, an acyclic questionnaire asked in file
-  order has no file-order conflict, and the file rewritten in its proposed
+- on every fixture and fuzz seed, an acyclic questionnaire has a file-order
+  conflict exactly when its dependency order is not file order, and the file rewritten in its proposed
   order has none, unless its blocks wait for each other, when it gets no
   proposed order
 
@@ -125,8 +126,12 @@ def _disagreements(doc: dict) -> tuple[list[str], dict[str, int]]:
         computed = asking_order(state)
     finally:
         logging.disable(previous)
-    if builder._lowered_out_of_walk_order() or builder.solver_budget.withheld:
-        return ["the model was lowered out of its walk's order and withheld"], {}
+    if engine.topology.get_topological_order() != list(computed.census.items):
+        return ["the walk is not asked in file order"], {}
+    if builder._lowered_order != list(computed.census.items) or builder._lowered_out_of_walk_order():
+        return ["the model was not lowered in file order"], {}
+    if builder.solver_budget.withheld != bool(file_order_conflicts(computed)):
+        return ["the verdicts are withheld other than exactly on a file-order conflict"], {}
     graph, items = computed.census.graph, set(computed.census.items)
     textareas = {i for i in items if builder.item_details[i]["control"] == "Textarea"}
     misses: list[str] = []
@@ -302,9 +307,9 @@ def _shape(items: list[tuple[str, str, str]], code_init: str) -> QMLState:
 )
 def test_the_shapes_whose_builds_moved_the_order_get_one_order(items, code_init, order):
     first = asking_order(_shape(items, code_init))
-    assert first.order == order
-    assert asking_order(_shape(items, code_init)).order == order
-    position = {item: index for index, item in enumerate(first.order)}
+    assert first.dependency_order == order
+    assert asking_order(_shape(items, code_init)).dependency_order == order
+    position = {item: index for index, item in enumerate(first.dependency_order)}
     assert all(position[dep] < position[item] for item, deps in first.dependencies.items() for dep in deps)
 
 
@@ -405,13 +410,15 @@ def test_the_shapes_the_review_found_agree_with_the_build(items, code_init, orde
     doc = _doc(items, code_init)
     assert _disagreements(doc)[0] == []
     computed = asking_order(QMLState(copy.deepcopy(doc)))
-    assert (computed.order, computed.has_cycles) == (order, cyclic)
+    # A cyclic questionnaire has no dependency order; it is asked as written.
+    assert (computed.dependency_order or computed.census.items, computed.has_cycles) == (order, cyclic)
 
 
-def test_a_cycle_is_broken_only_at_one_of_its_own_edges():
+def test_each_cycle_is_reported_along_its_own_edges():
     # ``a`` waits for ``b`` and ``d``; the Textarea edges close a -> b -> c -> a,
-    # whose first and last members in file order are not adjacent. ``a`` must
-    # still wait for ``d``, which lies on another cycle with ``e``.
+    # and ``d`` lies on another cycle with ``e``. Each set of items waiting for
+    # each other is reported once, as a closed path along real edges, and
+    # nothing orders the walk around them.
     doc = _doc(
         [
             ("a", "Editbox", "b.outcome == 1 and d.outcome == 1", ""),
@@ -421,14 +428,18 @@ def test_a_cycle_is_broken_only_at_one_of_its_own_edges():
             ("e", "Editbox", "d.outcome == 1", ""),
         ]
     )
-    order = asking_order(QMLState(doc)).order
-    assert order.index("d") < order.index("a")
+    computed = asking_order(QMLState(doc))
+    assert computed.dependency_order is None
+    assert [cycle[0] for cycle in computed.cycles] == ["a", "d"]
+    for cycle in computed.cycles:
+        for here, after in zip(cycle, cycle[1:], strict=False):
+            assert after in computed.dependencies[here]
 
 
 def test_a_long_chain_of_copies_resolves():
     code_init = "x0 = 1\n" + "".join(f"x{i} = x{i - 1}\n" for i in range(1, 1006))
     computed = asking_order(QMLState(_doc([("note", "Textarea", "x1005 > 0", ""), ("q", "Editbox", "", "")], code_init)))
-    assert computed.order == ("note", "q")
+    assert computed.dependency_order == ("note", "q")
 
 
 def _order_mismatches(doc: dict) -> list[str]:
@@ -446,8 +457,8 @@ def _order_mismatches(doc: dict) -> list[str]:
         return []
     found = []
     conflicts = file_order_conflicts(computed)
-    if conflicts and computed.in_file_order:
-        found.append(f"conflicts {conflicts} although asked in file order")
+    if bool(conflicts) != (computed.dependency_order != computed.census.items):
+        found.append(f"conflicts {conflicts} disagree with whether the dependency order is file order")
     proposal = proposed_order(computed)
     if not proposal.clears and not (proposal.advice is None and _block_order(computed.census, computed.dependencies) is None):
         found.append("the proposed order cannot be adopted although the blocks can be moved whole")

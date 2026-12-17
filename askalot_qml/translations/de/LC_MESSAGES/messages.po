@@ -282,6 +282,9 @@ msgstr "Keine befragte Person kann den Fragebogen abschließen"
 msgid "Not graded: the logic check classified no items."
 msgstr "Nicht bewertet: Die Logikprüfung hat keine Items klassifiziert."
 
+msgid "Not graded: an item is asked before what its conditions read, so the logic check classified no item."
+msgstr "Nicht bewertet: Ein Item wird vor dem abgefragt, was seine Bedingungen lesen, daher hat die Logikprüfung kein Item klassifiziert."
+
 msgid ""
 "Not graded: the logic check could not follow the order an interview asks "
 "the items in, so it classified no item."

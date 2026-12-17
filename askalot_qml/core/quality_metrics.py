@@ -50,6 +50,7 @@ from askalot_common.i18n import N_
 
 from askalot_qml.core.qml_topology import QMLTopology
 from askalot_qml.models.qml_state import QMLState
+from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
 from askalot_qml.z3.static_builder import StaticBuilder
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,7 @@ logger = logging.getLogger(__name__)
 REASON_NO_CLASSIFICATIONS = "no Z3 classifications"
 REASON_NO_NUMERIC_INPUTS = "no numeric-input items to bound"
 REASON_CHECKS_WITHHELD = "the logic check withheld every verdict"
+REASON_ORDER_CONFLICT = "an item is asked before what its conditions read"
 REASON_CHECKS_CUT_SHORT = "the logic check ran out of its time budget"
 REASON_ALL_UNDECIDED = "the logic check left every item this dimension grades undecided"
 UNGRADED_REASON_SENTENCES: dict[str, str] = {
@@ -68,6 +70,10 @@ UNGRADED_REASON_SENTENCES: dict[str, str] = {
     REASON_CHECKS_WITHHELD: N_(
         "Not graded: the logic check could not follow the order an interview asks "
         "the items in, so it classified no item."
+    ),
+    REASON_ORDER_CONFLICT: N_(
+        "Not graded: an item is asked before what its conditions read, so the logic "
+        "check classified no item."
     ),
     REASON_CHECKS_CUT_SHORT: N_(
         "Not graded: the logic check ran out of its time budget, so it did not finish."
@@ -146,9 +152,10 @@ COMPLEXITY_STRONG_MIN_DENSITY = 0.05
 COMPLEXITY_STRONG_MAX_DENSITY = 1.00
 COMPLEXITY_WEAK_MAX_DENSITY = 2.00
 
-# D6: normalized inversion share between authored order and the stable-Kahn
-# topological order. Stable Kahn tiebreaks on file order, so zero inversions
-# holds iff the authored order is already topologically consistent.
+# D6: normalized inversion share between file order and the dependency order
+# (the stable Kahn order of what each condition waits for). Stable Kahn
+# tiebreaks on file order, so zero inversions holds iff every item is written
+# after what its conditions read.
 ORDER_ADEQUATE_MAX_INVERSION_SHARE = 0.05
 
 # D7: share of items that are CONDITIONAL, and the minimum number of distinct
@@ -183,7 +190,7 @@ def compute_quality_report(
 
     Args:
         state: The loaded questionnaire (authored item order).
-        topology: Built topology (dependencies, stable topological order).
+        topology: Built topology (file order, dependencies, dependency order).
         builder: The StaticBuilder that produced the Z3 model (census, gaps).
         classifications: ``ValidationProcessor.get_item_classifications()``.
         postcondition_records: ``StaticBuilder.analyze_postconditions()``.
@@ -201,13 +208,15 @@ def compute_quality_report(
     notes: list[str] = []
     if topology.has_cycles:
         notes.append(
-            "dependency cycles present — the topological order is approximate, "
-            "so order-coherence (D6) reads as a best-effort measure"
+            "dependency cycles present — no order satisfies every condition, "
+            "so order coherence (D6) is not graded"
         )
 
     budget = builder.solver_budget
-    if budget.withheld:
-        ungraded_reason: str | None = REASON_CHECKS_WITHHELD
+    if budget.withheld_reason == WITHHELD_READS_AHEAD:
+        ungraded_reason: str | None = REASON_ORDER_CONFLICT
+    elif budget.withheld:
+        ungraded_reason = REASON_CHECKS_WITHHELD
     elif budget.cut_short:
         ungraded_reason = REASON_CHECKS_CUT_SHORT
     else:
@@ -629,16 +638,26 @@ def _structural_complexity(
 def _order_coherence(
     items: Sequence[Mapping[str, Any]], topology: QMLTopology
 ) -> dict[str, Any]:
-    """Kendall-tau inversion share between authored order and delivered order.
+    """Kendall-tau inversion share between file order and dependency order.
 
-    The FlowProcessor navigates ``topological_order``, so every inversion is
-    an item the respondent sees somewhere other than where the author wrote
-    it. Stable Kahn tiebreaks on file order, which makes zero inversions
-    equivalent to "the authored order is already topologically consistent".
+    Respondents meet items in file order (the walk follows the file), and a
+    condition must come after what it reads. The dependency order is the
+    order the file would satisfy every condition in, so each inversion is a
+    pair the author wrote against what a condition needs, and zero means
+    no item is asked before what its conditions read. A cyclic
+    questionnaire has no dependency order: no order satisfies a cycle, and
+    the dimension is not graded.
     """
     authored = [item["id"] for item in items]
-    topo_rank = {item_id: idx for idx, item_id in enumerate(topology.topological_order)}
-    # Items missing from the topological order (shouldn't happen — the
+    if topology.dependency_order is None:
+        return _dimension(
+            "D6",
+            GRADE_NA,
+            {"items_total": len(authored), "inversions": None, "inversion_share": None},
+            [],
+        )
+    topo_rank = {item_id: idx for idx, item_id in enumerate(topology.dependency_order)}
+    # Items missing from the dependency order (shouldn't happen — the
     # topology covers all ids) are dropped defensively rather than crashing.
     authored = [item_id for item_id in authored if item_id in topo_rank]
     n = len(authored)
@@ -666,8 +685,8 @@ def _order_coherence(
         {
             "item_id": item_id,
             "detail": (
-                f"authored at position {authored_idx}, delivered at "
-                f"{topo_rank[item_id]}"
+                f"written at position {authored_idx}, its conditions need "
+                f"position {topo_rank[item_id]}"
             ),
             "_displacement": abs(authored_idx - topo_rank[item_id]),
         }

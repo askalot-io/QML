@@ -30,8 +30,10 @@ Tests:
   item by item and refuses its impossible variant, a counter that only grows
   (#2839); the walk ends the block after the third "No", and shows no item of
   the impossible variant.
-- A variable a later-in-file item writes but the walk asks first (#1989) is read
-  at the version the walk gives it, so the check reading it is not INFEASIBLE.
+- A variable a later-in-file item writes (#1989) is read where the file asks
+  it: the walk asks the reader first and the check reading the copy refuses
+  every answer, which the blocking ``file_order_conflict`` reports, and the
+  model claims nothing it would have to take back.
 - A Textarea's codeBlock is lowered (#2003), so a check on what it sets passes.
 - A gate on a variable computed from a blank answer is CONDITIONAL, not ALWAYS
   (#1844), and a blank first answer ends the block counter, as the walk shows.
@@ -198,8 +200,6 @@ B390_WALKS: dict[str, tuple[dict, list[str]]] = {
     ),
     # The runtime truth the NEVER rests on: no item of the block is shown.
     "1891-block-counter-never": ({f"q_concept_{n}": 0 for n in range(1, 7)}, []),
-    # The walk asks the later-in-file writer t first; the model follows it (#1989).
-    "1989-later-writer-asked-first": ({"q": 1, "t": 1, "r": 1}, ["t", "q", "r"]),
     # A Textarea's codeBlock runs, so r's check passes (#2003).
     "2003-textarea-codeblock": ({"t": "fine", "r": 1}, ["t", "r"]),
     # A blank q_a marks flag unknown, so r's gate is undecided and r is skipped (#1844).
@@ -268,6 +268,23 @@ class TestEachB390FixtureShowsItsEdgeCase:
         state = _b390_state(stem)
 
         assert walk_and_answer(FlowProcessor(state), state, answers) == shown
+
+    def test_a_later_writer_is_asked_where_it_is_written(self):
+        """#1989 in file order: ``q`` is asked before ``t`` writes ``x``, so
+        ``q`` copies codeInit's 0 into ``flag`` and ``r``'s check refuses its
+        only answer. The validator reports the conflict on ``q`` and claims
+        nothing about ``r`` (CONSTRAINING, not INFEASIBLE)."""
+        state = _b390_state("1989-later-writer-asked-first")
+        processor = FlowProcessor(state)
+        shown = []
+        for item_id in ("q", "t"):
+            shown.append(processor.get_current_item(state)["id"])
+            assert processor.process_item(state, item_id, 1, source=SOURCE_SYNTHETIC).get("success")
+        shown.append(processor.get_current_item(state)["id"])
+        assert shown == ["q", "t", "r"]
+        assert not processor.process_item(state, "r", 1, source=SOURCE_SYNTHETIC).get("success")
+        issues = ValidationProcessor(_b390_state("1989-later-writer-asked-first")).to_issues()
+        assert [i["item_id"] for i in issues if i["type"] == "file_order_conflict"] == ["q"]
 
     def test_an_answer_to_a_gated_out_item_is_refused(self):
         state = _b390_state("1768-gated-out-answer")

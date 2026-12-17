@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Unit tests for QMLTopology - Dependency graph and cycle detection.
 
-This test suite verifies the QMLTopology class, the asking order computed
-from the questionnaire text alone, which handles:
+This test suite verifies the QMLTopology class, the asking order (file
+order) and what its conditions wait for, computed from the questionnaire
+text alone, which handles:
 1. Building dependency graphs from questionnaire items
-2. Detecting cycles via Kahn's algorithm and DFS path discovery
-3. Computing topological order for navigation
+2. Detecting cycles (strongly connected components, one closed path each)
+3. The asking order (file order) and the dependency order beside it
 4. Identifying all cycle-affected items (cycle members + collateral)
 5. Analyzing dependency layers and connected components
 
@@ -24,11 +25,11 @@ from the questionnaire text alone, which handles:
 - Multiple cycles
 - Self-referencing item
 
-### Cycle-Tolerant Topology (4 tests)
-- Complete order produced even with cycles
-- Downstream items ordered after cycle members
+### Cyclic questionnaires (4 tests)
+- Asked in file order, with no dependency order
+- Downstream items keep their file position after cycle members
 - get_topological_order() never returns None
-- A cycle is broken only at one of its own edges
+- Each cycle is reported as a closed path of its own edges
 
 ### Topological Ordering (4 tests)
 - Correct order for linear dependencies
@@ -230,14 +231,12 @@ class TestQMLTopologyCycleDetection(unittest.TestCase):
 @pytest.mark.topology
 @pytest.mark.cycle_detection
 class TestCycleTolerantTopology(unittest.TestCase):
-    """Tests for cycle-tolerant Kahn's: always produces a complete topological order."""
+    """A cyclic questionnaire is asked in file order; no order satisfies a
+    cycle, so it has no dependency order."""
 
     def test_complete_order_with_cycle(self):
-        """All items appear in topological_order even when cycles exist.
-
-        Cycle: q1 → q2 → q3 → q1. q4 depends on q2. q5 independent.
-        All 5 items should be in the order.
-        """
+        """Cycle: q1 → q2 → q3 → q1. q4 depends on q2. q5 independent.
+        The walk asks all five as written."""
         state = create_questionnaire(
             [
                 {"id": "q1", "precondition": [{"predicate": "q3.outcome == 1"}]},
@@ -250,13 +249,8 @@ class TestCycleTolerantTopology(unittest.TestCase):
         topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
-        # All items appear in order
-        self.assertEqual(set(topology.topological_order), {"q1", "q2", "q3", "q4", "q5"})
-        # q5 (independent) comes before cycle members that depend on others
-        self.assertLess(
-            topology.topological_order.index("q5"),
-            topology.topological_order.index("q4"),
-        )
+        self.assertEqual(topology.topological_order, ["q1", "q2", "q3", "q4", "q5"])
+        self.assertIsNone(topology.dependency_order)
 
     def test_downstream_items_ordered_after_cycle(self):
         """Items depending on cycle members are properly ordered after them."""
@@ -290,11 +284,11 @@ class TestCycleTolerantTopology(unittest.TestCase):
         self.assertEqual(set(order), {"q1", "q2"})
 
 
-    def test_a_cycle_is_broken_only_at_one_of_its_own_edges(self):
-        """``a`` waits for ``b`` and ``d``; ``a -> b -> c -> a`` is a cycle
-        whose first and last members in file order (``a``, ``c``) are joined
-        by no edge ``a -> c``. Breaking it must drop an edge of the cycle, not
-        a missing one, so ``a`` still waits for ``d`` on the other cycle."""
+    def test_each_cycle_is_a_closed_path_of_its_own_edges(self):
+        """``a`` waits for ``b`` and ``d``; ``a -> b -> c -> a`` and
+        ``d -> e -> d`` are two sets of items waiting for each other, each
+        reported once as a closed path along real edges, in file order of its
+        earliest member, while the walk keeps file order."""
         state = create_questionnaire(
             [
                 {"id": "a", "precondition": [{"predicate": "b.outcome == 1 and d.outcome == 1"}]},
@@ -307,8 +301,8 @@ class TestCycleTolerantTopology(unittest.TestCase):
         topology = QMLTopology(state)
 
         self.assertTrue(topology.has_cycles)
-        order = topology.get_topological_order()
-        self.assertLess(order.index("d"), order.index("a"))
+        self.assertEqual(topology.get_topological_order(), ["a", "b", "c", "d", "e"])
+        self.assertEqual([cycle[0] for cycle in topology.get_cycles()], ["a", "d"])
         for cycle in topology.get_cycles():
             for here, after in zip(cycle, cycle[1:], strict=False):
                 self.assertIn(after, topology.dependencies[here])
@@ -643,7 +637,9 @@ class TestAccumulatorIsNotACycle(unittest.TestCase):
 
     def test_a_self_reading_writer_with_no_cycle_keeps_dependency_order(self):
         """q1 reads and writes ``x``, q2 sets it later, nothing waits for q1:
-        no cycle, so the walk still asks q2 first, as it did before #1891."""
+        no cycle, so q1 waits for q2 (the dependency order asks q2 first, as
+        before #1891). The walk asks the file as written, which makes q1 a
+        file-order conflict."""
         state = create_questionnaire(
             [
                 {"id": "q1", "input": NO_YES, "precondition": [{"predicate": "x < 3"}], "codeBlock": "x = x + 1"},
@@ -654,7 +650,9 @@ class TestAccumulatorIsNotACycle(unittest.TestCase):
         builder = StaticBuilder(state)
 
         self.assertEqual(builder.accumulator_variables(), set())
-        self.assertEqual(builder.topology.get_topological_order(), ["q2", "q1"])
+        self.assertEqual(builder.topology.dependency_order, ["q2", "q1"])
+        self.assertEqual(builder.topology.get_topological_order(), ["q1", "q2"])
+        self.assertEqual([c.reader for c in builder.topology.file_order_conflicts], ["q1"])
 
     def test_items_gated_on_what_only_the_other_writes_are_still_a_cycle(self):
         """Neither item reads what it writes, so neither variable is an accumulator."""

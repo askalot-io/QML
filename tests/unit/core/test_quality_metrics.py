@@ -2,8 +2,12 @@
 Unit tests for the Quality Scorecard metrics engine (core/quality_metrics.py).
 
 Tests the D2-D8 mechanical quality dimensions computed over validation artifacts:
-- D6 order coherence: inversion detection when authoring order fights the
-  dependency graph, and zero inversions when it doesn't
+- D6 order coherence: inversions between file order and the dependency
+  order when authoring fights the dependency graph (each offender naming the
+  position it is written at and the one its conditions need), zero when it
+  doesn't, and not_applicable for a cyclic questionnaire
+- A file-order conflict withholds every verdict, so D3, D7 and D8 grade
+  not_applicable with that cause
 - D5/D7 complexity and path diversity: zero-branching questionnaires grade weak
 - D3 quality-gate density: tautological postconditions and duplicate input
   bounds do not count as constraining gates
@@ -44,6 +48,7 @@ from askalot_qml.core.quality_metrics import (
     REASON_ALL_UNDECIDED,
     REASON_CHECKS_CUT_SHORT,
     REASON_CHECKS_WITHHELD,
+    REASON_ORDER_CONFLICT,
     UNGRADED_REASON_SENTENCES,
     _item_cost,
     _quality_gate_density,
@@ -100,7 +105,8 @@ class TestReportShape(unittest.TestCase):
 
 @pytest.mark.unit
 class TestOrderCoherence(unittest.TestCase):
-    """D6: authored order vs delivered (stable-Kahn topological) order."""
+    """D6: file order vs the dependency order (stable Kahn over what each
+    condition waits for)."""
 
     def test_inverted_authoring_detected(self):
         report = quality_report("quality_inverted_order.qml")
@@ -111,6 +117,15 @@ class TestOrderCoherence(unittest.TestCase):
         # Both the displaced gate and the displaced dependent appear.
         self.assertIn("q_detail", offender_ids)
         self.assertIn("q_gate", offender_ids)
+        self.assertTrue(all(o["detail"].startswith("written at position ") for o in dim["offenders"]))
+        self.assertTrue(all(", its conditions need position " in o["detail"] for o in dim["offenders"]))
+
+    def test_a_cyclic_questionnaire_is_not_graded(self):
+        report = quality_report("defect_cycle.qml")
+        dim = report["dimensions"]["order_coherence"]
+        self.assertEqual(dim["grade"], GRADE_NA)
+        self.assertIsNone(dim["metrics"]["inversions"])
+        self.assertTrue(any("(D6) is not graded" in note for note in report["notes"]))
 
     def test_consistent_order_zero_inversions(self):
         # branching_flow.qml authors gates before their dependents, so the
@@ -465,6 +480,17 @@ class TestUndecidedVerdictsAreNotGraded:
         assert any(REASON_CHECKS_WITHHELD in note for note in report["notes"])
         # Dimensions read off the text, not off verdicts, are still graded.
         assert report["dimensions"]["structural_complexity"]["grade"] != GRADE_NA
+
+    def test_a_file_order_conflict_grades_its_classification_dimensions_not_applicable(self):
+        # A condition written before what it reads: the walk reads that
+        # answer as not given yet, so the model claims nothing.
+        report = quality_report("quality_inverted_order.qml")
+
+        for name in _CLASSIFICATION_DIMENSIONS:
+            dimension = report["dimensions"][name]
+            assert dimension["grade"] == GRADE_NA, (name, dimension)
+            assert dimension["metrics"] == {"reason": REASON_ORDER_CONFLICT}
+        assert REASON_ORDER_CONFLICT in UNGRADED_REASON_SENTENCES
 
     def test_a_model_cut_short_grades_its_classification_dimensions_not_applicable(self, monkeypatch):
         from askalot_qml.z3 import solver_budget
