@@ -25,10 +25,11 @@ Tests:
   Z3-precision issue, its header saying what goes wrong and why): each fixture
   is declared, gets the verdict and the findings its issue says, walks the way
   the runtime does, or is refused at load (#1813); an open issue's correct
-  verdict is a strict xfail, so its fix shows here (none open since #1779).
+  verdict is a strict xfail, so its fix shows here (none open since #2839).
 - The block counter (#1891): the publish gate accepts it with its gate verified
-  item by item and refuses its impossible variant; the walk ends the block
-  after the third "No".
+  item by item and refuses its impossible variant, a counter that only grows
+  (#2839); the walk ends the block after the third "No", and shows no item of
+  the impossible variant.
 - A variable a later-in-file item writes but the walk asks first (#1989) is read
   at the version the walk gives it, so the check reading it is not INFEASIBLE.
 - A Textarea's codeBlock is lowered (#2003), so a check on what it sets passes.
@@ -194,6 +195,8 @@ B390_WALKS: dict[str, tuple[dict, list[str]]] = {
         {"q_concept_1": 0, "q_concept_2": 0, "q_concept_3": 0, "q_why": 1},
         ["q_concept_1", "q_concept_2", "q_concept_3", "q_why"],
     ),
+    # The runtime truth the NEVER rests on: no item of the block is shown.
+    "1891-block-counter-never": ({f"q_concept_{n}": 0 for n in range(1, 7)}, []),
     # The walk asks the later-in-file writer t first; the model follows it (#1989).
     "1989-later-writer-asked-first": ({"q": 1, "t": 1, "r": 1}, ["t", "q", "r"]),
     # A Textarea's codeBlock runs, so r's check passes (#2003).
@@ -292,7 +295,8 @@ class TestEachB390FixtureShowsItsEdgeCase:
 class TestBlockCounterIsPublishable:
     """The founding article's block counter (#1891, D91): an accumulator read by
     its block's precondition is read in file order, so the publish gate accepts
-    it and verifies the gate item by item; its impossible variant is refused."""
+    it and verifies the gate item by item. The counter only grows and its gate
+    bounds it only above (#2839), so its impossible variant is refused."""
 
     def test_the_publish_gate_accepts_the_counter(self):
         result = evaluate_publish_gate_content((B390_DIR / "1891-block-counter.qml").read_text(encoding="utf-8"))
@@ -307,6 +311,12 @@ class TestBlockCounterIsPublishable:
 
         assert not result.ok
         assert {i["type"] for i in result.errors} == {"unreachable_item"}
+
+    def test_every_item_of_the_impossible_counter_is_never(self):
+        classifications = ValidationProcessor(_b390_state("1891-block-counter-never")).get_item_classifications()
+        statuses = {c["precondition"]["status"] for item, c in classifications.items() if item.startswith("q_concept")}
+
+        assert statuses == {"NEVER"}
 
     def test_the_counter_gate_is_verified_item_by_item(self):
         classifications = ValidationProcessor(_b390_state("1891-block-counter")).get_item_classifications()
@@ -324,12 +334,6 @@ class TestBlockCounterIsPublishable:
             "q_concept_6": "CONDITIONAL",
             "q_why": "CONDITIONAL",
         }
-
-    def test_every_item_of_the_impossible_counter_is_never(self):
-        classifications = ValidationProcessor(_b390_state("1891-block-counter-never")).get_item_classifications()
-        statuses = {c["precondition"]["status"] for item, c in classifications.items() if item.startswith("q_concept")}
-
-        assert statuses == {"NEVER"}
 
     def test_no_negative_answer_asks_the_whole_block_and_skips_the_follow_up(self):
         state = _b390_state("1891-block-counter")

@@ -5162,18 +5162,27 @@ def _counter_statuses(state: QMLState) -> dict[str, str]:
 @pytest.mark.z3
 class TestCounterGateIsVerified(unittest.TestCase):
     """An accumulator's precondition reads the version its earlier writers
-    produce (#1891): the article's ``negative_count < 3`` is proven for the
-    first three items, conditional after, and impossible gates are NEVER;
-    a writer that may be skipped does not run its codeBlock, so its update is
-    only one possibility, never a certainty."""
+    produce (#1891) while the walk keeps its writers in file order: an
+    ungated writer always counts, a writer that may be skipped does not run
+    its codeBlock, so its update is only one possibility, never a certainty.
+    Every gated writer of the article's block counter but the last reads what
+    a later one writes, so the static re-ask test (#2260) alone would free it
+    (#2835); the counter only grows and its gates bound it only above, so a
+    gate it closed stays closed and the chain holds (#2839)."""
 
     def test_the_first_three_items_are_always_asked(self):
-        """With every answer required, as only the counter decides the gate."""
-        self.assertEqual(
-            _counter_statuses(counter_questionnaire(6, required=True)),
-            {"q1": "ALWAYS", "q2": "ALWAYS", "q3": "ALWAYS",
-             "q4": "CONDITIONAL", "q5": "CONDITIONAL", "q6": "CONDITIONAL"},
-        )
+        """With every answer required, as only the counter decides the gate,
+        on the block's gate or on each item's own: only the counter model
+        proves q1 to q3 (a free counter leaves them CONDITIONAL)."""
+        for state in (
+            counter_questionnaire(6, required=True),
+            counter_questionnaire(6, block_gate=None, item_gate_from=1, required=True),
+        ):
+            self.assertEqual(
+                _counter_statuses(state),
+                {"q1": "ALWAYS", "q2": "ALWAYS", "q3": "ALWAYS",
+                 "q4": "CONDITIONAL", "q5": "CONDITIONAL", "q6": "CONDITIONAL"},
+            )
 
     def test_a_blank_earlier_answer_makes_the_counter_unknown(self):
         """#1844: the article's items do not require an answer. A blank q1
@@ -5186,29 +5195,24 @@ class TestCounterGateIsVerified(unittest.TestCase):
         )
 
     def test_an_impossible_counter_gate_is_never(self):
+        """``negative_count < 0`` never holds: the counter starts at 0 and only
+        grows, so every item is NEVER (#2839)."""
         statuses = _counter_statuses(counter_questionnaire(4, block_gate="negative_count < 0"))
 
         self.assertEqual(set(statuses.values()), {"NEVER"})
-
-    def test_item_level_counter_gates_are_verified(self):
-        """Every item carries its own ``negative_count < 3``: only the counter
-        model proves q1–q3 (a free counter leaves them CONDITIONAL)."""
-        self.assertEqual(
-            _counter_statuses(counter_questionnaire(6, block_gate=None, item_gate_from=1, required=True)),
-            {"q1": "ALWAYS", "q2": "ALWAYS", "q3": "ALWAYS",
-             "q4": "CONDITIONAL", "q5": "CONDITIONAL", "q6": "CONDITIONAL"},
-        )
 
     def test_a_textarea_writer_counts(self):
         """A Textarea's codeBlock runs, and the build lowers it (#2003): the
         always-asked ``q_t`` sets ``n = -1`` before ``q_r``, so its gate
         ``n < 0`` is ALWAYS, never a false NEVER (before #2003 the writer was
-        invisible and ``_unmodelled_writers`` left the counter open)."""
-        def item(item_id, control, precondition=None, code=None):
+        invisible and ``_unmodelled_writers`` left the counter open). The
+        counter is read in q1's and q2's checks, not their gates, so no writer
+        is asked again after a later one (#2835) and its chain holds."""
+        def item(item_id, control, condition=None, code=None, kind="precondition"):
             entry = {"id": item_id, "blockId": "b1", "kind": "Question", "title": item_id,
                      "input": NO_YES if control == "Radio" else {"control": "Textarea"}}
-            if precondition:
-                entry["precondition"] = [{"predicate": precondition}]
+            if condition:
+                entry[kind] = [{"predicate": condition}]
             if code:
                 entry["codeBlock"] = code
             return entry
@@ -5219,8 +5223,8 @@ class TestCounterGateIsVerified(unittest.TestCase):
                 "codeInit": "n = 0",
                 "blocks": [{"id": "b1", "title": "B"}],
                 "items": [
-                    item("q1", "Radio", "n < 3", "n = n + 1"),
-                    item("q2", "Radio", "n < 3", "n = n + 1"),
+                    item("q1", "Radio", "n < 3", "n = n + 1", kind="postcondition"),
+                    item("q2", "Radio", "n < 3", "n = n + 1", kind="postcondition"),
                     item("q_t", "Textarea", code="n = -1"),
                     item("q_r", "Radio", "n < 0"),
                 ],
@@ -5273,14 +5277,18 @@ class TestCounterGateIsVerified(unittest.TestCase):
 
     @staticmethod
     def _counted_before_the_gates(first_writer_gate: str | None) -> QMLState:
-        """q1 always counts; q2 and q3 count too and are gated ``negative_count < 1``
-        (a counter they read and write, so an accumulator); q1 may carry a gate."""
-        def item(item_id, block_id, precondition=None, code="negative_count = negative_count + 1\n"):
+        """q1, q2 and q3 each add 1 to ``negative_count``; q2 and q3 check it
+        (a counter they read and write, so an accumulator) without a gate, so
+        none of them is asked again after a later writer (#2835); q1 may carry
+        a gate, and q_r, after them all, is gated ``negative_count < 3``."""
+        def item(item_id, block_id, precondition=None, code="negative_count = negative_count + 1\n", check=None):
             entry = {"id": item_id, "blockId": block_id, "kind": "Question", "title": item_id, "input": NO_YES}
             if code:
                 entry["codeBlock"] = code
             if precondition:
                 entry["precondition"] = [{"predicate": precondition}]
+            if check:
+                entry["postcondition"] = [{"predicate": check}]
             return entry
 
         return QMLState(
@@ -5291,22 +5299,23 @@ class TestCounterGateIsVerified(unittest.TestCase):
                 "items": [
                     item("q_z", "b0", code=None),
                     item("q1", "b1", first_writer_gate),
-                    item("q2", "b1", "negative_count < 1"),
-                    item("q3", "b1", "negative_count < 1"),
+                    item("q2", "b1", check="negative_count < 9"),
+                    item("q3", "b1", check="negative_count < 9"),
+                    item("q_r", "b1", "negative_count < 3", code=None),
                 ],
             }
         )
 
     def test_an_ungated_writer_always_counts(self):
-        """q1's codeBlock always runs, so q2 sees 1 and its gate is never true."""
-        self.assertEqual(_counter_statuses(self._counted_before_the_gates(None))["q2"], "NEVER")
+        """q1's codeBlock always runs, so q_r sees 3 and its gate is never true."""
+        self.assertEqual(_counter_statuses(self._counted_before_the_gates(None))["q_r"], "NEVER")
 
     def test_a_skippable_writer_may_leave_the_counter_as_it_was(self):
-        """When q1's own gate skips it its codeBlock does not run, so q2 may
-        still see 0: modelling the write as certain would refuse q2 falsely."""
+        """When q1's own gate skips it its codeBlock does not run, so q_r may
+        still see 2: modelling the write as certain would refuse q_r falsely."""
         statuses = _counter_statuses(self._counted_before_the_gates("q_z.outcome == 1"))
 
-        self.assertEqual(statuses["q2"], "CONDITIONAL")
+        self.assertEqual(statuses["q_r"], "CONDITIONAL")
 
     def test_only_accumulators_are_modelled_for_reachability(self):
         """A counter read only after all its writers keeps its free versions,

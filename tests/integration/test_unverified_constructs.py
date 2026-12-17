@@ -89,8 +89,19 @@ when a codeBlock computes ``v`` with each construct:
   #2829) are lowered once, in the order every walk asks, and no verdict is
   withheld or contradicted by a walk; a cyclic questionnaire keeps its other
   verdicts beside the cycle error; a model forced out of its walk's order
-  claims nothing, and a Textarea counter writer the walk asks again later
-  leaves the counter free rather than call a reachable gate impossible
+  claims nothing, and a counter writer (Textarea or Radio) the walk asks
+  again after a later writer leaves the counter free in both bases rather
+  than call a reachable gate impossible or a passing check an error (#2835),
+  unless the counter only grows and the writer's gate is nothing but upper
+  bounds on it, which keeps a gate it closed closed (#2839; a fall, a reset,
+  a product, an added variable or answer, a loop, unpacking, walrus or
+  ``match`` capture target, a lower bound, an equality, a ``not``, a chained
+  comparison, a gate part that may raise before a short circuit, an answer
+  changed through an alias, a random draw and an external writer survey
+  init prefills each keep the writer re-askable), while a re-askable last
+  writer keeps the counter's chain unless its block reads another counter a
+  later item steps; an answer the walk takes later
+  reopens a gate that reads it
 
 ``VERIFIED`` and ``UNVERIFIED`` are the one list of verified codeBlock forms,
 and ``PREDICATE_VERIFIED`` and ``PREDICATE_UNVERIFIED`` the one list of
@@ -2900,25 +2911,444 @@ def test_a_model_lowered_out_of_its_walks_order_claims_nothing(monkeypatch) -> N
 
 @pytest.mark.integration
 @pytest.mark.z3
-def test_a_counter_writer_the_walk_asks_again_later_keeps_its_gate_reachable() -> None:
-    """``t``, a Textarea, reads and writes the counter, so the counter is read
-    in file order, but its gate is closed at its place and opens once ``w``
-    sets the counter, so the walk asks ``t`` after ``w`` (#2260). No Textarea
-    gate is lowered, so the file-order chain of the counter's versions would
-    never hold the 3 every such walk gives ``g``: the counter is left free,
-    and ``g`` is never called unreachable. The same shape with a Radio ``t``
-    is still a known violation (#2835, ``soundness_known/2835.yaml``)."""
-    t = '        - id: t\n          kind: Question\n          title: "t?"\n          input: {control: Textarea}\n'
+@pytest.mark.parametrize(("control", "answer"), [("Textarea", "text"), ("Radio", 1)])
+def test_a_counter_writer_the_walk_asks_again_later_keeps_its_gate_reachable(control: str, answer) -> None:
+    """``t`` reads and writes the counter, so the counter is read in file
+    order, but its gate is closed at its place and opens once ``w`` sets the
+    counter, so the walk asks ``t`` after ``w`` (#2260). The file-order chain
+    of the counter's versions would never hold the 3 every such walk gives
+    ``g``, whether ``t``'s gate is lowered (a Radio) or not (a Textarea), so
+    the counter is left free in both bases (#2835): ``g`` is never called
+    unreachable, a check every walk passes there is no error, and one every
+    walk fails is still infeasible."""
+    if control == "Textarea":
+        t = '        - id: t\n          kind: Question\n          title: "t?"\n          input: {control: Textarea}\n'
+        items = t + _pre("x == 1") + _code("x = x + 2")
+    else:
+        items = _radio("t", _pre("x == 1"), _code("x = x + 2"))
+    for check, accepted_by_g, findings in (
+        ("x == 3", True, {"tautological_postcondition"}),
+        ("x == 5", False, {"infeasible_postcondition"}),
+    ):
+        document = _items_document(
+            items + _radio("w", _pre("x == 0"), _code("x = 1")) + _radio("g", _pre("x == 3"), _post(check)),
+            "x = 0",
+        )
+
+        shown, accepted = _walk(document, {"t": answer, "w": 1, "g": 1})
+        assert (shown, accepted) == (["w", "t", "g"], ["w", "t", "g"] if accepted_by_g else ["w", "t"])
+
+        result = evaluate_publish_gate_content(document)
+        assert {i["type"] for i in result.issues if i["item_id"] == "g"} == findings, result.issues
+        assert result.ok == accepted_by_g, result.issues
+
+
+#: Each: codeInit, ``t``'s gate (its predicates), the later writer ``w``'s codeBlock (``w``
+#: reads the counter too, below 9, so it is an accumulator). ``t``'s
+#: gate is closed at its place and ``w`` opens it, so the walk asks ``t``
+#: after ``w``. Each counter misses in one way a counter that only grows
+#: read by a gate that bounds it only above (#2839), so ``t`` stays
+#: re-askable and its gate reachable: read at its file-order prefix, the gate
+#: would be NEVER.
+NOT_CLIMBING: dict[str, tuple[str, str | tuple[str, ...], str]] = {
+    "lower_bound_gate": ("x = 0", "x >= 1", "x = x + 1"),
+    "equality_gate": ("x = 0", "x == 1", "x = x + 1"),
+    "one_predicate_of_two_bounded_below": ("x = 0", ("x < 9", "x >= 1"), "x = x + 1"),
+    "negated_gate": ("x = 0", "not x < 1", "x = x + 1"),
+    "chained_gate": ("x = 0", "0 < x < 9", "x = x + 1"),
+    "subtraction": ("x = 2", "x < 1", "x = x - 2"),
+    "augmented_subtraction": ("x = 2", "x < 1", "x -= 2"),
+    "negative_increment": ("x = 2", "x < 1", "x = x + -2"),
+    "augmented_negative_increment": ("x = 2", "x < 1", "x += -2"),
+    "multiplication": ("x = 2", "x < 1", "x = x * 0"),
+    "reset": ("x = 2", "x < 1", "x = 0"),
+    "loop_target": ("x = 2", "x < 1", "for x in [0]:\n    pass"),
+    "unpacking": ("x = 2", "x < 1", "x, y = 0, 0"),
+    "walrus": ("x = 2", "x < 1", "y = (x := 0)"),
+    "match_capture": ("x = 2", "x < 1", "match 0:\n    case x:\n        pass"),
+    "added_variable": ("x = 2\ny = 0\ny = y - 2", "x < 1", "x = x + y"),
+    "added_answer": ("x = 2", "x < 1", "x = x + w.outcome - 3"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize("shape", sorted(NOT_CLIMBING))
+def test_a_counter_that_may_fall_or_is_bounded_below_keeps_its_re_asked_writer_reachable(shape: str) -> None:
+    """Only a counter every codeBlock raises by a non-negative literal and
+    every gate bounds only above keeps its chain past a re-askable writer
+    (#2839): a gate it closed stays closed. Any other shape keeps the
+    #2835 rule, so ``t``, which the walk asks after ``w``, is never called
+    unreachable."""
+    init, gate, code = NOT_CLIMBING[shape]
+    predicates = (gate,) if isinstance(gate, str) else gate
+    precondition = "          precondition:\n" + "".join(f"            - predicate: {p!r}\n" for p in predicates)
     document = _items_document(
-        t + _pre("x == 1") + _code("x = x + 2") + _radio("w", _pre("x == 0"), _code("x = 1")) + _radio("g", _pre("x == 3")),
+        _radio("t", precondition, _code("x = x + 2")) + _radio("w", _pre("x < 9"), _code(code)), init
+    )
+
+    assert _walk(document, {"t": 1, "w": 1})[0] == ["w", "t"]
+
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert "x" in builder.accumulator_variables()
+    assert "x" not in builder._climbing_counters()
+    result = evaluate_publish_gate_content(document)
+    assert "t" not in {i["item_id"] for i in result.issues if i["type"] == "unreachable_item"}, result.issues
+
+
+#: ``w`` adds 1 to the counter only while it is below 1, so the order of the
+#: writes decides whether ``g`` (``x == 3``) is reached.
+_ONCE_BELOW_ONE = _code("if x < 1:\n    x = x + 1")
+
+#: Each: the document, the answers of a walk that reaches the judged item
+#: (``None`` where the walk is not deterministic), the external answers
+#: survey init prefills, and the judged item. The counter only grows, yet its
+#: writes run out of file order or read what changes between them (Codex on
+#: #2839's PR, three rounds): a writer's gate has a part besides upper
+#: bounds of the counter (one that raises at its place and is skipped by a
+#: short circuit later, an answer a codeBlock changes, through an alias too,
+#: a random draw, or a second counter that holds no number); a write's
+#: branch, or a statement that may raise before it, reads an answer or a
+#: variable a re-asked item rewrites; code
+#: answers a writer, or the writer rewrites its own answer; or an external
+#: item survey init prefills writes the counter, stores another writer's
+#: answer, or checks the counter before any writer runs.
+REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
+    "short_circuit_past_a_raising_part": (
+        _items_document(
+            _radio("z")
+            + _radio("a", _pre("z.outcome == 2"))
+            + _radio("t", _pre("(x < 1 and a.outcome > 0) or 1 == 1"), _code("x = x + 2"))
+            + _radio("w", _pre("x < 9"), _ONCE_BELOW_ONE)
+            + _radio("g", _pre("x == 3")),
+            "x = 0",
+        ),
+        {"z": 1, "a": 1, "t": 1, "w": 1, "g": 1},
+        {},
+        "g",
+    ),
+    "answer_changed_through_an_alias": (
+        _items_document(
+            _radio("a")
+            + _radio("t", _pre("x < 9 and a.outcome == 2"), _code("x = x + 2"))
+            + _radio("w", _pre("x < 9"), _code("if x < 1:\n    x = x + 1\nother = a\nother.outcome = 2"))
+            + _radio("g", _pre("x == 3")),
+            "x = 0",
+        ),
+        {"a": 1, "t": 1, "w": 1, "g": 1},
+        {},
+        "g",
+    ),
+    "random_draw": (
+        _items_document(
+            _radio("t", _pre("x < 9 and random.randint(0, 1) == 1"), _code("x = x + 2"))
+            + _radio("w", _pre("x < 9"), _ONCE_BELOW_ONE)
+            + _radio("g", _pre("x == 3")),
+            "x = 0",
+        ),
+        None,
+        {},
+        "g",
+    ),
+    "external_writer_prefilled": (
+        _items_document(
+            _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("w", "          external: true\n", _pre("x < 9"), _ONCE_BELOW_ONE)
+            + _radio("g", _pre("x == 3")),
+            "x = 0",
+        ),
+        {"t": 1, "g": 1},
+        {"w": 1},
+        "g",
+    ),
+    "answer_a_re_asked_item_rewrites": (
+        _items_document(
+            _radio("a")
+            + _radio("z", _pre("x >= 1"), _code("a.outcome = 1"))
+            + _radio("b1", _code("a.outcome = 2"))
+            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("w", _pre("x < 9"), _code("if a.outcome == 1:\n    x = x + 1"))
+            + _radio("g", _pre("x == 3")),
+            "x = 0",
+        ),
+        {"a": 1, "z": 1, "b1": 1, "t": 1, "w": 1, "g": 1},
+        {},
+        "g",
+    ),
+    "second_counter_holding_no_number": (
+        _items_document(
+            _radio("u1", _pre("y < 1"), _code("y = y + 1"))
+            + _radio("u2", _pre("y < 1"), _code("y = y + 1"))
+            + _radio("t", _pre("(x < 1 and y < 1) or x < 9"), _code("x = x + 2"))
+            + _radio("w", _pre("x < 9"), _ONCE_BELOW_ONE)
+            + _radio("g", _pre("x == 3")),
+            "x = 0\ny = None",
+        ),
+        {"t": 1, "w": 1, "g": 1, "u1": 1, "u2": 1},
+        {},
+        "g",
+    ),
+    "external_item_stores_a_writers_answer": (
+        _items_document(
+            _radio("w", _code("x = x + 1"))
+            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("g", _pre("x == 4"))
+            + _radio("z", "          external: true\n", _code("w.outcome = 1")),
+            "x = 0",
+        ),
+        {"t": 1, "v": 1, "g": 1},
+        {"z": 1},
+        "g",
+    ),
+    "variable_a_re_asked_item_rewrites": (
+        _items_document(
+            _radio("z", _pre("x >= 1"), _code("y = 1"))
+            + _radio("b1", _code("y = 2"))
+            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("w", _pre("x < 9"), _code("if y == 1:\n    x = x + 1"))
+            + _radio("g", _pre("x == 3")),
+            "x = 0\ny = 0",
+        ),
+        dict.fromkeys(["z", "b1", "t", "w", "g"], 1),
+        {},
+        "g",
+    ),
+    "write_stopped_by_a_raise_on_a_rewritten_variable": (
+        _items_document(
+            _radio("z", _pre("x >= 1"), _code("y = 1"))
+            + _radio("b1", _code("y = 2"))
+            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("w", _pre("x < 9"), _code("assert y == 1\nx = x + 1"))
+            + _radio("g", _pre("x == 3")),
+            "x = 0\ny = 0",
+        ),
+        dict.fromkeys(["z", "b1", "t", "w", "g"], 1),
+        {},
+        "g",
+    ),
+    "writer_answered_by_code": (
+        _items_document(
+            _radio("a")
+            + _radio("z", _pre("x >= 1"), _code("a.outcome = 1"))
+            + _radio("b1", _code("a.outcome = 2"))
+            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("s", _code("if a.outcome == 1:\n    w.outcome = 1"))
+            + _radio("w", _code("x = x + 1"))
+            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("g", _pre("x == 4")),
+            "x = 0",
+        ),
+        dict.fromkeys(["a", "z", "b1", "t", "s", "w", "v", "g"], 1),
+        {},
+        "g",
+    ),
+    "writer_rewrites_its_own_answer": (
+        _items_document(
+            _radio("a")
+            + _radio("z", _pre("x >= 1"), _code("a.outcome = 1"))
+            + _radio("b1", _code("a.outcome = 2"))
+            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio(
+                "w",
+                _code("if a.outcome == 1:\n    w.outcome = 1\nelse:\n    w.outcome = 2\nif w.outcome == 1:\n    x = x + 1"),
+            )
+            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("g", _pre("x == 5")),
+            "x = 0",
+        ),
+        dict.fromkeys(["a", "z", "b1", "t", "w", "v", "g"], 1),
+        {},
+        "g",
+    ),
+    "aliased_store_reopens_another_writer": (
+        _items_document(
+            _radio("a")
+            + _radio("u", _pre("a.outcome == 2"), _code("x = x + 2"))
+            + _radio("t", _pre("x < 9"), _code("if x < 1:\n    x = x + 1\nother = a\nother.outcome = 2"))
+            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("g", _pre("x == 5")),
+            "x = 0",
+        ),
+        dict.fromkeys(["a", "u", "t", "v", "g"], 1),
+        {},
+        "g",
+    ),
+    "random_gate_on_another_writer": (
+        _items_document(
+            _radio("u", _pre("random.randint(0, 1) == 1"), _code("x = x + 2"))
+            + _radio("t", _pre("x < 9"), _ONCE_BELOW_ONE)
+            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("g", _pre("x == 5")),
+            "x = 0",
+        ),
+        None,
+        {},
+        "g",
+    ),
+    "external_item_checks_before_the_writers": (
+        _items_document(
+            _radio("w", _code("x = x + 1"))
+            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
+            + _radio("z", "          external: true\n", _post("x == 0")),
+            "x = 0",
+        ),
+        {"w": 1, "t": 1, "v": 1},
+        {"z": 1},
+        "z",
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize("shape", sorted(REORDERED_CLIMBING))
+def test_a_climbing_counter_whose_writers_the_walk_may_reorder_stays_free(shape: str) -> None:
+    """Only a gate made of nothing but upper bounds on one climbing counter
+    stays closed once closed, only writes that read nothing but the counter
+    and their own answer keep their value, and only a questionnaire without
+    external items keeps file order (#2839): any other shape leaves the
+    counter to the #2835 rule, so the item a walk reaches (or prefill
+    accepts) is never called unreachable or its check infeasible."""
+    document, answers, prefill, judged = REORDERED_CLIMBING[shape]
+
+    if answers is not None:
+        state = QMLState(QMLLoader(schema_path=None).load_from_string(document))
+        applied = FlowProcessor(state).apply_external_inputs(state, prefill)["item_ids"]
+        shown: list[str] = []
+        while (item := FlowProcessor.from_cached_state(state).get_current_item(state, backward=False)) and not (
+            item.get("isLast") or item["id"] in shown
+        ):
+            shown.append(item["id"])
+            FlowProcessor.from_cached_state(state).process_item(
+                state, item["id"], answers[item["id"]], source=SOURCE_RESPONDENT
+            )
+        assert judged in shown + applied, (shown, applied)
+
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert "x" in builder._reordered_accumulators()
+    result = evaluate_publish_gate_content(document)
+    refused = {"unreachable_item", "infeasible_postcondition", "globally_false_postcondition"}
+    assert not {i["type"] for i in result.issues if i["item_id"] == judged} & refused, result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_climbing_counter_keeps_its_chain_past_a_writer_it_closed() -> None:
+    """The article's shape (#2839): each writer adds a literal and every gate
+    bounds the counter only above, so a writer whose gate the counter closed
+    is never asked again, though the static re-ask test calls ``a``
+    re-askable (``b`` and ``c`` write after it). The chain holds, so every
+    version of the counter is at least its codeInit 0 and ``g`` (below 0) is
+    unreachable, as every walk agrees, while ``h`` is asked when ``b`` adds
+    nothing."""
+    document = _items_document(
+        _radio("a", _pre("x < 1"), _code("x += 1"))
+        + _radio("b", _pre("x < 5"), _code("if b.outcome == 1:\n    x = 1 + x"))
+        + _radio("c", _code("x = x + 1"))
+        + _radio("g", _pre("x < 0 or x <= -1"))
+        + _radio("h", _pre("3 > x and 9 >= x")),
         "x = 0",
     )
 
-    shown, accepted = _walk(document, {"t": "text", "w": 1, "g": 1})
-    assert (shown, accepted) == (["w", "t", "g"], ["w", "t", "g"])
+    for b in (1, 2):
+        shown = _walk(document, {"a": 1, "b": b, "c": 1, "g": 1, "h": 1})[0]
+        assert shown == (["a", "b", "c", "h"] if b == 2 else ["a", "b", "c"])
+
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert builder._re_askable("a") and builder._climbing_counters() == {"x"}
+    assert "x" not in builder._reordered_accumulators()
+    result = evaluate_publish_gate_content(document)
+    assert {i["item_id"] for i in result.issues if i["type"] == "unreachable_item"} == {"g"}, result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_counter_whose_re_askable_writer_is_its_last_keeps_its_chain() -> None:
+    """``x`` and ``y`` are counters (D91); ``x`` is read only in
+    postconditions, so no writer of it is re-asked for ``x``. ``t`` writes
+    ``x`` last, and its gate reads ``y``, which ``b`` steps after it, so the
+    walk asks ``t`` again once ``b`` opens its gate (#2260). No writer of
+    ``x`` comes after ``t``, so its write still follows every other writer's:
+    ``x``'s file-order chain holds, ``x`` never exceeds 3, and a gate above 3
+    stays NEVER (#2835 frees only a counter rewritten after a later
+    writer)."""
+    document = _items_document(
+        _radio("a", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("w", _post("x < 9"), _code("x = x + 1"))
+        + _radio("t", _pre("y == 2"), _post("x < 9"), _code("x = x + 2"))
+        + _radio("b", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("g", _pre("x == 3"))
+        + _radio("h", _pre("x > 3")),
+        "x = 0\ny = 0",
+    )
+
+    shown, accepted = _walk(document, dict.fromkeys(["a", "w", "t", "b", "g", "h"], 1))
+    assert (shown, accepted) == (["a", "w", "b", "t", "g"], ["a", "w", "b", "t", "g"])
+
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert builder.accumulator_variables() == {"x", "y"}
+    assert builder._re_askable("t") and not builder._re_askable("w")
+    result = evaluate_publish_gate_content(document)
+    unreachable = {i["item_id"] for i in result.issues if i["type"] == "unreachable_item"}
+    assert unreachable == {"h"}, result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_late_last_writer_reading_another_counter_keeps_its_gate_reachable() -> None:
+    """``t`` writes ``x`` last, so ``x`` keeps its chain, but its gate reads
+    the counter ``y``, which ``b`` steps after it, so the walk asks ``t``
+    after ``b`` and its block reads ``y`` as 1, not at its file-order 0
+    (#2835, Codex on its PR). A kept chain's write that may read a later
+    state is free where it ran, in both bases: ``g`` is not unreachable and
+    its passing check is no error."""
+    t = '        - id: t\n          kind: Question\n          title: "t?"\n          input: {control: Textarea}\n'
+    document = _items_document(
+        _radio("w", _post("x < 9"), _code("x = 1"))
+        + t + _pre("y == 1") + _post("x < 9") + _code("x = x + y + 1")
+        + _radio("b", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("d", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("g", _pre("x == 3"), _post("x == 3")),
+        "x = 0\ny = 0",
+    )
+
+    shown, accepted = _walk(document, {"w": 1, "t": "text", "b": 1, "d": 1, "g": 1})
+    assert (shown, accepted) == (["w", "b", "t", "d", "g"], ["w", "b", "t", "d", "g"])
 
     result = evaluate_publish_gate_content(document)
-    assert not [i for i in result.issues if i["item_id"] == "g" and i["type"] == "unreachable_item"], result.issues
+    assert result.ok, result.issues
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["severity"] == "error"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_an_answer_given_late_reopens_an_earlier_counter_writer() -> None:
+    """``u`` is skipped at its place and asked once ``b`` steps ``y`` to 2;
+    its answer then opens ``t``'s gate, so the walk asks ``t``, an earlier
+    writer of ``x``, after the later writer ``w``. A respondent's answer is
+    written when its item is asked, so ``t`` is re-askable and ``x`` is left
+    free (#2835, Codex on its PR): ``g`` is not unreachable."""
+    w = '        - id: w\n          kind: Question\n          title: "w?"\n          input: {control: Textarea}\n'
+    document = _items_document(
+        _radio("a", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("u", _pre("y == 2"))
+        + _radio("t", _pre("u.outcome == 1"), _post("x < 9"), _code("x = x + 2"))
+        + w + _pre("y == 1") + _post("x < 9") + _code("x = 1")
+        + _radio("b", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("g", _pre("x == 3"), _post("x == 3")),
+        "x = 0\ny = 0",
+    )
+
+    shown, accepted = _walk(document, {"a": 1, "u": 1, "t": 1, "w": "text", "b": 1, "g": 1})
+    assert (shown, accepted) == (["a", "w", "b", "u", "t", "g"], ["a", "w", "b", "u", "t", "g"])
+
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert builder._re_askable("t")
+    result = evaluate_publish_gate_content(document)
+    assert result.ok, result.issues
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["severity"] == "error"], result.issues
 
 
 @pytest.mark.integration
