@@ -25,10 +25,11 @@ Tests:
   Z3-precision issue, its header saying what goes wrong and why): each fixture
   is declared, gets the verdict and the findings its issue says, walks the way
   the runtime does, or is refused at load (#1813); an open issue's correct
-  verdict is a strict xfail, so its fix shows here (none open since #1779).
+  verdict is a strict xfail, so its fix shows here (the impossible block
+  counter's NEVER, #2839).
 - The block counter (#1891): the publish gate accepts it with its gate verified
-  item by item and refuses its impossible variant; the walk ends the block
-  after the third "No".
+  item by item; the walk ends the block after the third "No", and shows no
+  item of its impossible variant.
 - A variable a later-in-file item writes but the walk asks first (#1989) is read
   at the version the walk gives it, so the check reading it is not INFEASIBLE.
 - A Textarea's codeBlock is lowered (#2003), so a check on what it sets passes.
@@ -165,14 +166,17 @@ B390_VERDICTS: dict[str, tuple[str, str, str, set[str]]] = {
     "1847-codeblock-none-copy": ("r", "postcondition", "CONSTRAINING", set()),
     "1867-ternary-skip-into-in": ("r", "precondition", "CONDITIONAL", {"skipped_condition"}),
     "1891-block-counter": ("q_concept_4", "precondition", "CONDITIONAL", set()),
-    "1891-block-counter-never": ("q_concept_1", "precondition", "NEVER", {"unreachable_item"}),
     "1989-later-writer-asked-first": ("r", "postcondition", "CONSTRAINING", set()),
     "2003-textarea-codeblock": ("r", "postcondition", "TAUTOLOGICAL", {"tautological_postcondition"}),
     "1044-tainted-variable-gate": ("r", "precondition", "CONDITIONAL", set()),
 }
 
 #: Open issues: (item, condition kind, the verdict the runtime says it should be, issue).
-B390_OPEN: dict[str, tuple[str, str, str, str]] = {}
+B390_OPEN: dict[str, tuple[str, str, str, str]] = {
+    # Every gated writer of the counter reads what a later one writes, so the
+    # static re-ask test leaves the counter free (#2835): CONDITIONAL, not NEVER.
+    "1891-block-counter-never": ("q_concept_1", "precondition", "NEVER", "#2839"),
+}
 
 #: Fixtures the loader refuses since #1813 (QML arithmetic is whole numbers).
 B390_REFUSED = ("1767-true-division", "1771-fractional-outcome", "1811-per-name-fraction")
@@ -194,6 +198,8 @@ B390_WALKS: dict[str, tuple[dict, list[str]]] = {
         {"q_concept_1": 0, "q_concept_2": 0, "q_concept_3": 0, "q_why": 1},
         ["q_concept_1", "q_concept_2", "q_concept_3", "q_why"],
     ),
+    # The runtime truth the open NEVER rests on: no item of the block is shown.
+    "1891-block-counter-never": ({f"q_concept_{n}": 0 for n in range(1, 7)}, []),
     # The walk asks the later-in-file writer t first; the model follows it (#1989).
     "1989-later-writer-asked-first": ({"q": 1, "t": 1, "r": 1}, ["t", "q", "r"]),
     # A Textarea's codeBlock runs, so r's check passes (#2003).
@@ -292,21 +298,14 @@ class TestEachB390FixtureShowsItsEdgeCase:
 class TestBlockCounterIsPublishable:
     """The founding article's block counter (#1891, D91): an accumulator read by
     its block's precondition is read in file order, so the publish gate accepts
-    it and verifies the gate item by item; its impossible variant is refused."""
+    it and verifies the gate item by item. Its impossible variant's NEVER is an
+    open precision gap (#2839, ``B390_OPEN``)."""
 
     def test_the_publish_gate_accepts_the_counter(self):
         result = evaluate_publish_gate_content((B390_DIR / "1891-block-counter.qml").read_text(encoding="utf-8"))
 
         assert result.ok, result.errors
         assert not {i["type"] for i in result.issues} & {"dependency_cycle", "unreachable_item"}
-
-    def test_the_publish_gate_refuses_the_impossible_counter(self):
-        result = evaluate_publish_gate_content(
-            (B390_DIR / "1891-block-counter-never.qml").read_text(encoding="utf-8")
-        )
-
-        assert not result.ok
-        assert {i["type"] for i in result.errors} == {"unreachable_item"}
 
     def test_the_counter_gate_is_verified_item_by_item(self):
         classifications = ValidationProcessor(_b390_state("1891-block-counter")).get_item_classifications()
@@ -324,12 +323,6 @@ class TestBlockCounterIsPublishable:
             "q_concept_6": "CONDITIONAL",
             "q_why": "CONDITIONAL",
         }
-
-    def test_every_item_of_the_impossible_counter_is_never(self):
-        classifications = ValidationProcessor(_b390_state("1891-block-counter-never")).get_item_classifications()
-        statuses = {c["precondition"]["status"] for item, c in classifications.items() if item.startswith("q_concept")}
-
-        assert statuses == {"NEVER"}
 
     def test_no_negative_answer_asks_the_whole_block_and_skips_the_follow_up(self):
         state = _b390_state("1891-block-counter")

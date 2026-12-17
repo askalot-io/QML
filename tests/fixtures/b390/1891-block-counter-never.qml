@@ -1,9 +1,10 @@
 # #1891: An impossible block counter gate (negative_count < 0 while the counter starts at 0
 # and only ever grows).
 # Runtime: no respondent ever sees an item of the block.
-# Why: Precondition reachability read the counter as a free number, so the gate was
-# CONDITIONAL; each item now reads the version its earlier writers produce, so every item is
-# NEVER (unreachable_item, publish refused).
+# Why: Every gated writer of the counter reads what a later one writes, so the static re-ask
+# test (#2260) says the walk may ask it after that writer, and precondition reachability keeps
+# only the counter's codeInit value (#2835): every item is CONDITIONAL. NEVER (unreachable_item,
+# publish refused) needs a proof that the counter only grows (#2839, open).
 qmlVersion: "2.6.2"
 questionnaire:
   title: impossible block counter

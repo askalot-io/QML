@@ -89,8 +89,12 @@ when a codeBlock computes ``v`` with each construct:
   #2829) are lowered once, in the order every walk asks, and no verdict is
   withheld or contradicted by a walk; a cyclic questionnaire keeps its other
   verdicts beside the cycle error; a model forced out of its walk's order
-  claims nothing, and a Textarea counter writer the walk asks again later
-  leaves the counter free rather than call a reachable gate impossible
+  claims nothing, and a counter writer (Textarea or Radio) the walk asks
+  again after a later writer leaves the counter free in both bases rather
+  than call a reachable gate impossible or a passing check an error (#2835),
+  while a re-askable last writer keeps the counter's chain unless its block
+  reads another counter a later item steps; an answer the walk takes later
+  reopens a gate that reads it
 
 ``VERIFIED`` and ``UNVERIFIED`` are the one list of verified codeBlock forms,
 and ``PREDICATE_VERIFIED`` and ``PREDICATE_UNVERIFIED`` the one list of
@@ -2900,25 +2904,124 @@ def test_a_model_lowered_out_of_its_walks_order_claims_nothing(monkeypatch) -> N
 
 @pytest.mark.integration
 @pytest.mark.z3
-def test_a_counter_writer_the_walk_asks_again_later_keeps_its_gate_reachable() -> None:
-    """``t``, a Textarea, reads and writes the counter, so the counter is read
-    in file order, but its gate is closed at its place and opens once ``w``
-    sets the counter, so the walk asks ``t`` after ``w`` (#2260). No Textarea
-    gate is lowered, so the file-order chain of the counter's versions would
-    never hold the 3 every such walk gives ``g``: the counter is left free,
-    and ``g`` is never called unreachable. The same shape with a Radio ``t``
-    is still a known violation (#2835, ``soundness_known/2835.yaml``)."""
-    t = '        - id: t\n          kind: Question\n          title: "t?"\n          input: {control: Textarea}\n'
+@pytest.mark.parametrize(("control", "answer"), [("Textarea", "text"), ("Radio", 1)])
+def test_a_counter_writer_the_walk_asks_again_later_keeps_its_gate_reachable(control: str, answer) -> None:
+    """``t`` reads and writes the counter, so the counter is read in file
+    order, but its gate is closed at its place and opens once ``w`` sets the
+    counter, so the walk asks ``t`` after ``w`` (#2260). The file-order chain
+    of the counter's versions would never hold the 3 every such walk gives
+    ``g``, whether ``t``'s gate is lowered (a Radio) or not (a Textarea), so
+    the counter is left free in both bases (#2835): ``g`` is never called
+    unreachable, a check every walk passes there is no error, and one every
+    walk fails is still infeasible."""
+    if control == "Textarea":
+        t = '        - id: t\n          kind: Question\n          title: "t?"\n          input: {control: Textarea}\n'
+        items = t + _pre("x == 1") + _code("x = x + 2")
+    else:
+        items = _radio("t", _pre("x == 1"), _code("x = x + 2"))
+    for check, accepted_by_g, findings in (
+        ("x == 3", True, {"tautological_postcondition"}),
+        ("x == 5", False, {"infeasible_postcondition"}),
+    ):
+        document = _items_document(
+            items + _radio("w", _pre("x == 0"), _code("x = 1")) + _radio("g", _pre("x == 3"), _post(check)),
+            "x = 0",
+        )
+
+        shown, accepted = _walk(document, {"t": answer, "w": 1, "g": 1})
+        assert (shown, accepted) == (["w", "t", "g"], ["w", "t", "g"] if accepted_by_g else ["w", "t"])
+
+        result = evaluate_publish_gate_content(document)
+        assert {i["type"] for i in result.issues if i["item_id"] == "g"} == findings, result.issues
+        assert result.ok == accepted_by_g, result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_counter_whose_re_askable_writer_is_its_last_keeps_its_chain() -> None:
+    """``x`` and ``y`` are counters (D91); ``x`` is read only in
+    postconditions, so no writer of it is re-asked for ``x``. ``t`` writes
+    ``x`` last, and its gate reads ``y``, which ``b`` steps after it, so the
+    walk asks ``t`` again once ``b`` opens its gate (#2260). No writer of
+    ``x`` comes after ``t``, so its write still follows every other writer's:
+    ``x``'s file-order chain holds, ``x`` never exceeds 3, and a gate above 3
+    stays NEVER (#2835 frees only a counter rewritten after a later
+    writer)."""
     document = _items_document(
-        t + _pre("x == 1") + _code("x = x + 2") + _radio("w", _pre("x == 0"), _code("x = 1")) + _radio("g", _pre("x == 3")),
-        "x = 0",
+        _radio("a", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("w", _post("x < 9"), _code("x = x + 1"))
+        + _radio("t", _pre("y == 2"), _post("x < 9"), _code("x = x + 2"))
+        + _radio("b", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("g", _pre("x == 3"))
+        + _radio("h", _pre("x > 3")),
+        "x = 0\ny = 0",
     )
 
-    shown, accepted = _walk(document, {"t": "text", "w": 1, "g": 1})
-    assert (shown, accepted) == (["w", "t", "g"], ["w", "t", "g"])
+    shown, accepted = _walk(document, dict.fromkeys(["a", "w", "t", "b", "g", "h"], 1))
+    assert (shown, accepted) == (["a", "w", "b", "t", "g"], ["a", "w", "b", "t", "g"])
+
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert builder.accumulator_variables() == {"x", "y"}
+    assert builder._re_askable("t") and not builder._re_askable("w")
+    result = evaluate_publish_gate_content(document)
+    unreachable = {i["item_id"] for i in result.issues if i["type"] == "unreachable_item"}
+    assert unreachable == {"h"}, result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_a_late_last_writer_reading_another_counter_keeps_its_gate_reachable() -> None:
+    """``t`` writes ``x`` last, so ``x`` keeps its chain, but its gate reads
+    the counter ``y``, which ``b`` steps after it, so the walk asks ``t``
+    after ``b`` and its block reads ``y`` as 1, not at its file-order 0
+    (#2835, Codex on its PR). A kept chain's write that may read a later
+    state is free where it ran, in both bases: ``g`` is not unreachable and
+    its passing check is no error."""
+    t = '        - id: t\n          kind: Question\n          title: "t?"\n          input: {control: Textarea}\n'
+    document = _items_document(
+        _radio("w", _post("x < 9"), _code("x = 1"))
+        + t + _pre("y == 1") + _post("x < 9") + _code("x = x + y + 1")
+        + _radio("b", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("d", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("g", _pre("x == 3"), _post("x == 3")),
+        "x = 0\ny = 0",
+    )
+
+    shown, accepted = _walk(document, {"w": 1, "t": "text", "b": 1, "d": 1, "g": 1})
+    assert (shown, accepted) == (["w", "b", "t", "d", "g"], ["w", "b", "t", "d", "g"])
 
     result = evaluate_publish_gate_content(document)
-    assert not [i for i in result.issues if i["item_id"] == "g" and i["type"] == "unreachable_item"], result.issues
+    assert result.ok, result.issues
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["severity"] == "error"], result.issues
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_an_answer_given_late_reopens_an_earlier_counter_writer() -> None:
+    """``u`` is skipped at its place and asked once ``b`` steps ``y`` to 2;
+    its answer then opens ``t``'s gate, so the walk asks ``t``, an earlier
+    writer of ``x``, after the later writer ``w``. A respondent's answer is
+    written when its item is asked, so ``t`` is re-askable and ``x`` is left
+    free (#2835, Codex on its PR): ``g`` is not unreachable."""
+    w = '        - id: w\n          kind: Question\n          title: "w?"\n          input: {control: Textarea}\n'
+    document = _items_document(
+        _radio("a", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("u", _pre("y == 2"))
+        + _radio("t", _pre("u.outcome == 1"), _post("x < 9"), _code("x = x + 2"))
+        + w + _pre("y == 1") + _post("x < 9") + _code("x = 1")
+        + _radio("b", _pre("y < 5"), _code("y = y + 1"))
+        + _radio("g", _pre("x == 3"), _post("x == 3")),
+        "x = 0\ny = 0",
+    )
+
+    shown, accepted = _walk(document, {"a": 1, "u": 1, "t": 1, "w": "text", "b": 1, "g": 1})
+    assert (shown, accepted) == (["a", "w", "b", "u", "t", "g"], ["a", "w", "b", "u", "t", "g"])
+
+    builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
+    assert builder._re_askable("t")
+    result = evaluate_publish_gate_content(document)
+    assert result.ok, result.issues
+    assert not [i for i in result.issues if i["item_id"] == "g" and i["severity"] == "error"], result.issues
 
 
 @pytest.mark.integration
