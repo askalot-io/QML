@@ -17,6 +17,10 @@ but never blocked, while fielding refuses anything unvalidated.
   and returns the graded issues; it pins a sound one and returns the version id
   (AE6, publish half)
 - publishing again after an edit re-pins to the NEW head
+- a head written before what its conditions read (``file_order_conflict``) is
+  refused, pins nothing, and the gate hands back the ``proposed_order`` that
+  clears it; an order that only moves a codeBlock read is not carried, on a
+  sound head or beside an unrelated error (#2837)
 - a questionnaire with no document fails loud instead of publishing nothing
 - the page refusal names each blocking issue by its translated type, in the
   reader's language, while agents keep the English detail (#2166)
@@ -116,6 +120,74 @@ questionnaire:
 """
 
 UNPARSEABLE_QML = "this: is: not: valid: qml:\n  - [\n"
+
+#: ``q``'s codeBlock reads ``w``, written after it: a ``code_reads_later``
+#: warning whose proposed order asks ``w`` first.
+LATE_CODE_READ_QML = """
+qmlVersion: "2.2"
+questionnaire:
+  title: Late read
+  blocks:
+    - id: main
+      items:
+        - id: q
+          kind: Question
+          title: Q
+          codeBlock: |
+            total = w.outcome + 1
+          input:
+            control: Editbox
+            min: 0
+            max: 5
+        - id: w
+          kind: Question
+          title: W
+          input:
+            control: Editbox
+            min: 0
+            max: 5
+"""
+
+#: An item gated on a name nothing defines: an ``undefined_name`` error.
+UNDEFINED_NAME_ITEM = """        - id: r
+          kind: Question
+          title: R
+          precondition:
+            - predicate: q_missing.outcome == 1
+          input:
+            control: Editbox
+            min: 0
+            max: 5
+"""
+
+#: ``q_followup`` is written before ``q_owns_car``, whose answer its condition
+#: reads: a ``file_order_conflict`` whose fix is asking ``q_owns_car`` first.
+FILE_ORDER_QML = """
+qmlVersion: "2.2"
+questionnaire:
+  title: Asked before what it reads
+  blocks:
+    - id: main
+      items:
+        - id: q_followup
+          kind: Question
+          title: Follow-up
+          precondition:
+            - predicate: q_owns_car.outcome == 1
+          input:
+            control: Radio
+            labels:
+              1: "Daily"
+              2: "Less often"
+        - id: q_owns_car
+          kind: Question
+          title: Own one?
+          input:
+            control: Radio
+            labels:
+              1: "Yes"
+              2: "No"
+"""
 
 
 class _FakeVersion:
@@ -398,6 +470,41 @@ class TestPublishRefusesUnsoundHeads:
         (issue,) = [i for i in result.gate.errors if i["type"] == "load_error"]
         text = publish_refusal_text(result.gate, "en")
         assert f"{ISSUE_TYPE_LABELS['load_error']}: {issue['message']}" in text
+
+    def test_a_file_order_conflict_is_refused_with_the_order_that_clears_it(self):
+        """#2837: the refusal carries the fix, so the caller can reorder and publish."""
+        version = _FakeVersion("v1", FILE_ORDER_QML)
+        questionnaire = _FakeQuestionnaire()
+        repo = _FakeRepo(questionnaire, [version])
+
+        result = publish_questionnaire_to_campaign(
+            repo, campaign_id=CAMPAIGN_ID, questionnaire=questionnaire
+        )
+
+        assert result.ok is False
+        assert repo.pins == {}
+        assert [i["item_id"] for i in result.errors if i["type"] == "file_order_conflict"] == [
+            "q_followup"
+        ]
+        assert result.gate.proposed_order == ["q_owns_car", "q_followup"]
+        assert "file_order_conflict" in publish_refusal_message(result.gate)
+
+    @pytest.mark.parametrize("unrelated_error", [False, True])
+    def test_an_order_that_only_moves_a_codeblock_read_is_not_carried(self, unrelated_error):
+        """A late codeBlock read is a warning: its proposed order is no fix for
+        the publish refusal, sound or refused for another error."""
+        content = LATE_CODE_READ_QML + (UNDEFINED_NAME_ITEM if unrelated_error else "")
+        version = _FakeVersion("v1", content)
+        questionnaire = _FakeQuestionnaire()
+        repo = _FakeRepo(questionnaire, [version])
+
+        result = publish_questionnaire_to_campaign(
+            repo, campaign_id=CAMPAIGN_ID, questionnaire=questionnaire
+        )
+
+        assert result.ok is (not unrelated_error)
+        assert "code_reads_later" in {i["type"] for i in result.gate.issues}
+        assert result.gate.proposed_order is None
 
     def test_publish_of_an_unparseable_head_is_refused(self):
         version = _FakeVersion("v1", UNPARSEABLE_QML)

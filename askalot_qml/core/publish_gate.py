@@ -128,11 +128,20 @@ class PublishGateResult:
     "no artifacts" signal publish doors persist as "not assessed". A file that
     loads and analyzes carries a report even when ``ok`` is False (an
     error-severity issue), because the scorecard is soundness-independent.
+
+    ``proposed_order`` is the validation answer's ``proposed_order``
+    (``ProposedOrder.advice``), set only when ``issues`` holds a
+    ``file_order_conflict``: the item order an author adopts to clear every
+    such error. A refusing door hands it to the caller beside ``issues``, so
+    the fix travels with the refusal. An order that only moves codeBlock reads
+    (warnings) is not carried: beside an unrelated error it would read as the
+    refusal's fix. The validation answer keeps it.
     """
 
     ok: bool
     issues: list[dict[str, Any]] = field(default_factory=list)
     quality_report: dict[str, Any] | None = None
+    proposed_order: list[str] | None = None
 
     @property
     def errors(self) -> list[dict[str, Any]]:
@@ -196,7 +205,15 @@ def _analyze(
         quality_report = None
 
     ok = not any(i.get("severity") == "error" for i in issues)
-    return PublishGateResult(ok=ok, issues=issues, quality_report=quality_report)
+    # ``to_issues`` already computed the proposal (it fails closed into a
+    # ``validation_incomplete`` there), so this reads the cached answer.
+    conflicted = any(i.get("type") == "file_order_conflict" for i in issues)
+    return PublishGateResult(
+        ok=ok,
+        issues=issues,
+        quality_report=quality_report,
+        proposed_order=processor.get_proposed_order().advice if conflicted else None,
+    )
 
 
 def evaluate_publish_gate_content(

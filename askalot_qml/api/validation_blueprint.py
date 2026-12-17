@@ -283,9 +283,10 @@ def _validation_payload(
 
 
 def _proposed_order_field(processor: ValidationProcessor) -> dict:
-    """``{"proposed_order": [...]}`` when the order that also honours
-    codeBlock reads differs from the asking order, else nothing: the key is
-    advice and absent when there is none to give."""
+    """``{"proposed_order": [...]}`` when an order an author can adopt differs
+    from the file's (``ProposedOrder.advice``: it clears every
+    ``file_order_conflict`` and asks codeBlock reads' sources first where it
+    can), else nothing: the key is advice and absent when there is none to give."""
     advice = processor.get_proposed_order().advice
     return {} if advice is None else {"proposed_order": advice}
 

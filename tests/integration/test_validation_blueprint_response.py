@@ -9,8 +9,10 @@ body, and ``POST /guard-tree``, the Tree view's on-demand answer for it:
   including one the diagram's two colour axes cannot express (``unsafe_code``),
   each with exactly the five contract keys, without the O(items^2) Level 4 pass,
   and beside every key the webview already reads; ``proposed_order`` is there
-  only when the order that also honours codeBlock reads differs from the
-  asking order;
+  only when an order an author can adopt differs from the file's: for a
+  codeBlock reading a later answer, and for a ``file_order_conflict``, whose
+  error-severity finding (what the editor's Problems panel shows) quotes that
+  order in its suggestion (#2837);
 - every answer names the copy it judged in ``content_origin``, the label the
   registering service supplies;
 - the host's ``language_of`` hook reads the questionnaire's language from the
@@ -195,6 +197,16 @@ class TestValidationIssuesInResponse:
         assert status == 200 and body["proposed_order"] == ["w", "q"]
         assert "code_reads_later" in [issue["type"] for issue in body["validation_issues"]]
         assert "proposed_order" not in self._body("defect_unreachable.qml")
+
+    def test_a_file_order_conflict_is_an_error_whose_suggestion_quotes_the_order(self):
+        """#2837: the editor's Problems panel renders message and suggestion, so
+        the finding it shows carries the order that clears the conflict."""
+        body = self._body("defect_file_order.qml")
+        (finding,) = [i for i in body["validation_issues"] if i["type"] == "file_order_conflict"]
+        assert finding["severity"] == "error" and finding["item_id"] == "q_followup"
+        assert "q_owns_car" in finding["message"]
+        assert "q_owns_car, q_followup" in finding["suggestion"]
+        assert body["proposed_order"] == ["q_owns_car", "q_followup"]
 
 
 class TestEveryAnswerNamesItsCopy:

@@ -822,9 +822,13 @@ class ValidationProcessor:
         return self._guard_tree
 
     def get_proposed_order(self) -> ProposedOrder:
-        """The order that also honours codeBlock reads (``asking_order.proposed_order``).
+        """The order an author can adopt (``asking_order.proposed_order``).
 
-        Each late read is a ``code_reads_later`` finding.
+        It writes every item after what its conditions read, so adopting it
+        clears every ``file_order_conflict``, and asks first, where it can,
+        what a codeBlock reads (each late read is a ``code_reads_later``
+        finding). ``advice`` is ``None`` when it is the file's own order or
+        the file rewritten in it would still conflict.
         """
         if self._proposal is None:
             try:
