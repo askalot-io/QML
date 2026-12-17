@@ -71,6 +71,7 @@ text the respondent never saw (#2127).
 
 from __future__ import annotations
 
+import copy
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -785,6 +786,47 @@ def compute_next_question(
     return step
 
 
+_NOT_PRESENTED_MESSAGE = (
+    "this item is not asked now: the survey has moved on to another item "
+    "since it was shown, so reload to continue from where it stands"
+)
+
+
+def _takes_an_answer(walk, item_id: str) -> bool:
+    """Whether ``item_id`` may be answered now (#2842).
+
+    Two items qualify. One on the walk's history: the presented item (every
+    presentation puts its item there) or an earlier one, whose answer is the
+    backward edit ``process_item`` rewinds to (B256). And the item the forward
+    read would present now, which a view re-reading state shows after Back
+    while history still ends at the item Back went to. Anything else would run
+    its codeBlock out of the asking order the static model proves against.
+
+    A Roster item counts as on history only under the iteration it would be
+    answered for (``current_iter_key``, the key ``process_item`` uses): an
+    entry from an earlier iteration is not an edit of this one, so an answer
+    ahead of the walk inside the next iteration is refused too. One whose pass
+    is over has no live iteration, and ``process_item`` rewinds it to its
+    first entry, so any entry qualifies it.
+
+    The forward read writes (history, Roster and Group pass state), so it runs
+    on a copy, and only when history does not already decide. An id the
+    walk does not hold is left to ``process_item``, which records it.
+    """
+    state = walk.qml_state
+    if state.get_item(item_id) is None:
+        return True
+    iter_key = state.current_iter_key(item_id)
+    if iter_key is None:
+        if item_id in state.get_history():
+            return True
+    elif state.entry_index(item_id, iter_key) is not None:
+        return True
+    probe = copy.deepcopy(state)
+    shown = processor_for(probe).get_current_item(probe, backward=False)
+    return shown is not None and shown.get("id") == item_id
+
+
 def compute_evaluate_item(
     walk,
     instrument: str | None,
@@ -808,6 +850,11 @@ def compute_evaluate_item(
     deferred to the forward pass, and the timing event closes uncommitted
     (KTD4) — all of which ``process_item`` decides from the flag. Answering an
     item that later entries were built on rewinds the walk to it (B256).
+
+    Only an item the walk presents now, or one on its history (that edit), is
+    answered (``_takes_an_answer``, #2842). Any other is refused like the
+    engine's own out-of-order refusals, and a convenience save of one is
+    ignored, so a stale tab's Back still works and writes nothing.
     """
     _require_channel(channel)
     if pick_token != language_pick_token(walk.qml_state):
@@ -816,6 +863,22 @@ def compute_evaluate_item(
         walk, instrument, external_input_resolver, itemless_counts=False
     )
     audit_actions = ["started"] if initialized else []
+
+    if not _takes_an_answer(walk, item_id):
+        if skip_postcondition:
+            return FlowStep(
+                FlowOutcome.ACCEPTED,
+                persist=initialized,
+                audit_actions=audit_actions,
+                processor=processor,
+            )
+        return FlowStep(
+            FlowOutcome.REJECTED,
+            message=_NOT_PRESENTED_MESSAGE,
+            persist=initialized,
+            audit_actions=audit_actions,
+            processor=processor,
+        )
 
     result = processor.process_item(
         walk.qml_state,
