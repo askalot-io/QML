@@ -6,6 +6,11 @@ Tests the step functions in ``askalot_qml.api.flow_service`` called directly:
   it with a positive duration, tagged with the caller's source and channel
 - Stepping back and then answering an earlier item rewinds the walk (B256):
   later entries leave history and are un-visited, their answers kept
+- An answer is taken only for the item the walk presents now (the forward
+  read's after Back included) or one on its history; a stale tab's item from
+  before Back, or an item answered ahead of the walk (inside a Roster's next
+  iteration too), is refused and leaves history and the codeBlock state
+  untouched, and its convenience save is ignored (#2842)
 - Finishing an unfinished walk closes the open event uncommitted and emits
   ``finished_early``; a finish at the end and an early one close the walk the
   same way and differ only in outcome and audit action (#1294)
@@ -531,6 +536,235 @@ class TestBackwardEditRewinds:
 
         again = _present(store, survey)
         assert again.item["id"] == "q_second"
+
+
+# #2842: a counter whose writers the validator chains in file order. s, t and w
+# share `x`; g is shown only when the writes ran s, t, w in that order.
+_STALE_QML = """
+qmlVersion: "2.6.2"
+questionnaire:
+  title: Stale submissions
+  codeInit: |
+    x = 0
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: s
+          kind: Question
+          title: S
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+        - id: t
+          kind: Question
+          title: T
+          precondition:
+            - predicate: x < 9
+          codeBlock: |
+            x = x + 2
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+        - id: w
+          kind: Question
+          title: W
+          precondition:
+            - predicate: x < 9
+          codeBlock: |
+            if x < 1:
+                x = x + 1
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+        - id: g
+          kind: Question
+          title: G
+          precondition:
+            - predicate: x == 3
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+"""
+
+
+_ROSTER_QML = """
+qmlVersion: "2.6.2"
+questionnaire:
+  title: Two iterations
+  blocks:
+    - id: count_block
+      kind: Group
+      items:
+        - id: q_count
+          kind: Question
+          title: How many?
+          input:
+            control: Editbox
+            min: 1
+            max: 2
+          codeBlock: "member_mask = 2 ** q_count.outcome - 1"
+    - id: per_member
+      kind: Roster
+      iterateOver: member_mask
+      labels:
+        1: Member 1
+        2: Member 2
+      items:
+        - id: a
+          kind: Question
+          title: A
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+        - id: b
+          kind: Question
+          title: B
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+"""
+
+
+def _show(survey, instrument=None):
+    return flow_service.compute_present_current_item(
+        survey, instrument, source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, external_input_resolver=None
+    )
+
+
+def _submit(survey, item_id, outcome=1, *, skip_postcondition=False):
+    return flow_service.compute_evaluate_item(
+        survey,
+        None,
+        item_id=item_id,
+        outcome=outcome,
+        skip_postcondition=skip_postcondition,
+        source=SOURCE_RESPONDENT,
+        channel=CHANNEL_WEB,
+        pick_token=language_pick_token(survey.qml_state),
+        external_input_resolver=None,
+    )
+
+
+def _back(survey):
+    return flow_service.compute_previous_item(
+        survey, None, source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, external_input_resolver=None
+    )
+
+
+def _x(survey):
+    return survey.qml_state.tail_state()["vars"]["x"]
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestOnlyAPresentedItemOrAnEditTakesAnAnswer:
+    """#2842: an answer is taken for the item the walk presents now, or for an
+    item already on its history (a backward edit, B256). Anything else would
+    run its codeBlock out of the asking order the validator proves against."""
+
+    def _walk_to_w_then_back_to_s(self):
+        survey = _FakeSurvey()
+        _show(survey, _STALE_QML)
+        _submit(survey, "s")
+        _show(survey)
+        _submit(survey, "t")
+        assert _show(survey).item["id"] == "w" and _x(survey) == 2
+        _back(survey)
+        assert _back(survey).item["id"] == "s"
+        assert survey.qml_state.get_history() == ["s"] and _x(survey) == 0
+        return survey
+
+    def test_an_item_presented_before_back_is_refused_and_the_walk_asks_t_next(self, clock):
+        survey = self._walk_to_w_then_back_to_s()
+        assert _submit(survey, "s").outcome is FlowOutcome.ACCEPTED
+
+        stale = _submit(survey, "w")
+
+        assert stale.outcome is FlowOutcome.REJECTED
+        assert stale.message
+        assert survey.qml_state.get_history() == ["s"]
+        assert survey.qml_state.get_item("w")["outcome"] is None
+        assert _x(survey) == 0
+        assert _show(survey).item["id"] == "t"
+
+    def test_a_stale_convenience_save_is_ignored_and_changes_nothing(self, clock):
+        """Back's save of the answer on screen is never refused, so a stale
+        tab's Back still works, but it writes nothing for the stale item."""
+        survey = self._walk_to_w_then_back_to_s()
+
+        saved = _submit(survey, "w", skip_postcondition=True)
+
+        assert saved.outcome is FlowOutcome.ACCEPTED
+        assert survey.qml_state.get_history() == ["s"]
+        assert survey.qml_state.get_item("w")["outcome"] is None
+
+    def test_an_item_never_presented_is_refused_on_a_fresh_walk(self, clock):
+        survey = _FakeSurvey()
+        assert _show(survey, _STALE_QML).item["id"] == "s"
+
+        skipped_ahead = _submit(survey, "t")
+
+        assert skipped_ahead.outcome is FlowOutcome.REJECTED
+        assert survey.qml_state.get_history() == ["s"]
+
+    def test_the_item_a_reload_would_present_after_back_is_taken(self, clock):
+        """After Back the stored position is the item Back went to, while a
+        view re-reading state shows the item past it; that one is presented
+        too, so its answer is taken and joins history in the asking order."""
+        survey = _FakeSurvey()
+        _show(survey, _STALE_QML)
+        _submit(survey, "s")
+        _show(survey)
+        _submit(survey, "t")
+        _show(survey)
+        assert _back(survey).item["id"] == "t"
+
+        assert _submit(survey, "w").outcome is FlowOutcome.ACCEPTED
+        assert survey.qml_state.get_history() == ["s", "t", "w"]
+
+    def test_a_roster_item_ahead_in_the_next_iteration_is_refused(self, clock):
+        """An entry from an earlier iteration is not an edit of this one: in
+        iteration 2, b is refused while a is on screen, then taken after a."""
+        survey = _FakeSurvey()
+        _show(survey, _ROSTER_QML)
+        _submit(survey, "q_count", 2)
+        for item_id in ("a", "b"):
+            assert _show(survey).item["id"] == item_id
+            _submit(survey, item_id)
+        assert _show(survey).item["id"] == "a"
+        entries = survey.qml_state.get_history_with_iter()
+
+        ahead = _submit(survey, "b")
+
+        assert ahead.outcome is FlowOutcome.REJECTED
+        assert survey.qml_state.get_history_with_iter() == entries
+        _submit(survey, "a")
+        assert _show(survey).item["id"] == "b"
+        assert _submit(survey, "b").outcome is FlowOutcome.ACCEPTED
+
+    def test_an_answer_to_an_item_on_history_is_an_edit_and_rewinds(self, clock):
+        survey = _FakeSurvey()
+        _show(survey, _STALE_QML)
+        _submit(survey, "s")
+        _show(survey)
+        _submit(survey, "t")
+        _show(survey)
+
+        assert _submit(survey, "s", 2).outcome is FlowOutcome.ACCEPTED
+        assert survey.qml_state.get_history() == ["s"]
 
 
 @pytest.mark.integration

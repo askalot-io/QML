@@ -276,6 +276,27 @@ msgstr "Egyetlen válaszadó sem tudja kitölteni a kérdőívet"
 msgid "Not graded: the logic check classified no items."
 msgstr "Nincs értékelve: a logikai ellenőrzés egyetlen kérdést sem sorolt be."
 
+msgid ""
+"Not graded: the logic check could not follow the order an interview asks "
+"the items in, so it classified no item."
+msgstr ""
+"Nincs értékelve: a logikai ellenőrzés nem tudta követni, milyen "
+"sorrendben kerülnek elő a kérdések az interjúban, ezért egyetlen kérdést "
+"sem sorolt be."
+
+msgid ""
+"Not graded: the logic check left every item this dimension grades undecided."
+msgstr ""
+"Nincs értékelve: a logikai ellenőrzés az ehhez a dimenzióhoz tartozó "
+"kérdések egyikét sem tudta besorolni."
+
+msgid ""
+"Not graded: the logic check ran out of its time budget, so it did not "
+"finish."
+msgstr ""
+"Nincs értékelve: a logikai ellenőrzésre szánt idő elfogyott, ezért az "
+"ellenőrzés nem fejeződött be."
+
 msgid "Not graded: there are no numeric-input items to bound."
 msgstr "Nincs értékelve: nincsenek korlátozható numerikus beviteli kérdések."
 
