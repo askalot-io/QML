@@ -26,7 +26,18 @@ from askalot_common.i18n.language_names import questionnaire_language_name
 from askalot_common.tracing import create_span
 from z3 import And, Bool, Not, Solver, sat
 
-from askalot_qml.core.asking_order import ProposedOrder, proposed_order
+from askalot_qml.core.asking_order import (
+    GIVE_WAY_BLOCK,
+    GIVE_WAY_CODE,
+    GIVE_WAY_CYCLE,
+    GIVE_WAY_INIT,
+    GIVE_WAY_ON_CYCLE,
+    GIVE_WAY_SHARED,
+    GIVE_WAY_UNSTABLE,
+    GIVE_WAY_WITH,
+    ProposedOrder,
+    proposed_order,
+)
 from askalot_qml.core.controls import label_keys
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.models.qml_state import Condition, QMLState, QuestionnaireItem
@@ -644,6 +655,26 @@ def _choice_domain(input_spec: dict[str, Any]) -> list[int]:
     return sorted(keys)
 
 
+#: Why a codeBlock read stays early, as the ``code_reads_later`` message
+#: says it (``asking_order._try_edges``).
+_GIVE_WAY_TEXT = {
+    GIVE_WAY_CYCLE: "asking it first would close a dependency cycle",
+    GIVE_WAY_CODE: (
+        "the order moves a codeBlock only when it is plain assignments of answers and constants, "
+        "and this one or its source's is not"
+    ),
+    GIVE_WAY_SHARED: "asking it first would reorder codeBlocks that share a variable or an answer",
+    GIVE_WAY_UNSTABLE: "no order that asks it first is still asked so once the file is rewritten in it",
+    GIVE_WAY_INIT: "a codeBlock it would move sets a name codeInit may leave unset",
+    GIVE_WAY_WITH: (
+        "the same codeBlock reads something else that cannot be asked first, "
+        "and a codeBlock is moved for all its reads or none"
+    ),
+    GIVE_WAY_ON_CYCLE: "both are on a dependency cycle, which decides their order; break the cycle first",
+    GIVE_WAY_BLOCK: "asking it first would move an item out of its block",
+}
+
+
 class ValidationProcessor:
     """
     Validation mode processor for static questionnaire validation.
@@ -774,9 +805,12 @@ class ValidationProcessor:
         The block then reads an answer not given yet (``None``) or a variable's
         earlier value. When some condition reads a variable the block binds
         from that read, the condition sees the stale value too, which the
-        message says. A warning, never blocking: the order the author wrote
-        is riskier, not wrong. A read ``uninitialized_read`` already reports
-        on the same block (``uninitialized``) is left to it.
+        message says. The asking order never moves an item for a codeBlock
+        read (owner decision 2026-12-17, "warnings only"); the suggestion
+        points at the proposed order where it asks every supplier first, else
+        names why it cannot (``ProposedOrder.give_way``). A warning, never
+        blocking: the order the author wrote is riskier, not wrong. A read ``uninitialized_read`` already reports on the same block
+        (``uninitialized``) is left to it.
         """
         proposal = self.get_proposed_order()
         proposed_place = {item: index for index, item in enumerate(proposal.order)}
@@ -806,9 +840,17 @@ class ValidationProcessor:
                     f"or read it in the codeBlock of an item asked after it."
                 )
             else:
+                why = next(
+                    (
+                        proposal.give_way[(late.reader, supplier)]
+                        for supplier in late.suppliers
+                        if (late.reader, supplier) in proposal.give_way
+                    ),
+                    GIVE_WAY_UNSTABLE,
+                )
                 suggestion = (
-                    f"{suppliers} cannot be asked before '{late.reader}' without a dependency cycle: "
-                    f"read it in the codeBlock of an item asked after it."
+                    f"{suppliers} cannot be asked before '{late.reader}' "
+                    f"({_GIVE_WAY_TEXT[why]}): read it in the codeBlock of an item asked after it."
                 )
             issues.append(
                 {

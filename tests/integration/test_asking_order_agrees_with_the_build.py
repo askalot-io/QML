@@ -167,6 +167,9 @@ def _disagreements(doc: dict) -> tuple[list[str], dict[str, int]]:
         code_reads={},
         augmented=frozenset(),
         binds={},
+        unmovable={},
+        stores={},
+        blocks={},
     )
     lowered_resolved = resolved_dependencies(lowered)
     lowered_accumulators = accumulators_of(lowered, lowered_resolved)

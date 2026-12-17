@@ -121,9 +121,10 @@ severity (error/warning), machine type, human message, and suggestion:
 - Late codeBlock-read lint: a codeBlock the asking order runs before the item
   whose answer it reads, or before a binder of a variable it reads, is a
   ``code_reads_later`` ``warning`` naming the reader, the read and the
-  supplier, plus the conditions that read what the block sets from it; it
-  points at the proposed order, or says the read cannot move without a
-  cycle; a read ``uninitialized_read`` reports is left to it; the block
+  supplier and the conditions that read what it sets; it points at the
+  proposed order, or says why the read cannot move (a cycle, a block that is
+  not plain assignments of answers and constants, code sharing a variable),
+  never claiming a cycle that is not one and never a ``dependency_cycle``; a read ``uninitialized_read`` reports is left to it; the block
   counter and a questionnaire without code yield none.
 - Sandbox-admissibility lint (#729): a `codeBlock`, `codeInit` or predicate the
   Python sandbox will refuse surfaces as an ``unsafe_code`` **error** before
@@ -743,7 +744,7 @@ class TestLateCodeReadLint:
         assert "the answer of 'w'" in finding["message"] and "codeBlock of item 'q'" in finding["message"]
         assert "proposed order" in finding["suggestion"]
 
-    def test_a_condition_reading_what_the_block_sets_is_named(self):
+    def test_a_conditioned_binder_stays_in_place_and_points_at_the_proposed_order(self):
         [finding] = _late_read_issues(
             _item("q", _code("total = w.outcome + 1")),
             _item("w"),
@@ -751,10 +752,41 @@ class TestLateCodeReadLint:
             init="total = 0",
         )
         assert "conditions of 'r'" in finding["message"]
+        assert "as the proposed order does" in finding["suggestion"]
+
+    def test_a_conditioned_binder_no_order_can_honour_is_a_warning_and_no_cycle(self):
+        # ``w``'s gate reads ``total``, which ``q`` computes from ``w``'s answer.
+        qml = (
+            'questionnaire:\n  title: t\n  codeInit: "total = 0"\n  blocks:\n    - id: main\n      items:\n'
+            + _item("q", _code("total = w.outcome + 1"))
+            + _item("w", _gate("total > 3"))
+        )
+        issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+        [finding] = [i for i in issues if i["type"] == "code_reads_later"]
+        assert finding["severity"] == "warning" and "conditions of 'w'" in finding["message"]
+        assert "would close a dependency cycle" in finding["suggestion"]
+        assert "dependency_cycle" not in [i["type"] for i in issues]
 
     def test_a_read_that_cannot_move_says_so(self):
         [finding] = _late_read_issues(_item("q", _code("total = w.outcome + 1")), _item("w", _gate("q.outcome == 2")))
-        assert "without a dependency cycle" in finding["suggestion"]
+        assert "would close a dependency cycle" in finding["suggestion"]
+
+    def test_a_read_left_early_names_its_real_reason_not_a_cycle(self):
+        # ``a`` sets the ``z`` that ``y`` reads, so asking ``b`` before ``a``
+        # would carry ``a`` past ``y``; no cycle is involved.
+        findings = _late_read_issues(
+            _item("b", _gate("d.outcome == 2")),
+            _item("a", _code("z = 1\nflag = b.outcome")),
+            _item("y", _code("v = z\nt = d.outcome")),
+            _item("d"),
+            _item("r", _gate("flag == 2")),
+            init="flag = 0",
+        )
+        [finding] = [f for f in findings if f["item_id"] == "a"]
+        assert "share a variable or an answer" in finding["message"] + finding["suggestion"]
+        assert "cycle" not in finding["message"] + finding["suggestion"]
+        [other] = [f for f in findings if f["item_id"] == "y"]
+        assert "plain assignments of answers and constants" in other["suggestion"]
 
     def test_a_read_uninitialized_read_reports_is_left_to_it(self):
         items = (_item("r", _code("y = x + 1")), _item("b", _code("if b.outcome > 5:\n    x = 1")))
