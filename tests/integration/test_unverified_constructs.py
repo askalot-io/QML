@@ -2896,7 +2896,9 @@ def test_a_model_lowered_out_of_its_walks_order_claims_nothing(monkeypatch) -> N
     assert (shown, accepted) == (order, order)
 
     result = evaluate_publish_gate_content(document)
-    errors = [i for i in result.issues if i["severity"] == "error"]
+    # The chain is written against its hard edges, so its file-order
+    # conflicts are errors too; the withheld model adds only its own.
+    errors = [i for i in result.issues if i["severity"] == "error" and i["type"] != "file_order_conflict"]
     assert [(i["item_id"], i["type"]) for i in errors] == [(None, "validation_incomplete")], result.issues
     withheld = [i for i in result.issues if i["type"] == "undecided_check"]
     assert [i["item_id"] for i in withheld] == [None], result.issues

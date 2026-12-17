@@ -43,6 +43,17 @@ Tests ``askalot_qml.core.asking_order`` (the census, its graph and its order):
   order but still reported, and of two contradicting reads the one keeping
   file order is kept, so a file rewritten in the proposed order is asked in
   it and proposes it again
+- a condition reading a later answer, or a variable a later item may set
+  again (#1989), is one file-order conflict per reading item, naming the
+  reads that reach a later supplier and the suppliers in file order; the
+  block counter, a cycle and a codeBlock's read are none; a cyclic
+  questionnaire gets no proposed order, a late codeBlock read is measured
+  against file order, and an acyclic one's proposal,
+  compared with file order, clears every conflict once the file is
+  rewritten in it; a condition never waits for its own codeBlock's reads,
+  an item's fixed limit is no answer read, a read ahead into another
+  block is fixed by moving that block whole, and a proposal that splits a
+  block or drops a duplicated item is withheld
 - the block counter, a codeBlock reading an accumulator it does not bind, a
   codeBlock reading what it set itself, a running total, a subtotal copied midway from a sum built in code, a
   questionnaire with no code, a name a comprehension, loop or ``lambda``
@@ -75,8 +86,12 @@ from askalot_qml.core.asking_order import (
     GIVE_WAY_SHARED,
     GIVE_WAY_WITH,
     LateRead,
+    OrderConflict,
+    _ordered,
+    _rewritten,
     asking_order,
     census,
+    file_order_conflicts,
     proposed_order,
     soft_edges,
 )
@@ -578,8 +593,12 @@ def test_a_running_total_and_a_questionnaire_without_code_yield_nothing():
     )
     plain = _doc(_item("a"), _item("r", pre="a.outcome > 1"))
     for text in (total, plain):
-        proposal = proposed_order(asking_order(_state(text)))
-        assert proposal.late_reads == () and not proposal.differs
+        computed = asking_order(_state(text))
+        proposal = proposed_order(computed)
+        # ``r``'s gate reads ``total``, which ``b`` sets again after it: a
+        # file-order conflict, so the proposal is the order that asks ``b``
+        # first, and no codeBlock read adds to it.
+        assert proposal.late_reads == () and proposal.order == computed.order
 
 
 def test_a_name_a_comprehension_or_a_loop_binds_is_not_a_code_read():
@@ -917,3 +936,112 @@ def test_a_proposal_never_moves_an_item_out_of_its_block():
     proposal = proposed_order(computed)
     assert proposal.order == computed.order
     assert proposal.give_way[("q", "w")] == GIVE_WAY_BLOCK
+
+
+def test_a_condition_reading_a_later_answer_is_a_file_order_conflict_with_a_proposed_fix():
+    computed = asking_order(_state(_doc(_item("q2", pre="q5.outcome == 1"), _item("q3"), _item("q5"))))
+    assert file_order_conflicts(computed) == (
+        OrderConflict(reader="q2", answers=("q5",), variables=(), suppliers=("q5",), feeders=(), setters=()),
+    )
+    proposal = proposed_order(computed)
+    assert proposal.advice == ["q3", "q5", "q2"] and proposal.clears
+
+
+def test_a_later_writer_of_a_variable_a_condition_reads_is_a_conflict_the_proposal_clears():
+    computed = asking_order(_state((_FIXTURES / "b390" / "1989-later-writer-asked-first.qml").read_text()))
+    assert file_order_conflicts(computed) == (OrderConflict(reader="q", answers=(), variables=("x",), suppliers=("t",), feeders=(), setters=()),)
+    proposal = proposed_order(computed)
+    assert proposal.advice == ["t", "q", "r"] and proposal.clears
+    assert file_order_conflicts(_ordered(_rewritten(computed.census, proposal.order))) == ()
+
+
+def test_the_block_counter_is_no_file_order_conflict():
+    computed = asking_order(_state((_FIXTURES / "b390" / "1891-block-counter.qml").read_text()))
+    assert file_order_conflicts(computed) == ()
+
+
+def test_a_cycle_is_no_file_order_conflict_and_gets_no_proposed_order():
+    computed = asking_order(_state((_FIXTURES / "defect_cycle.qml").read_text()))
+    assert computed.has_cycles
+    assert file_order_conflicts(computed) == ()
+    proposal = proposed_order(computed)
+    assert proposal.advice is None and not proposal.clears
+
+
+def test_two_later_suppliers_of_one_reader_are_one_conflict_in_file_order():
+    text = _doc(_item("r", pre="a.outcome + b.outcome > 0"), _item("b"), _item("a"))
+    assert file_order_conflicts(asking_order(_state(text))) == (
+        OrderConflict(reader="r", answers=("b", "a"), variables=(), suppliers=("b", "a"), feeders=(), setters=()),
+    )
+
+
+def test_a_conflict_names_only_the_reads_that_reach_a_later_supplier():
+    # ``r`` reads ``e`` (earlier) and ``v``, which ``late`` binds from ``e``.
+    text = _doc(_item("e"), _item("r", pre="e.outcome > 0 and v > 0"), _item("late", code="v = e.outcome"), code_init="v = 0")
+    assert file_order_conflicts(asking_order(_state(text))) == (
+        OrderConflict(reader="r", answers=(), variables=("v",), suppliers=("late",), feeders=(), setters=()),
+    )
+
+
+def test_a_codeblock_read_of_a_later_answer_is_no_conflict():
+    computed = asking_order(_state(_doc(_item("q", code="total = w.outcome + 1"), _item("w"))))
+    assert file_order_conflicts(computed) == ()
+
+
+def test_a_late_codeblock_read_is_measured_against_file_order():
+    # ``r``'s gate waits for ``t``, so the dependency order asks ``s`` before
+    # ``r``; the file writes ``s`` after ``r``, so ``r``'s read of it is late.
+    computed = asking_order(_state(_doc(_item("r", pre="t.outcome > 0", code="x = s.outcome"), _item("s"), _item("t"))))
+    assert computed.order == ("s", "t", "r")
+    assert proposed_order(computed).late_reads == (
+        LateRead(reader="r", name="s", variable=False, suppliers=("s",), conditions=()),
+    )
+
+
+def test_a_condition_never_waits_for_what_its_own_codeblock_reads():
+    # ``r``'s gate sees ``x`` before its own codeBlock sets it from the later
+    # ``s``: that read is a codeBlock read, which never blocks.
+    text = _doc(_item("r", pre="x == 0", code="x = s.outcome"), _item("s"), code_init="x = 0")
+    assert file_order_conflicts(asking_order(_state(text))) == ()
+
+
+def test_an_items_fixed_limit_is_no_answer_read():
+    for text in (
+        _doc(_item("r", code="r.outcome = s.max"), _item("s")),
+        _doc(_item("r", pre="s.max > 0"), _item("s")),
+    ):
+        assert file_order_conflicts(asking_order(_state(text))) == ()
+
+
+def test_a_proposal_that_splits_a_block_is_withheld():
+    # ``r`` in ``b2`` reads ``s`` in ``b3`` and ``d`` in ``b3`` reads ``a`` in
+    # ``b2``: only interleaving the blocks satisfies both.
+    text = (
+        'qmlVersion: "2.0"\nquestionnaire:\n  title: T\n  blocks:\n'
+        "    - id: b1\n      title: B1\n      items:\n" + _item("p")
+        + "    - id: b2\n      title: B2\n      precondition:\n        - predicate: \"p.outcome == 1\"\n      items:\n"
+        + _item("a") + _item("r", pre="s.outcome == 1")
+        + "    - id: b3\n      title: B3\n      items:\n" + _item("s") + _item("d", pre="a.outcome == 1")
+    )
+    computed = asking_order(_state(text))
+    assert [conflict.reader for conflict in file_order_conflicts(computed)] == ["r"]
+    proposal = proposed_order(computed)
+    assert not proposal.clears and proposal.advice is None
+
+
+def test_duplicate_ids_get_no_proposed_order():
+    proposal = proposed_order(asking_order(_state(_doc(_item("r"), _item("r"), _item("s")))))
+    assert not proposal.clears and proposal.advice is None
+
+
+def test_a_block_read_ahead_is_fixed_by_moving_the_whole_block():
+    # ``r`` in ``b2`` reads ``s`` in ``b3``: asking ``s`` first would split
+    # ``b3``, so the proposal moves ``b3`` whole before ``b2``.
+    text = (
+        'qmlVersion: "2.0"\nquestionnaire:\n  title: T\n  blocks:\n'
+        "    - id: b1\n      title: B1\n      items:\n" + _item("p")
+        + "    - id: b2\n      title: B2\n      items:\n" + _item("a") + _item("r", pre="s.outcome == 1")
+        + "    - id: b3\n      title: B3\n      items:\n" + _item("s") + _item("d")
+    )
+    proposal = proposed_order(asking_order(_state(text)))
+    assert proposal.clears and proposal.advice == ["p", "s", "d", "a", "r"]

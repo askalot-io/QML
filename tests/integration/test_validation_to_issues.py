@@ -118,7 +118,7 @@ severity (error/warning), machine type, human message, and suggestion:
   first, unless a Roster or capped Group may leave it out), a read gated like its assignment, an earlier unconditional, both-branch or
   complementary-branch assignment, a same-block read after assignment, a
   codeInit default and a comprehension local are not.
-- Late codeBlock-read lint: a codeBlock the asking order runs before the item
+- Late codeBlock-read lint: a codeBlock written before the item
   whose answer it reads, or before a binder of a variable it reads, is a
   ``code_reads_later`` ``warning`` naming the reader, the read and the
   supplier and the conditions that read what it sets; it points at the
@@ -126,6 +126,15 @@ severity (error/warning), machine type, human message, and suggestion:
   not plain assignments of answers and constants, code sharing a variable),
   never claiming a cycle that is not one and never a ``dependency_cycle``; a read ``uninitialized_read`` reports is left to it; the block
   counter and a questionnaire without code yield none.
+- File-order conflict: an item whose condition reads a later answer, or a
+  variable a later item sets again, is a blocking ``file_order_conflict``
+  error naming the read and the supplier, whose suggestion and payload carry
+  the proposed order; a codeBlock's late read stays a warning that passes
+  the gate; the block counter, a cycle, a condition beside its own
+  codeBlock's later read, an item's fixed limit and a store into an unknown
+  item yield none; a value set from a later answer names the item that
+  sets it; and a crash of the check or of the proposal is a
+  ``validation_incomplete`` error, never a silently missing one.
 - Sandbox-admissibility lint (#729): a `codeBlock`, `codeInit` or predicate the
   Python sandbox will refuse surfaces as an ``unsafe_code`` **error** before
   fielding, carrying the runner's own message; the undefined-name lint wins
@@ -773,12 +782,13 @@ class TestLateCodeReadLint:
 
     def test_a_read_left_early_names_its_real_reason_not_a_cycle(self):
         # ``a`` sets the ``z`` that ``y`` reads, so asking ``b`` before ``a``
-        # would carry ``a`` past ``y``; no cycle is involved.
+        # would carry ``a`` past ``y``; no cycle is involved. ``b`` stands
+        # after the ``d`` its gate reads, so no file-order conflict moves it.
         findings = _late_read_issues(
-            _item("b", _gate("d.outcome == 2")),
             _item("a", _code("z = 1\nflag = b.outcome")),
             _item("y", _code("v = z\nt = d.outcome")),
             _item("d"),
+            _item("b", _gate("d.outcome == 2")),
             _item("r", _gate("flag == 2")),
             init="flag = 0",
         )
@@ -798,6 +808,86 @@ class TestLateCodeReadLint:
         counter = _processor("b390/1891-block-counter.qml")
         assert "code_reads_later" not in [i["type"] for i in counter.to_issues()]
         assert _late_read_issues(_item("a"), _item("b", _gate("a.outcome == 2"))) == []
+
+
+def _main_block(*items: str, init: str = "") -> str:
+    """A questionnaire of ``items`` in one ``main`` block."""
+    return (
+        'qmlVersion: "2.0"\nquestionnaire:\n  title: t\n'
+        + (f'  codeInit: "{init}"\n' if init else "")
+        + "  blocks:\n    - id: main\n      title: Main\n      items:\n"
+        + "".join(items)
+    )
+
+
+@pytest.mark.integration
+class TestFileOrderConflict:
+    """An item written before what its conditions read is a blocking
+    ``file_order_conflict`` naming the reader, the read and the later
+    supplier, with the proposed order that clears it."""
+
+    def test_a_condition_reading_a_later_answer_blocks_and_carries_the_proposed_order(self):
+        qml = _main_block(_item("q2", _gate("q5.outcome == 2")), _item("q3"), _item("q5"))
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+        [finding] = [i for i in processor.to_issues() if i["type"] == "file_order_conflict"]
+        assert (finding["item_id"], finding["severity"]) == ("q2", "error")
+        assert "the answer of 'q5'" in finding["message"] and "'q5'" in finding["suggestion"]
+        assert finding["suggestion"].endswith("clears every such conflict: …, q5, q2.")
+        assert processor.get_proposed_order().advice == ["q3", "q5", "q2"]
+        gate = evaluate_publish_gate_content(qml)
+        assert [i["type"] for i in gate.errors] == ["file_order_conflict"]
+
+    def test_a_later_writer_of_a_variable_names_the_variable_and_its_writer(self):
+        [finding] = [i for i in _processor("b390/1989-later-writer-asked-first.qml").to_issues() if i["type"] == "file_order_conflict"]
+        assert finding["item_id"] == "q"
+        assert "variable 'x'" in finding["message"] and "'t'" in finding["message"]
+
+    def test_a_codeblock_read_of_a_later_answer_stays_a_warning_and_passes_the_gate(self):
+        qml = _main_block(_item("q", _code("total = w.outcome + 1")), _item("w"))
+        result = evaluate_publish_gate_content(qml)
+        assert result.ok
+        assert [i["type"] for i in result.issues if i["type"] in ("code_reads_later", "file_order_conflict")] == [
+            "code_reads_later"
+        ]
+
+    def test_the_block_counter_and_a_cycle_yield_none(self):
+        assert "file_order_conflict" not in [i["type"] for i in _processor("b390/1891-block-counter.qml").to_issues()]
+        cyclic = [i["type"] for i in _processor("defect_cycle.qml").to_issues()]
+        assert "dependency_cycle" in cyclic and "file_order_conflict" not in cyclic
+
+    def test_a_value_computed_from_a_later_answer_names_the_item_that_sets_it(self):
+        # ``k`` reads ``x``, which ``r`` sets from ``s``'s later answer: ``r``
+        # sets it, ``s`` only feeds it.
+        qml = _main_block(
+            _item("r", _code("x = s.outcome")), _item("k", _gate("x == 2")), _item("s"), init="x = 0"
+        )
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+        [finding] = [i for i in processor.to_issues() if i["type"] == "file_order_conflict"]
+        assert finding["item_id"] == "k"
+        assert "'s' answers or sets it" not in finding["message"]
+        assert "'r'" in finding["message"] and "'s'" in finding["message"]
+
+    def test_a_store_into_an_unknown_item_does_not_crash_the_check(self):
+        qml = _main_block(_item("q", _code("missing.outcome += 2")), _item("w"))
+        issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+        assert "validation_incomplete" not in [i["type"] for i in issues]
+
+    def test_a_failing_proposal_is_validation_incomplete_not_a_crash(self):
+        qml = _main_block(_item("q", _code("total = w.outcome + 1")), _item("w"))
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+        with patch("askalot_qml.core.validation_processor.proposed_order", side_effect=RuntimeError("boom")):
+            issues = processor.to_issues()
+        assert [i["type"] for i in issues if i["severity"] == "error"] == ["validation_incomplete"]
+        assert processor.get_proposed_order().advice is None
+
+    def test_a_failing_conflict_check_is_validation_incomplete_not_silence(self):
+        qml = _main_block(_item("q2", _gate("q5.outcome == 2")), _item("q5"))
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+        with patch("askalot_qml.core.validation_processor.file_order_conflicts", side_effect=RuntimeError("boom")):
+            issues = processor.to_issues()
+        assert "file_order_conflict" not in [i["type"] for i in issues]
+        [incomplete] = [i for i in issues if i["type"] == "validation_incomplete"]
+        assert incomplete["severity"] == "error"
 
 
 @pytest.mark.integration

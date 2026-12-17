@@ -74,6 +74,9 @@ msgstr ""
 "Una comprobación de respuesta lee respuestas como no dadas, porque una "
 "modificación hacia atrás las dejó fuera de la ruta actual: %(items)s"
 
+msgid "An item is asked before what its conditions read"
+msgstr "Elemento planteado antes de aquellos de los que dependen sus condiciones"
+
 msgid "Answer check could not be evaluated"
 msgstr "Comprobación de respuesta que no se pudo evaluar"
 

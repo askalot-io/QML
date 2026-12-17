@@ -58,6 +58,7 @@ ISSUE_TYPE_LABELS: dict[str, str] = {
     "undecided_check": N_("Condition the logic check could not decide in time"),
     "validation_incomplete": N_("The logic check did not finish in time"),
     "dependency_cycle": N_("Items depend on each other in a cycle"),
+    "file_order_conflict": N_("An item is asked before what its conditions read"),
     "accumulated_dead_code": N_("Item unreachable once earlier answers are given"),
     "group_dependency": N_("Items in a capped group depend on each other"),
     "undefined_name": N_("Name that refers to nothing"),

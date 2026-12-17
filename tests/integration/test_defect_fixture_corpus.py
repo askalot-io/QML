@@ -1,6 +1,6 @@
 """Each defect fixture actually exhibits the defect its name claims.
 
-The five `defect_*.qml` fixtures are the QML Explorer's diagram corpus: each one
+The `defect_*.qml` fixtures are the QML Explorer's diagram corpus: each one
 is supposed to be the smallest instrument that produces one finding class, so the
 harness can render every treatment. Until #762 the claim rested entirely on a
 **hand-written comment at the top of each file** — nothing loaded them and
@@ -65,6 +65,7 @@ FIXTURE_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 EXPECTED_FINDING: dict[str, str | None] = {
     "defect_cycle": "dependency_cycle",
     "defect_dead_end": "infeasible_postcondition",
+    "defect_file_order": "file_order_conflict",
     "defect_unreachable": "unreachable_item",
     "defect_unsupported_python": "unsafe_code",
     "defect_syntax_error": None,

@@ -74,6 +74,9 @@ msgstr ""
 "Eine Antwortprüfung liest Antworten als nie gegeben, weil eine Änderung "
 "früherer Antworten sie aus dem aktuellen Pfad genommen hat: %(items)s"
 
+msgid "An item is asked before what its conditions read"
+msgstr "Ein Item wird vor den Items abgefragt, von denen seine Bedingungen abhängen"
+
 msgid "Answer check could not be evaluated"
 msgstr "Antwortprüfung konnte nicht ausgewertet werden"
 

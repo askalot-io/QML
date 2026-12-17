@@ -15,6 +15,7 @@ import ast
 import logging
 import operator
 import re
+from collections.abc import Mapping
 from typing import Any
 
 from askalot_common.i18n import (
@@ -30,12 +31,15 @@ from askalot_qml.core.asking_order import (
     GIVE_WAY_BLOCK,
     GIVE_WAY_CODE,
     GIVE_WAY_CYCLE,
+    GIVE_WAY_CYCLIC,
     GIVE_WAY_INIT,
     GIVE_WAY_ON_CYCLE,
     GIVE_WAY_SHARED,
     GIVE_WAY_UNSTABLE,
     GIVE_WAY_WITH,
+    OrderConflict,
     ProposedOrder,
+    file_order_conflicts,
     proposed_order,
 )
 from askalot_qml.core.controls import label_keys
@@ -672,7 +676,32 @@ _GIVE_WAY_TEXT = {
     ),
     GIVE_WAY_ON_CYCLE: "both are on a dependency cycle, which decides their order; break the cycle first",
     GIVE_WAY_BLOCK: "asking it first would move an item out of its block",
+    GIVE_WAY_CYCLIC: "the questionnaire has a dependency cycle, and no order is proposed until it is broken",
 }
+
+#: The most items of a proposed order a ``file_order_conflict`` suggestion
+#: quotes; a longer stretch keeps its ends, and the validation answer's
+#: ``proposed_order`` carries the whole order.
+_PROPOSAL_EXCERPT = 12
+
+
+def _quoted(items: tuple[str, ...] | list[str]) -> str:
+    """``'a', 'b'``: item ids or names as a message lists them."""
+    return ", ".join(f"'{item}'" for item in items)
+
+
+def _proposal_excerpt(order: tuple[str, ...], place: Mapping[str, int], conflict: OrderConflict) -> str:
+    """The stretch of the proposed ``order`` (each item's position in it in
+    ``place``) from the reader's first supplier to the reader, with ``…``
+    where the order goes on, and the middle left out of a stretch longer
+    than ``_PROPOSAL_EXCERPT``."""
+    spots = [place[item] for item in (*conflict.suppliers, conflict.reader)]
+    start, end = min(spots), max(spots) + 1
+    stretch = list(order[start:end])
+    if len(stretch) > _PROPOSAL_EXCERPT:
+        half = _PROPOSAL_EXCERPT // 2
+        stretch = [*stretch[:half], "…", *stretch[-half:]]
+    return ", ".join([*(["…"] if start > 0 else []), *stretch, *(["…"] if end < len(order) else [])])
 
 
 class ValidationProcessor:
@@ -717,6 +746,8 @@ class ValidationProcessor:
         self._postcondition_records: list[dict[str, Any]] | None = None
 
         self._proposal: ProposedOrder | None = None
+        # Whether computing the proposed order failed (``get_proposed_order``).
+        self._order_check_failed = False
 
         # The guard tree (#1970), built at most once per build and only when
         # asked (``get_guard_tree``): its Z3 checks are bounded per check and per
@@ -796,11 +827,23 @@ class ValidationProcessor:
         Each late read is a ``code_reads_later`` finding.
         """
         if self._proposal is None:
-            self._proposal = proposed_order(self.engine.topology.asking)
+            try:
+                self._proposal = proposed_order(self.engine.topology.asking)
+            except Exception as e:
+                # Fail closed: the order checks did not finish, which
+                # ``_hierarchy_issues`` reports as a blocking
+                # ``validation_incomplete``; meanwhile there is no proposal
+                # and no late read to report.
+                self.logger.error(f"Proposed order failed: {e}", exc_info=True)
+                self._order_check_failed = True
+                items = tuple(self.engine.topology.asking.census.items)
+                self._proposal = ProposedOrder(
+                    order=items, written=items, late_reads=(), skipped=frozenset(), give_way={}, clears=False
+                )
         return self._proposal
 
     def _late_code_read_issues(self, uninitialized: set[tuple[str, str]]) -> list[dict[str, Any]]:
-        """One WARNING per codeBlock read the asking order runs before its supplier.
+        """One WARNING per codeBlock read written before its supplier.
 
         The block then reads an answer not given yet (``None``) or a variable's
         earlier value. When some condition reads a variable the block binds
@@ -820,10 +863,10 @@ class ValidationProcessor:
                 continue
             suppliers = ", ".join(f"'{supplier}'" for supplier in late.suppliers)
             if late.variable:
-                what = f"variable '{late.name}', which {suppliers} may set after '{late.reader}' is asked"
+                what = f"variable '{late.name}', which {suppliers} may set later in the file"
                 consequence = "its earlier value"
             else:
-                what = f"the answer of '{late.name}', which is asked after '{late.reader}'"
+                what = f"the answer of '{late.name}', which is written after '{late.reader}'"
                 consequence = "no answer (None)"
             message = (
                 f"The codeBlock of item '{late.reader}' reads {what}, so it reads {consequence} there."
@@ -1367,8 +1410,8 @@ class ValidationProcessor:
         uninitialized_code_reads: set[tuple[str, str]] = set()
         issues.extend(self._uninitialized_read_issues(uninitialized_code_reads))
 
-        # Late codeBlock reads (WARNING): a codeBlock the asking order runs
-        # before the item that answers or binds what it reads. After the
+        # Late codeBlock reads (WARNING): a codeBlock written before the item
+        # that answers or binds what it reads. After the
         # uninitialized-read lint, whose finding on the same read wins.
         issues.extend(self._late_code_read_issues(uninitialized_code_reads))
 
@@ -2188,6 +2231,9 @@ class ValidationProcessor:
           ``dependency_cycle`` ERROR per cycle — a variable feedback loop makes
           evaluation order ambiguous. The topology linearizes cycles so the
           runtime does not crash, but the author must break the loop.
+        - **File order** (free, from the same asking order): a
+          ``file_order_conflict`` ERROR per item written before what it
+          reads.
         - **Level 4 — accumulated dead code** (``PathBasedValidator``, O(items²)
           solver work): ``accumulated_dead_code`` WARNING per item that is
           CONDITIONAL per-item yet unreachable once predecessor postconditions
@@ -2281,6 +2327,29 @@ class ValidationProcessor:
         except Exception as e:
             self.logger.warning(f"Cycle detection failed: {e}", exc_info=True)
 
+        # File-order conflicts. Unlike the levels around it, this check fails
+        # closed: a crash would let a blocked questionnaire through, so it is
+        # an unfinished analysis that blocks, never a silently missing error.
+        try:
+            issues.extend(self._file_order_conflict_issues())
+            failed = self._order_check_failed
+        except Exception as e:
+            self.logger.error(f"File-order conflict check failed: {e}", exc_info=True)
+            failed = True
+        if failed:
+            issues.append(
+                {
+                    "item_id": None,
+                    "severity": "error",
+                    "type": "validation_incomplete",
+                    "message": (
+                        "The check that every item is written after what its conditions read "
+                        "did not finish, so the questionnaire's order is unverified."
+                    ),
+                    "suggestion": "Check again; if this persists, report the questionnaire to support.",
+                }
+            )
+
         # Level 4 — accumulated dead code (deep only; O(items²) solver work).
         if deep:
             from askalot_qml.z3.path_based_validation import PathBasedValidator
@@ -2315,6 +2384,61 @@ class ValidationProcessor:
             except Exception as e:
                 self.logger.warning(f"Path-based dead-code check failed: {e}", exc_info=True)
 
+        return issues
+
+    def _file_order_conflict_issues(self) -> list[dict[str, Any]]:
+        """One ERROR per item written before what it reads (``file_order_conflicts``).
+
+        The author writes the questionnaire in the order it is asked (owner
+        decision 2026-12-16), so a condition, a Roster's ``iterateOver`` or
+        an answer store reading an answer or a variable that a later item
+        supplies blocks publication and pinning: a read between two writers
+        of a variable too (owner, 2026-12-17). The suggestion quotes the
+        stretch of the proposed order that fixes it when the file rewritten
+        in that order has no conflict; the validation answer carries the
+        whole order as ``proposed_order``.
+        """
+        conflicts = file_order_conflicts(self.engine.topology.asking)
+        if not conflicts:
+            return []
+        proposal = self.get_proposed_order()
+        place = {item: index for index, item in enumerate(proposal.order)}
+        issues: list[dict[str, Any]] = []
+        for conflict in conflicts:
+            reads = []
+            if conflict.answers:
+                reads.append(f"the answer of {_quoted(conflict.answers)}")
+            if conflict.variables:
+                noun = "variable" if len(conflict.variables) == 1 else "variables"
+                reads.append(f"{noun} {_quoted(conflict.variables)}")
+            suppliers = _quoted(conflict.suppliers)
+            message = (
+                f"Item '{conflict.reader}' reads {' and '.join(reads) or 'a value'}, which depends on "
+                f"{suppliers}, written later in the file."
+            )
+            if conflict.feeders:
+                feeders, setters = _quoted(conflict.feeders), _quoted(conflict.setters)
+                message += f" {setters} {'sets' if len(conflict.setters) == 1 else 'set'} it from {feeders}."
+                suggestion = (
+                    f"Move {feeders} before {setters} in the file, so the value is set from an answer "
+                    f"already given, and before '{conflict.reader}'."
+                )
+            else:
+                suggestion = f"Move '{conflict.reader}' after {suppliers} in the file, or {suppliers} before it."
+            if proposal.clears and proposal.differs:
+                suggestion += (
+                    " The proposed order clears every such conflict: "
+                    f"{_proposal_excerpt(proposal.order, place, conflict)}."
+                )
+            issues.append(
+                {
+                    "item_id": conflict.reader,
+                    "severity": "error",
+                    "type": "file_order_conflict",
+                    "message": message,
+                    "suggestion": suggestion,
+                }
+            )
         return issues
 
     def _hygiene_issues(self) -> list[dict[str, Any]]:

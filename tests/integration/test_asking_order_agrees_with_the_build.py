@@ -23,6 +23,10 @@ asks and the build lowers in, against what ``StaticBuilder``'s lowering read
   and the guard says so
 - a read of a ``for`` loop's own target inside its body makes no edge in
   either, wherever another codeBlock's loop over the same name sits
+- on every fixture and fuzz seed, an acyclic questionnaire asked in file
+  order has no file-order conflict, and the file rewritten in its proposed
+  order has none, unless its blocks wait for each other, when it gets no
+  proposed order
 
 These integration tests build the real ``StaticBuilder`` beside the census on
 the same questionnaire, because the census may never be narrower than the
@@ -40,9 +44,12 @@ import yaml
 from askalot_qml.core.asking_order import (
     VARIABLE,
     Census,
+    _block_order,
     accumulators_of,
     asking_order,
+    file_order_conflicts,
     file_order_dependencies,
+    proposed_order,
     resolved_dependencies,
 )
 from askalot_qml.core.qml_engine import QMLEngine
@@ -422,3 +429,38 @@ def test_a_long_chain_of_copies_resolves():
     code_init = "x0 = 1\n" + "".join(f"x{i} = x{i - 1}\n" for i in range(1, 1006))
     computed = asking_order(QMLState(_doc([("note", "Textarea", "x1005 > 0", ""), ("q", "Editbox", "", "")], code_init)))
     assert computed.order == ("note", "q")
+
+
+def _order_mismatches(doc: dict) -> list[str]:
+    """How ``doc``'s file-order conflicts disagree with its order: an acyclic
+    questionnaire in file order has none, and its proposed order must clear
+    every one once adopted, unless its blocks wait for each other so that no
+    order keeping every block whole exists, and then it proposes none."""
+    previous = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        computed = asking_order(QMLState(copy.deepcopy(doc)))
+    finally:
+        logging.disable(previous)
+    if computed.has_cycles:
+        return []
+    found = []
+    conflicts = file_order_conflicts(computed)
+    if conflicts and computed.in_file_order:
+        found.append(f"conflicts {conflicts} although asked in file order")
+    proposal = proposed_order(computed)
+    if not proposal.clears and not (proposal.advice is None and _block_order(computed.census, computed.dependencies) is None):
+        found.append("the proposed order cannot be adopted although the blocks can be moved whole")
+    return found
+
+
+@pytest.mark.parametrize(("name", "doc"), _fixture_states(), ids=lambda value: value if isinstance(value, str) else "")
+def test_file_order_conflicts_and_their_proposal_hold_on_every_fixture(name, doc):
+    assert _order_mismatches(doc) == [], name
+
+
+@pytest.mark.fuzz
+@pytest.mark.parametrize("lane", _LANES, ids=lambda lane: lane.__name__)
+def test_file_order_conflicts_and_their_proposal_hold_on_every_fuzz_seed(lane):
+    found = {seed: mismatches for seed in _SEEDS if (mismatches := _order_mismatches(lane(seed).doc))}
+    assert found == {}

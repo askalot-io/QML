@@ -71,6 +71,9 @@ msgstr ""
 "meg őket, mert egy visszalépés utáni módosítás kivette őket a jelenlegi "
 "útvonalból: %(items)s"
 
+msgid "An item is asked before what its conditions read"
+msgstr "Egy kérdés előbb kerül sorra, mint azok a kérdések, amelyektől a feltételei függenek"
+
 msgid "Answer check could not be evaluated"
 msgstr "A válaszellenőrzés nem értékelhető ki"
 

@@ -75,6 +75,9 @@ msgstr ""
 "Un contrôle de réponse considère des réponses comme jamais données, car "
 "une modification en arrière les a sorties du parcours actuel : %(items)s"
 
+msgid "An item is asked before what its conditions read"
+msgstr "Élément posé avant ceux dont dépendent ses conditions"
+
 msgid "Answer check could not be evaluated"
 msgstr "Contrôle de réponse impossible à évaluer"
 

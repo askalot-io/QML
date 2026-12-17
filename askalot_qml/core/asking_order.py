@@ -43,14 +43,24 @@ A read of a ``for`` loop's own target inside the loop's body reads that
 loop's binding, so it makes no edge to the name's other binders
 (``loop_local_reads``); the builder's lowering applies the same rule.
 
+An item that waits for an item written later in the file is a file-order
+conflict (``file_order_conflicts``, the blocking ``file_order_conflict``
+error): the author must write what a condition reads before the condition
+(owner decision 2026-12-17), a read between two writers of a variable
+included. An acyclic questionnaire has none exactly when its stable order
+is file order.
+An accumulator's reads and an edge inside a dependency cycle are none; the
+cycle has its own error.
+
 What a codeBlock reads orders nothing here (owner decision 2026-12-17,
 "warnings only"), since moving an item away from where the author wrote it
 is itself a risk. Those reads are soft edges (``soft_edges``): every read
-the asking order runs before the item that answers or binds what it reads
-is a late read (``late_reads``, the ``code_reads_later`` warning), and
-``proposed_order`` is the order that asks those suppliers first where it
-safely can (``_try_edges``), checked by rewriting the file in it, as advice
-for an author who reorders the file. An accumulator's reads, and a
+written before the item that answers or binds what it reads is a late read
+(``late_reads``, the ``code_reads_later`` warning), and ``proposed_order``
+is the order that clears every file-order conflict and asks those suppliers
+first where it safely can (``_try_edges``), checked by rewriting the file in
+it, as advice for an author who reorders the file. A cyclic questionnaire
+gets no proposal. An accumulator's reads, and a
 codeBlock's read of a variable it binds itself, are none: those accumulate
 in file order. A read of a running sum some codeBlock builds (``x += …``)
 waits only for the binders before it, so a subtotal copied midway stays
@@ -330,14 +340,23 @@ class _Walker:
         self._condition_reads: dict[str, frozenset[str]] = {}
 
     def reads(self, node: ast.AST | None) -> set[str]:
-        """What ``node`` reads: the items it names (``X`` or ``X.outcome``) and
-        a ``var:`` node for each variable it names."""
+        """What ``node`` reads: the items whose answer it names (``X``,
+        ``X.outcome``, a Roster's ``X.outcomes``) and a ``var:`` node for each
+        variable it names. An item named for anything else (``X.max``) reads
+        its fixed configuration, which no answer sets."""
         found: set[str] = set()
         if node is None:
             return found
+        fixed = {
+            id(child.value)
+            for child in ast.walk(node)
+            if isinstance(child, ast.Attribute)
+            and child.attr not in ("outcome", "outcomes")
+            and isinstance(child.value, ast.Name)
+        }
         for child in ast.walk(node):
             if isinstance(child, ast.Name):
-                if child.id in self.known_items:
+                if child.id in self.known_items and id(child) not in fixed:
                     found.add(child.id)
                 if child.id in self.variables:
                     found.add(VARIABLE + child.id)
@@ -769,39 +788,60 @@ def accumulators_of(found: Census, resolved: Mapping[str, Iterable[str]]) -> set
     return accumulators
 
 
+def _waited_for(
+    found: Census,
+    accumulators: set[str] | frozenset[str],
+    roots: Iterable[str],
+    here: int,
+    position: Mapping[str, int],
+    own: str | None = None,
+) -> set[str]:
+    """The items the census nodes ``roots``, read at file position ``here``,
+    wait for: an item node itself, and a variable through each of its
+    bindings, an accumulator's only before the position reading it (codeInit
+    always runs first), each binding's own reads resolving at the binder's
+    position. With ``own``, that item's bindings are left out with what they
+    read: its conditions run before its own codeBlock, so they never see
+    what it binds."""
+    last = len(position)
+    deps: set[str] = set()
+    seen: set[tuple[str, int]] = set()
+    stack = [(root, here) for root in roots]
+    while stack:
+        dep, bound = stack.pop()
+        if (dep, bound) in seen:
+            continue
+        seen.add((dep, bound))
+        if not dep.startswith(VARIABLE):
+            deps.add(dep)
+            continue
+        variable = dep[len(VARIABLE):]
+        ordered = variable in accumulators
+        for context, reads in found.bindings.get(variable, ()):
+            if context == own:
+                continue
+            at = -1
+            if context != CODE_INIT:
+                at = position.get(context, last)
+                if ordered and at >= bound:
+                    continue
+                deps.add(context)
+            stack.extend((read, at) for read in reads)
+    return deps
+
+
 def file_order_dependencies(found: Census, accumulators: set[str]) -> dict[str, set[str]]:
     """Item dependencies when ``accumulators`` are read in file order: a reader
     of one waits only for its binders before it in the file (codeInit always
     runs first), a binding's own reads resolve at the binder's position, and
-    every other variable resolves through all its binders. Each item binder of
-    an accumulator also waits for every earlier item reading or binding it, so
-    the order keeps file order among them."""
+    every other variable resolves through all its binders (``_waited_for``).
+    Each item binder of an accumulator also waits for every earlier item
+    reading or binding it, so the order keeps file order among them."""
     position = {item: index for index, item in enumerate(found.items)}
     last = len(position)
     result: dict[str, set[str]] = {}
     for item in found.items:
-        here = position.get(item, last)
-        deps: set[str] = set()
-        seen: set[tuple[str, int]] = set()
-        stack = [(dep, here) for dep in found.graph.get(item, ())]
-        while stack:
-            dep, bound = stack.pop()
-            if (dep, bound) in seen:
-                continue
-            seen.add((dep, bound))
-            if not dep.startswith(VARIABLE):
-                deps.add(dep)
-                continue
-            variable = dep[len(VARIABLE):]
-            ordered = variable in accumulators
-            for context, reads in found.bindings.get(variable, ()):
-                at = -1
-                if context != CODE_INIT:
-                    at = position.get(context, last)
-                    if ordered and at >= bound:
-                        continue
-                    deps.add(context)
-                stack.extend((read, at) for read in reads)
+        deps = _waited_for(found, accumulators, found.graph.get(item, ()), position.get(item, last), position)
         deps.discard(item)
         result[item] = deps
     for variable in sorted(accumulators):
@@ -913,6 +953,76 @@ def _ordered(found: Census) -> AskingOrder:
         cycles=tuple(tuple(cycle) for cycle in cycles),
         accumulators=frozenset(accumulators),
     )
+
+
+@dataclass(frozen=True)
+class OrderConflict:
+    """An item written before what it reads: ``reader``'s conditions (its
+    own, its block's, a Roster's ``iterateOver``) or its codeBlock's answer
+    stores read the answers ``answers`` and the variables ``variables``,
+    whose values wait for ``suppliers``, every one of them later in the
+    file. ``feeders`` are the suppliers that neither answer a read nor bind
+    a read variable, but feed what a binder of one reads; ``setters`` are
+    those binders. Each tuple is in file order (variables by name)."""
+
+    reader: str
+    answers: tuple[str, ...]
+    variables: tuple[str, ...]
+    suppliers: tuple[str, ...]
+    feeders: tuple[str, ...]
+    setters: tuple[str, ...]
+
+
+def file_order_conflicts(computed: AskingOrder) -> tuple[OrderConflict, ...]:
+    """One ``OrderConflict`` per item that waits for an item later in the
+    file, in file order of the reader. Its dependencies are resolved as the
+    asking order's are, after the accumulator rule, so an accumulator's
+    reads of its later writers are none. The reader's own codeBlock is left
+    out (``_waited_for``'s ``own``): its conditions run before it, so what
+    that codeBlock reads is a codeBlock read, which never blocks. A
+    dependency on a name that is no item of the questionnaire is not one
+    (``undefined_name`` reports it), and an edge inside a dependency cycle
+    is left to the cycle's own finding. An acyclic questionnaire with none
+    is asked in file order."""
+    found = computed.census
+    position = {item: index for index, item in enumerate(found.items)}
+    component = strongly_connected_components(computed.dependencies)
+    conflicts: list[OrderConflict] = []
+    for reader in found.items:
+        here = position[reader]
+        cycle = component.get(reader)
+        roots = found.graph.get(reader, ())
+        waited = _waited_for(found, computed.accumulators, roots, here, position, own=reader)
+        later = {
+            dep
+            for dep in waited
+            if dep != reader
+            and dep in position
+            and position[dep] > here
+            and (cycle is None or component.get(dep) != cycle)
+        }
+        if not later:
+            continue
+        reaching = [
+            root
+            for root in roots
+            if _waited_for(found, computed.accumulators, (root,), here, position, own=reader) & later
+        ]
+        variables = sorted(r[len(VARIABLE):] for r in reaching if r.startswith(VARIABLE))
+        direct = {r for r in reaching if not r.startswith(VARIABLE)}
+        binders = {binder for variable in variables for binder in found.item_binders(variable) if binder != reader}
+        feeders = later - direct - binders
+        conflicts.append(
+            OrderConflict(
+                reader=reader,
+                answers=tuple(sorted(direct, key=position.__getitem__)),
+                variables=tuple(variables),
+                suppliers=tuple(sorted(later, key=position.__getitem__)),
+                feeders=tuple(sorted(feeders, key=position.__getitem__)),
+                setters=tuple(sorted(binders, key=position.__getitem__)) if feeders else (),
+            )
+        )
+    return tuple(conflicts)
 
 
 #: Why the proposed order leaves a read early: asking its supplier first
@@ -1044,9 +1154,40 @@ def _try_group(
 
 def _keeps_blocks(found: Census, dependencies: Mapping[str, Iterable[str]]) -> bool:
     """Whether the order of ``dependencies`` keeps every block's items in one
-    run, so the file can be rewritten in it without moving an item into
-    another block (where it would take that block's conditions)."""
-    order = stable_order(found.items, dependencies)[0]
+    run (``_contiguous``)."""
+    return _contiguous(found, stable_order(found.items, dependencies)[0])
+
+
+def _block_order(found: Census, dependencies: Mapping[str, Iterable[str]]) -> tuple[str, ...] | None:
+    """The items with every block moved whole: the blocks in the stable
+    order of what their items wait for in other blocks, and each block's
+    items in the stable order of what they wait for inside it; ``None``
+    when the blocks wait for each other in a cycle."""
+    keys = {block: str(index) for index, block in enumerate(dict.fromkeys(found.blocks.get(i) for i in found.items))}
+    members: dict[str, list[str]] = {key: [] for key in keys.values()}
+    waits: dict[str, set[str]] = {key: set() for key in keys.values()}
+    for item in found.items:
+        key = keys[found.blocks.get(item)]
+        members[key].append(item)
+        waits[key].update(keys[found.blocks.get(dep)] for dep in dependencies.get(item, ()) if dep in found.blocks)
+        waits[key].discard(key)
+    order, cycles = stable_order(tuple(members), waits)
+    if cycles:
+        return None
+    result: list[str] = []
+    for key in order:
+        inside = tuple(members[key])
+        within, loops = stable_order(inside, {item: set(dependencies.get(item, ())) & set(inside) for item in inside})
+        if loops:
+            return None
+        result.extend(within)
+    return tuple(result)
+
+
+def _contiguous(found: Census, order: Iterable[str]) -> bool:
+    """Whether ``order`` keeps every block's items in one run, so the file
+    can be rewritten in it without moving an item into another block (where
+    it would take that block's conditions)."""
     seen: set[str | None] = set()
     previous: object = object()
     for item in order:
@@ -1101,7 +1242,7 @@ def _breaks_a_pair(
 
 @dataclass(frozen=True)
 class SoftEdge:
-    """A codeBlock read the asking order does not honour: ``reader``'s
+    """A codeBlock read, which never orders anything: ``reader``'s
     codeBlock reads ``name`` (an answer, or with ``variable`` a variable),
     which ``supplier`` answers or may bind. ``conditions`` are the items
     whose conditions read a variable ``reader`` binds from this read, in file
@@ -1116,8 +1257,8 @@ class SoftEdge:
 
 @dataclass(frozen=True)
 class LateRead:
-    """A codeBlock read the asking order runs before its supplier: ``reader``
-    is asked before ``suppliers`` (in asking order), so its block reads
+    """A codeBlock read written before its supplier: ``reader`` is written
+    before ``suppliers`` (in file order), so its block reads
     ``name`` unanswered, or a variable's earlier value. ``conditions`` as on
     ``SoftEdge``, over every supplier."""
 
@@ -1130,32 +1271,40 @@ class LateRead:
 
 @dataclass(frozen=True)
 class ProposedOrder:
-    """The order that also honours the codeBlock reads it safely can.
+    """The order to rewrite the file in: one with no file-order conflict
+    that also honours the codeBlock reads it safely can.
 
     ``order`` is the stable order of the asking order's dependencies plus the
     soft edges that fit, ``skipped`` the ``(reader, supplier)`` edges left
-    out (``_try_edges``), and ``late_reads`` the reads the
-    asking order itself runs before their supplier. Nothing at runtime reads
-    it: an author who writes the file in this order gets it asked so.
+    out (``_try_edges``), and ``late_reads`` the codeBlock reads written
+    before their supplier. ``written`` is the file order the proposal is
+    measured against, and ``clears`` whether an author can adopt ``order``:
+    it reorders distinct items, keeps every block in one run, and the file
+    rewritten in it has no file-order conflict (``file_order_conflicts``). A cyclic
+    questionnaire gets no proposal (``order`` is ``written``): no order
+    satisfies a cycle. Nothing at runtime reads it: an author who writes the
+    file in this order gets it asked so.
     """
 
     order: tuple[str, ...]
-    asking: tuple[str, ...]
+    written: tuple[str, ...]
     late_reads: tuple[LateRead, ...]
     skipped: frozenset[tuple[str, str]]
     #: Why each skipped edge gave way (``GIVE_WAY_CYCLE``, ``GIVE_WAY_CODE``,
     #: ``GIVE_WAY_SHARED``).
     give_way: Mapping[tuple[str, str], str]
+    clears: bool
 
     @property
     def differs(self) -> bool:
-        return self.order != self.asking
+        return self.order != self.written
 
     @property
     def advice(self) -> list[str] | None:
         """The order as the validation answer's ``proposed_order``, or
-        ``None`` when it is the asking order (the key is then left out)."""
-        return list(self.order) if self.differs else None
+        ``None`` when it is file order or adopting it would not clear every
+        file-order conflict (the key is then left out)."""
+        return list(self.order) if self.differs and self.clears else None
 
 
 def running_sums(found: Census, accumulators: frozenset[str]) -> set[str]:
@@ -1259,12 +1408,6 @@ def _proposal(computed: AskingOrder) -> tuple[list[str], dict[tuple[str, str], s
     dependencies = {item: set(deps) for item, deps in computed.dependencies.items()}
     wanted = [(edge.reader, edge.supplier) for edge in edges if edge.supplier not in dependencies.get(edge.reader, ())]
     skipped = _try_edges(found, dependencies, wanted, list(computed.order)) if wanted else {}
-    # A read whose supplier the reader already waits for, yet is asked
-    # after, sits on a dependency cycle the order broke the other way.
-    place = {item: index for index, item in enumerate(computed.order)}
-    for edge in edges:
-        if edge.supplier in computed.dependencies.get(edge.reader, ()) and place[edge.supplier] > place[edge.reader]:
-            skipped[(edge.reader, edge.supplier)] = GIVE_WAY_ON_CYCLE
     return stable_order(found.items, dependencies)[0], skipped
 
 
@@ -1285,49 +1428,91 @@ def _rewritten(found: Census, order: Iterable[str]) -> Census:
 GIVE_WAY_UNSTABLE = "unstable"
 
 
+#: Why a read stays early when the questionnaire has a dependency cycle:
+#: no order is proposed until the cycle is broken.
+GIVE_WAY_CYCLIC = "cyclic"
+
+
 def proposed_order(computed: AskingOrder) -> ProposedOrder:
     """The proposed order of ``computed``'s questionnaire (``ProposedOrder``):
     the asking order's dependencies plus each soft edge ``_try_edges``
-    honours over them (``_try_edges``). The proposal is advice to rewrite the file, so it
-    is checked by rewriting: the census with its items in the proposed order
+    honours over them. The proposal is advice to rewrite the file, so it is
+    checked by rewriting: the census with its items in the proposed order
     must be asked in it and propose it again. A proposal that is not is
     replaced by the order that rewrite gives or proposes, a few times at
-    most; if none
-    holds, there is no proposal (the asking order), and the skipped reads say
-    so (``GIVE_WAY_UNSTABLE``)."""
+    most; if none holds, the proposal is the dependency order (the asking
+    order), which keeps every hard edge, and the skipped reads say so
+    (``GIVE_WAY_UNSTABLE``). A cyclic questionnaire gets none: a late read
+    on the cycle gives way to it (``GIVE_WAY_ON_CYCLE``), every other one to
+    the cycle being there at all (``GIVE_WAY_CYCLIC``)."""
     found = computed.census
     edges = soft_edges(found, computed.accumulators)
-    order, skipped = _proposal(computed)
-    candidate = tuple(order)
-    for _ in range(4):
-        if candidate == computed.order:
-            break
-        adopted = _ordered(_rewritten(found, candidate))
-        again, _ = _proposal(adopted)
-        if adopted.order == candidate and tuple(again) == candidate:
-            break
-        # Follow the rewrite: its order, or, when it is asked as written,
-        # what it proposes in turn.
-        candidate = adopted.order if adopted.order != candidate else tuple(again)
-    else:
-        candidate = computed.order
-    if candidate == computed.order and tuple(order) != computed.order:
+    # The census of the file rewritten in the proposal, once the check by
+    # rewriting has built it.
+    converged: AskingOrder | None = None
+    if computed.has_cycles:
+        candidate = found.items
+        component = strongly_connected_components(computed.dependencies)
         skipped = {
-            **{(edge.reader, edge.supplier): GIVE_WAY_UNSTABLE for edge in edges},
-            **skipped,
+            (edge.reader, edge.supplier): (
+                GIVE_WAY_ON_CYCLE
+                if edge.reader in component and component.get(edge.supplier) == component[edge.reader]
+                else GIVE_WAY_CYCLIC
+            )
+            for edge in edges
         }
+    else:
+        order, skipped = _proposal(computed)
+        candidate = tuple(order)
+        for _ in range(4):
+            if candidate == computed.order:
+                break
+            adopted = _ordered(_rewritten(found, candidate))
+            again, _ = _proposal(adopted)
+            if adopted.order == candidate and tuple(again) == candidate:
+                converged = adopted
+                break
+            # Follow the rewrite: its order, or, when it is asked as written,
+            # what it proposes in turn.
+            candidate = adopted.order if adopted.order != candidate else tuple(again)
+        else:
+            candidate = computed.order
+        if candidate == computed.order and tuple(order) != computed.order:
+            skipped = {
+                **{(edge.reader, edge.supplier): GIVE_WAY_UNSTABLE for edge in edges},
+                **skipped,
+            }
+    if not computed.has_cycles and not _contiguous(found, candidate):
+        # An order that interleaves two blocks cannot be written; the blocks
+        # moved whole, each ordered within, can be when that clears.
+        whole = _block_order(found, computed.dependencies)
+        if whole is not None:
+            candidate = whole
     # Only the reads the final proposal still leaves early keep a reason.
     final = {item: index for index, item in enumerate(candidate)}
     skipped = {edge: why for edge, why in skipped.items() if final[edge[1]] > final[edge[0]]}
-    order = list(candidate)
-    place = {item: index for index, item in enumerate(computed.order)}
+    if candidate == found.items:
+        rewritten = computed
+    elif converged is not None and converged.order == candidate:
+        rewritten = converged
+    else:
+        rewritten = _ordered(_rewritten(found, candidate))
+    # Advice an author can adopt: a complete reordering of distinct items
+    # that keeps every block in one run and leaves no file-order conflict.
+    clears = (
+        not computed.has_cycles
+        and len(set(found.items)) == len(found.items) == len(candidate)
+        and _contiguous(found, candidate)
+        and not file_order_conflicts(rewritten)
+    )
+    place = {item: index for index, item in enumerate(found.items)}
     late: dict[tuple[str, str, bool], list[SoftEdge]] = {}
     for edge in edges:
         if place[edge.supplier] > place[edge.reader]:
             late.setdefault((edge.reader, edge.name, edge.variable), []).append(edge)
     return ProposedOrder(
-        order=tuple(order),
-        asking=computed.order,
+        order=candidate,
+        written=found.items,
         late_reads=tuple(
             LateRead(
                 reader=reader,
@@ -1342,4 +1527,5 @@ def proposed_order(computed: AskingOrder) -> ProposedOrder:
         ),
         skipped=frozenset(skipped),
         give_way=skipped,
+        clears=clears,
     )
