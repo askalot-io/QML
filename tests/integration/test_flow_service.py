@@ -1776,3 +1776,51 @@ class TestTheRefusalMessageIsFilledIn:
         assert step.written_message.startswith("<b>{{q_minutes.outcome")
         assert "437" not in caplog.text
         assert "437" not in str(survey.qml_state.get_warnings())
+
+
+_SHOWCASE_QML = (Path(__file__).parent.parent / "fixtures" / "roster_household_showcase.qml").read_text()
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestTheHouseholdShowcaseReadsAsWritten:
+    """The household showcase (``roster_household_showcase.qml``, the QML
+    guide's and the Roster story's questionnaire) walked for the story's
+    household: every title names the person it asks about, each person takes
+    their own path (Anna five questions, Ben two, Cara three), and a job tenure
+    longer than the person's working life is refused with their name."""
+
+    def test_the_storys_household_walked_by_name(self, clock):
+        survey = _FakeSurvey()
+        script = [
+            ("q_household_size", "How many people live in this household, including you?", 3),
+            ("q_name", "What is this person's first name?", "Anna"),
+            ("q_age", "How old is Anna?", 41),
+            ("q_activity", "What was Anna's main activity last week?", 1),
+            ("q_hours", "How many hours does Anna usually work per week?", 40),
+            ("q_job_years", "For how many years has Anna had this job?", 20),
+            ("q_name", "What is this person's first name?", "Ben"),
+            ("q_age", "How old is Ben?", 9),
+            ("q_name", "What is this person's first name?", "Cara"),
+            ("q_age", "How old is Cara?", 70),
+            ("q_activity", "What was Cara's main activity last week?", 3),
+        ]
+        step = _show(survey, _SHOWCASE_QML)
+        for item_id, title, answer in script:
+            assert (step.item["id"], step.item["title"]) == (item_id, title)
+            assert _submit(survey, item_id, answer).outcome is FlowOutcome.ACCEPTED
+            step = _show(survey)
+
+        assert survey.qml_state.get_history() == [item_id for item_id, _, _ in script]
+
+    def test_a_refused_tenure_names_its_subject(self, clock):
+        """Anna, 41, cannot have had her job for 30 years."""
+        survey, _ = _piped_walk_to(
+            "q_job_years",
+            {"q_household_size": 1, "q_name": "Anna", "q_age": 41, "q_activity": 1, "q_hours": 40},
+            _SHOWCASE_QML,
+        )
+        step = _submit(survey, "q_job_years", 30)
+
+        assert step.outcome is FlowOutcome.REJECTED
+        assert step.message == "Anna would have started before age 15. Please check."

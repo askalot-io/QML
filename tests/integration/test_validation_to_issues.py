@@ -17,7 +17,8 @@ severity (error/warning), machine type, human message, and suggestion:
   suggestion, and a postcondition that merely restates its control's min/max
   (duplicate_input_bound) — while transformed derivations, consolidated
   two-producer variables, and tighter-than-bound postconditions are NOT flagged.
-  Their order is the same under every hash seed (#1138).
+  Their order is the same under every hash seed (#1138). A variable read
+  only by a ``{{…}}`` in displayed text is read, not write-only.
 - A Textarea item's ``.outcome`` referenced in a precondition/postcondition or a
   codeBlock surfaces as a ``textarea_in_predicate`` ``warning`` naming the
   Textarea item and the referencing location; an unreferenced Textarea is silent.
@@ -1109,6 +1110,34 @@ class TestHygieneLints:
         ]
         for name in ("num_children", "months", "status"):
             assert all(name not in i["message"] for i in write_only)
+
+    def test_a_variable_shown_in_displayed_text_is_read(self):
+        """``months`` is read by no condition and no codeBlock, only by a
+        ``{{…}}`` in a title: the respondent reads it, so it is not write-only."""
+        qml = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Shown only
+  blocks:
+    - id: b
+      items:
+        - id: q_age
+          kind: Question
+          title: How old are you?
+          input: {control: Editbox, min: 0, max: 120}
+          codeBlock: |
+            months = q_age.outcome * 12
+        - id: q_ok
+          kind: Question
+          title: "That is {{months}} months. Right?"
+          input: {control: Radio, labels: {1: "Yes", 2: "No"}}
+"""
+        issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+        assert [i for i in issues if i["type"] == "write_only_variable"] == []
+
+    def test_the_household_showcase_has_no_finding(self):
+        """The Roster showcase the guide and the story draw from validates clean."""
+        assert _processor("roster_household_showcase.qml").to_issues() == []
 
     def test_duplicate_input_bound_warns(self):
         """q_pct's postcondition restates the Slider's exact min/max → WARN."""

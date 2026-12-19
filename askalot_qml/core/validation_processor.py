@@ -40,6 +40,7 @@ from askalot_qml.core.asking_order import (
     GIVE_WAY_WITH,
     OrderConflict,
     ProposedOrder,
+    code_read_names,
     proposed_order,
 )
 from askalot_qml.core.controls import label_keys
@@ -2470,6 +2471,17 @@ class ValidationProcessor:
             )
         return issues
 
+    def _display_text_reads(self) -> set[str]:
+        """Every name a ``{{…}}`` in displayed text reads, over the loader's stamps
+        (``display_text.STAMP_KEY``) on items and on blocks (postcondition hints)."""
+        names: set[str] = set()
+        for owner in (*self.state.get_blocks(), *self.state.get_all_items()):
+            for entry in owner.get(display_text.STAMP_KEY) or []:
+                for expression in entry["expressions"]:
+                    tree = ast.parse(str(expression["expression"]), mode="eval")
+                    names |= {node.id for node in code_read_names(tree)}
+        return names
+
     def _hygiene_issues(self) -> list[dict[str, Any]]:
         """Build the U3 hygiene warnings (R11): write-only variables, pass-through
         aliases, and postconditions that duplicate an input control's bounds.
@@ -2481,6 +2493,7 @@ class ValidationProcessor:
         """
         builder = self.engine.static_builder
         issues: list[dict[str, Any]] = []
+        shown = self._display_text_reads()
 
         for var_name, entry in builder.get_variable_census().items():
             assignments = entry["assignments"]
@@ -2495,7 +2508,10 @@ class ValidationProcessor:
             # to the ``"codeInit"`` label when every assignment is in codeInit —
             # never ``None`` (every issue carries a real owner string, and
             # ``"codeInit"`` is now a reserved id so it can't shadow a real item).
-            if entry["reads"] == 0:
+            # A variable shown in displayed text ("{{employed_count}} of them in
+            # work") is read by the respondent, though no condition or codeBlock
+            # reads it: the census, which feeds Z3, never sees display text.
+            if entry["reads"] == 0 and var_name not in shown:
                 # Enumerate EVERY writer site (#167): the finding used to name
                 # only the first assigning item, so a fixer who trusted it removed
                 # one dead write and left the rest (LFS: ``path`` written by six
