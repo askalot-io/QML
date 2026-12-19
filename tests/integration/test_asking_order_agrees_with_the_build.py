@@ -15,8 +15,9 @@ condition waits for, against what ``StaticBuilder``'s lowering read (its
 - the same over the soundness fuzzer's CI seeds of every lane (``fuzz``)
 - each edge the census adds to an item beyond the builder's is a known
   widening: a Textarea's gate, a read of a Textarea answer, or a variable
-  read before the build had lowered any of its binders; the two Textarea widenings are
-  each drawn by a questionnaire made for them
+  read before the build had lowered any of its binders, or a read in displayed
+  text ({{expression}}), which the build never lowers; the Textarea widenings
+  and the text read are each drawn by a questionnaire made for them
 - the four shapes whose builds asked for each other's orders (#2827, #2829:
   read again, lowered next, the back-and-forth, the chain) each get one
   dependency order from the text, the order their hard edges leave
@@ -82,6 +83,7 @@ TEXTAREA_GATE = "a Textarea's gate, which the build does not lower"
 TEXTAREA_READ = "a read of a Textarea answer, which has no model"
 READ_BEFORE_BINDER = "a variable read before the build lowered any of its binders"
 STATEMENT_READ = "a read elsewhere in a statement binding the variable, which the build widens over"
+TEXT_READ = "a read in displayed text, which the build does not lower"
 BINDER = "a unit that may bind the variable where the build lowers a store instead"
 
 
@@ -107,6 +109,20 @@ def _read_where_bound(state: QMLState, variable: str, name: str) -> bool:
             if any(isinstance(node, ast.Name) and node.id == name and id(node) not in targets for node in ast.walk(statement)):
                 return True
     return False
+
+
+def _text_reads(state: QMLState, item: dict, name: str) -> bool:
+    """Whether some displayed-text expression of ``item`` (or of its block, for
+    postcondition hints) names ``name``: the provenance a text-read widening
+    must have."""
+    block = state.get_block(item["blockId"]) if item.get("blockId") else None
+    return any(
+        isinstance(node, ast.Name) and node.id == name
+        for owner in (block, item)
+        for entry in (owner or {}).get("_text_expressions") or []
+        for expression in entry["expressions"]
+        for node in ast.walk(ast.parse(expression["expression"], mode="eval"))
+    )
 
 
 def _disagreements(doc: dict) -> tuple[list[str], dict[str, int]]:
@@ -135,7 +151,7 @@ def _disagreements(doc: dict) -> tuple[list[str], dict[str, int]]:
     graph, items = computed.census.graph, set(computed.census.items)
     textareas = {i for i in items if builder.item_details[i]["control"] == "Textarea"}
     misses: list[str] = []
-    widenings = dict.fromkeys((TEXTAREA_GATE, TEXTAREA_READ, READ_BEFORE_BINDER, STATEMENT_READ, BINDER), 0)
+    widenings = dict.fromkeys((TEXTAREA_GATE, TEXTAREA_READ, READ_BEFORE_BINDER, STATEMENT_READ, BINDER, TEXT_READ), 0)
     for node, deps in builder.dependency_graph.items():
         # The builder can name an item with a model it widens over as a
         # variable; no condition reads that node, since such an item's name
@@ -144,9 +160,12 @@ def _disagreements(doc: dict) -> tuple[list[str], dict[str, int]]:
             continue
         for dep in sorted(set(deps) - graph.get(node, frozenset())):
             misses.append(f"{node} -> {dep}: the build records it, the census does not")
+    by_id = {entry["id"]: entry for entry in state.get_all_items() if entry.get("id")}
     for item in computed.census.items:
         for dep in sorted(graph[item] - builder.dependency_graph.get(item, set())):
-            if item in textareas:
+            if _text_reads(state, by_id[item], dep[len(VARIABLE):] if dep.startswith(VARIABLE) else dep):
+                widenings[TEXT_READ] += 1
+            elif item in textareas:
                 widenings[TEXTAREA_GATE] += 1
             elif dep in textareas:
                 widenings[TEXTAREA_READ] += 1
@@ -234,6 +253,18 @@ def test_the_textarea_widenings_are_drawn():
     assert misses == []
     assert widenings[TEXTAREA_GATE] >= 1
     assert widenings[TEXTAREA_READ] >= 1
+
+
+def test_a_read_in_displayed_text_is_a_widening_the_build_does_not_have():
+    doc = QMLLoader().load_from_string(
+        'qmlVersion: "2.0"\nquestionnaire:\n  title: T\n  codeInit: |\n    x = 1\n  blocks:\n    - id: b\n      title: B\n'
+        "      postcondition:\n        - predicate: \"a.outcome >= 0\"\n          hint: \"Not {{x or 0}}\"\n      items:\n"
+        '        - id: a\n          kind: Question\n          title: "A?"\n          input: {control: Editbox, min: 0, max: 5}\n'
+        '        - id: r\n          kind: Question\n          title: "{{a.outcome or 0}} then?"\n          input: {control: Editbox, min: 0, max: 5}\n'
+    )
+    misses, widenings = _disagreements(doc)
+    assert misses == []
+    assert widenings[TEXT_READ] >= 2
 
 
 def _shape(items: list[tuple[str, str, str]], code_init: str) -> QMLState:

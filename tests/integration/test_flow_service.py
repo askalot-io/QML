@@ -45,6 +45,21 @@ Tests the step functions in ``askalot_qml.api.flow_service`` called directly:
   picking another language before the first answer re-materializes the options
   with that translation's labels, order and flags kept, and an out-of-scale
   answer is taken
+- Displayed text (#2858): every presented item carries its ``{{…}}`` filled
+  in on a copy, the stored item left as written. A Radio read shows its label
+  (code 0 too) in the walk's language, a computation its code, a Checkbox its
+  ticked labels in code order or the fallback when nothing is ticked; a
+  variable reads the state the item runs on, forward and after Back; an
+  orphaned answer, an unanswered Range end or group cell read as empty and
+  show the fallback with no warning; a typed value is escaped in a title and
+  raw in a caption, and a typed ``{{…}}`` is shown as text, in the stepper
+  too; an expression that raises shows its fallback, or nothing, and records
+  one ``display_text`` warning naming the field and the exception's class,
+  never the value
+- A refused answer's message, item- or block-level, is filled in from the
+  context holding the refused answer ("Anna would have started before age
+  15"), a typed value escaped, while the step's written copy and the stored
+  hint keep the text as written and no warning or log line names the answer
 
 These integration tests drive the real engine (QML parse, Z3 initialization,
 FlowProcessor) over an in-memory repository and a deterministic clock, because
@@ -1432,3 +1447,332 @@ class TestDeclaredScaleWalk:
         assert _options(mood) == [
             (code, f"hu item:q_mood/labels/{code}", False) for code in (0, 1, 2)
         ]
+
+
+# ---------------------------------------------------------------------------
+# Displayed text: {{expression}} filled in at the one presentation exit
+# ---------------------------------------------------------------------------
+
+_PIPED_QML = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Piped text
+  codeInit: |
+    x = 0
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_name
+          kind: Question
+          title: Your name?
+          input:
+            control: Textarea
+          codeBlock: |
+            x = 1
+        - id: q_activity
+          kind: Question
+          title: "Thanks {{q_name.outcome or \\"you\\"}}. Your activity?"
+          input:
+            control: Radio
+            labels: {0: Student, 3: Retired, 4: Other}
+          codeBlock: |
+            x = 2
+        - id: q_meals
+          kind: Question
+          title: "You said {{q_activity.outcome or \\"nothing\\"}}; x is {{x}}; {{(q_activity.outcome or 0) * 10}}"
+          input:
+            control: Checkbox
+            labels: {1: Breakfast, 2: Lunch, 4: Dinner}
+          codeBlock: |
+            x = 3
+        - id: q_rate
+          kind: Question
+          title: "<b>Meals:</b> {{q_meals.outcome or \\"none\\"}}"
+          input:
+            control: Slider
+            min: 0
+            max: 10
+            left: "{{q_name.outcome or \\"you\\"}} disagrees"
+            right: agrees
+"""
+
+
+def _jump(survey, target):
+    return flow_service.compute_navigate_to_item(
+        survey, None, target_item_id=target, source=SOURCE_RESPONDENT, channel=CHANNEL_WEB,
+        external_input_resolver=None,
+    )
+
+
+def _piped_walk_to(target, answers, qml=_PIPED_QML):
+    """A walk of ``qml`` answered in order from ``answers`` until ``target`` is presented."""
+    survey = _FakeSurvey()
+    step = _show(survey, qml)
+    while step.item["id"] != target:
+        assert _submit(survey, step.item["id"], answers[step.item["id"]]).outcome is FlowOutcome.ACCEPTED
+        step = _show(survey)
+    return survey, step.item
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestDisplayedTextIsFilledIn:
+    """Every presented item carries its ``{{…}}`` filled in from the walk, on
+    a copy, against the context a condition sees (#2858)."""
+
+    _ANSWERS = {"q_name": "Anna", "q_activity": 3, "q_meals": 5}
+
+    def test_a_coded_read_shows_its_label_and_a_computation_its_code(self, clock):
+        """AE1: a bare Radio read shows "Retired"; ``(… or 0) * 10`` shows 30."""
+        _, item = _piped_walk_to("q_meals", self._ANSWERS)
+        assert item["title"] == "You said Retired; x is 2; 30"
+
+    def test_a_radio_answered_code_0_shows_that_codes_label(self, clock):
+        _, item = _piped_walk_to("q_meals", {**self._ANSWERS, "q_activity": 0})
+        assert item["title"] == "You said Student; x is 2; 0"
+
+    def test_a_checkbox_shows_its_ticked_labels_in_code_order(self, clock):
+        """AE2: keys 1 and 4 ticked read "Breakfast, Dinner"; nothing ticked, the fallback."""
+        _, item = _piped_walk_to("q_rate", self._ANSWERS)
+        assert item["title"] == "<b>Meals:</b> Breakfast, Dinner"
+        _, item = _piped_walk_to("q_rate", {**self._ANSWERS, "q_meals": 0})
+        assert item["title"] == "<b>Meals:</b> none"
+
+    def test_a_hungarian_walk_shows_the_hungarian_label(self, clock):
+        survey = _FakeSurvey()
+        flow_service.materialize_walk_state(
+            survey, _PIPED_QML, None, translation={"item:q_activity/labels/3": "Nyugdíjas"}
+        )
+        _show(survey)
+        for item_id in ("q_name", "q_activity"):
+            _submit(survey, item_id, self._ANSWERS[item_id])
+        assert _show(survey).item["title"] == "You said Nyugdíjas; x is 2; 30"
+
+    def test_a_typed_value_is_escaped_in_a_title_and_raw_in_a_caption(self, clock):
+        """AE6: ``<b>Anna</b>`` reads as text in a title and as typed in ``left``."""
+        _, item = _piped_walk_to("q_activity", {"q_name": "<b>Anna</b>"})
+        assert item["title"] == "Thanks &lt;b&gt;Anna&lt;/b&gt;. Your activity?"
+        _, item = _piped_walk_to("q_rate", {**self._ANSWERS, "q_name": "<b>Anna</b>"})
+        assert item["input"]["left"] == "<b>Anna</b> disagrees"
+
+    def test_a_typed_expression_is_shown_as_text_never_evaluated(self, clock):
+        typed = '{{q_activity.outcome or "x"}}'
+        survey, item = _piped_walk_to("q_activity", {"q_name": typed})
+        assert item["title"] == "Thanks " + typed.replace('"', "&quot;") + ". Your activity?"
+        titles = {entry["id"]: entry["title"] for entry in flow_service.stepper_items(survey)}
+        assert titles["q_activity"] == f"Thanks {typed}. Your activity?"
+
+    def test_presenting_again_shows_the_new_answer_and_the_stored_item_keeps_its_text(self, clock):
+        survey, item = _piped_walk_to("q_rate", self._ANSWERS)
+        assert item["input"]["left"] == "Anna disagrees"
+        _jump(survey, "q_name")
+        _submit(survey, "q_name", "Ben")
+        for item_id in ("q_activity", "q_meals"):
+            assert _show(survey).item["id"] == item_id
+            _submit(survey, item_id, self._ANSWERS[item_id])
+
+        item = _show(survey).item
+
+        assert item["input"]["left"] == "Ben disagrees"
+        stored = survey.qml_state.get_item("q_rate")
+        assert stored["input"]["left"] == '{{q_name.outcome or "you"}} disagrees'
+        assert stored["title"] == '<b>Meals:</b> {{q_meals.outcome or "none"}}'
+
+    def test_a_variable_reads_the_state_the_item_runs_on_forward_and_after_back(self, clock):
+        """q_meals' own codeBlock rebinds ``x`` (2, then 3): its title shows
+        2 when reached and again after Back from the next item."""
+        survey, item = _piped_walk_to("q_meals", self._ANSWERS)
+        assert "x is 2" in item["title"]
+        _submit(survey, "q_meals", 5)
+        assert _show(survey).item["id"] == "q_rate"
+        assert survey.qml_state.tail_state()["vars"]["x"] == 3
+
+        assert "x is 2" in _back(survey).item["title"]
+
+    def test_an_orphaned_answer_reads_as_empty_and_the_fallback_shows(self, clock):
+        qml = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Orphan
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_has_pet
+          kind: Question
+          title: Do you have a pet?
+          input: {control: Radio, labels: {1: "Yes", 2: "No"}}
+        - id: q_pet
+          kind: Question
+          title: Its name?
+          precondition:
+            - predicate: q_has_pet.outcome == 1
+          input: {control: Textarea}
+        - id: q_end
+          kind: Comment
+          title: "Say hi to {{q_pet.outcome or \\"nobody\\"}}"
+"""
+        survey, item = _piped_walk_to("q_end", {"q_has_pet": 1, "q_pet": "Rex"}, qml)
+        assert item["title"] == "Say hi to Rex"
+        _jump(survey, "q_has_pet")
+        _submit(survey, "q_has_pet", 2)
+
+        item = _show(survey).item
+
+        assert item["id"] == "q_end"
+        assert item["title"] == "Say hi to nobody"
+
+    _RAISING_QML = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Raising
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_name
+          kind: Question
+          title: Your name?
+          input: {control: Textarea}
+          codeBlock: |
+            nm = q_name.outcome
+        - id: q_end
+          kind: Comment
+          title: "{title}"
+"""
+
+    def _raising(self, title):
+        qml = self._RAISING_QML.replace("{title}", title)
+        return _piped_walk_to("q_end", {"q_name": "Jane"}, qml)
+
+    def test_a_variable_read_that_raises_shows_the_text_without_it_and_one_warning(self, clock):
+        survey, item = self._raising("Hello {{int(nm)}}!")
+
+        assert item["title"] == "Hello !"
+        _show(survey)
+        warnings = [w for w in survey.qml_state.get_warnings() if w["type"] == "display_text"]
+        assert len(warnings) == 1
+        warning = warnings[0]
+        assert warning["item_id"] == "q_end"
+        assert warning["severity"] == "informational"
+        assert warning["message_vars"] == {"field": "title", "error_type": "ValueError"}
+        assert "Jane" not in str(warning)
+
+    def test_an_expression_that_raises_shows_its_fallback(self, clock):
+        survey, item = self._raising('Hello {{int(nm) or \\"friend\\"}}!')
+
+        assert item["title"] == "Hello friend!"
+        assert [w["type"] for w in survey.qml_state.get_warnings()] == ["display_text"]
+
+    def test_an_unanswered_range_end_and_group_cell_show_the_fallback_unwarned(self, clock):
+        qml = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Empty composite
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_span
+          kind: Question
+          title: Hours?
+          input: {control: Range, min: 0, max: 10}
+        - id: q_rates
+          kind: QuestionGroup
+          title: Rate
+          questions: [Price, Support]
+          input: {control: Radio, labels: {1: Bad, 2: Good}}
+        - id: q_end
+          kind: Comment
+          title: "{{q_span.outcome.low or \\"?\\"}} / {{q_rates.outcome[0] or \\"?\\"}}"
+"""
+        survey, item = _piped_walk_to("q_end", {"q_span": None, "q_rates": None}, qml)
+
+        assert item["title"] == "? / ?"
+        assert survey.qml_state.get_warnings() == []
+
+
+# ---------------------------------------------------------------------------
+# The refusal message: filled in for the respondent, written everywhere else
+# ---------------------------------------------------------------------------
+
+_REFUSAL_QML = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Household jobs
+  blocks:
+    - id: hh
+      items:
+        - {id: q_size, kind: Question, title: "How many people?", input: {control: Slider, min: 1, max: 3}}
+    - id: people
+      kind: Roster
+      iterateOver: (1 << q_size.outcome) - 1
+      labels: {1: Person 1, 2: Person 2, 4: Person 3}
+      subjectFrom: q_name
+      items:
+        - {id: q_name, kind: Question, title: "Name of {{q_name.outcome}}?", input: {control: Textarea}}
+        - {id: q_age, kind: Question, title: "How old is {{q_name.outcome}}?", input: {control: Slider, min: 0, max: 120}}
+        - id: q_years
+          kind: Question
+          title: "For how many years has {{q_name.outcome}} had this job?"
+          input: {control: Slider, min: 0, max: 80}
+          postcondition:
+            - predicate: q_years.outcome <= q_age.outcome - 15
+              hint: "{{q_name.outcome}} would have started before age 15. Please check."
+    - id: commute
+      postcondition:
+        - predicate: q_minutes.outcome <= 180
+          hint: "<b>{{q_minutes.outcome or \\"That\\"}}</b> minutes is longer than {{q_size.outcome or 0}} people commute."
+      items:
+        - {id: q_minutes, kind: Question, title: "Minutes to work?", input: {control: Slider, min: 0, max: 600}}
+"""
+
+_WRITTEN_HINT = "{{q_name.outcome}} would have started before age 15. Please check."
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestTheRefusalMessageIsFilledIn:
+    """A refused answer shows its postcondition hint filled in against the
+    context that holds the refused answer, while every internal reader keeps
+    the hint as written, so no respondent value reaches a warning or a log
+    (#2858)."""
+
+    def _refused_years(self, name, caplog):
+        survey, _ = _piped_walk_to(
+            "q_years", {"q_size": 1, "q_name": name, "q_age": 41}, _REFUSAL_QML
+        )
+        with caplog.at_level("DEBUG"):
+            step = _submit(survey, "q_years", 30)
+        return survey, step
+
+    def test_a_refused_answer_names_its_subject(self, clock, caplog):
+        """F2: Anna (41) with 30 job years."""
+        survey, step = self._refused_years("Anna", caplog)
+
+        assert step.outcome is FlowOutcome.REJECTED
+        assert step.message == "Anna would have started before age 15. Please check."
+        assert step.written_message == _WRITTEN_HINT
+        assert survey.qml_state.get_item("q_years")["postcondition"][0]["hint"] == _WRITTEN_HINT
+        assert "Anna" not in caplog.text
+        assert "Anna" not in str(survey.qml_state.get_warnings())
+
+    def test_a_typed_name_is_escaped_in_the_message(self, clock, caplog):
+        _, step = self._refused_years("<i>Zoltan</i>", caplog)
+
+        assert step.message == "&lt;i&gt;Zoltan&lt;/i&gt; would have started before age 15. Please check."
+        assert "Zoltan" not in caplog.text
+
+    def test_a_block_refusal_message_resolves_the_same_way(self, clock, caplog):
+        survey, _ = _piped_walk_to(
+            "q_minutes", {"q_size": 1, "q_name": "Anna", "q_age": 41, "q_years": 10}, _REFUSAL_QML
+        )
+        with caplog.at_level("DEBUG"):
+            step = _submit(survey, "q_minutes", 437)
+
+        assert step.outcome is FlowOutcome.REJECTED
+        assert step.message == "<b>437</b> minutes is longer than 1 people commute."
+        assert step.written_message.startswith("<b>{{q_minutes.outcome")
+        assert "437" not in caplog.text
+        assert "437" not in str(survey.qml_state.get_warnings())

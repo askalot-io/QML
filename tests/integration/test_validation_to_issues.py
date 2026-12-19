@@ -73,7 +73,8 @@ severity (error/warning), machine type, human message, and suggestion:
   supported locales the word-list lints do not run and one
   ``language_not_judged`` warning names them (only when a Comment or a
   Checkbox gives them something to read), the ``?`` arm of
-  ``comment_titled_as_question`` still flags, Z3 is unchanged, a supported
+  ``comment_titled_as_question`` still flags (an expression in displayed
+  text is masked first, so a ``?`` inside it asks nothing), Z3 is unchanged, a supported
   language or none keeps the word lists, a malformed language is refused, and
   the publish gate passes the language on without changing ``ok``.
 - One rating-scale authoring warning: ordering the answer of a declared item
@@ -1501,6 +1502,34 @@ class TestAuthoringLints:
             i["item_id"] for i in issues if i["type"] == "comment_titled_as_question"
         }
         assert "q_real_question" not in flagged
+
+    def test_a_question_mark_inside_an_expression_asks_nothing(self):
+        """An expression in a Comment title is masked before the lint reads
+        it: ``{{q.outcome or "?"}}`` is code, not a question; a '?' in the
+        author's own wording around it still warns."""
+        def comment(item_id: str, title: str) -> dict[str, Any]:
+            return {"id": item_id, "kind": "Comment", "title": title}
+
+        raw = {
+            "questionnaire": {
+                "title": "T",
+                "blocks": [
+                    {
+                        "id": "b",
+                        "items": [
+                            {"id": "q", "kind": "Question", "title": "Name", "input": {"control": "Textarea"}},
+                            comment("c_masked", 'Thank you, {{q.outcome or "?"}}.'),
+                            comment("c_asks", 'Is {{q.outcome or "it"}} right?'),
+                        ],
+                    }
+                ],
+            }
+        }
+        state = QMLState(QMLLoader(schema_path=None).load_from_string(_dump_yaml(raw)))
+        flagged = {
+            i["item_id"] for i in ValidationProcessor(state).to_issues() if i["type"] == "comment_titled_as_question"
+        }
+        assert flagged == {"c_asks"}
 
     def test_roster_subject_naming_a_comment_warns(self):
         """subjectFrom names the item whose ANSWER titles each iteration. A

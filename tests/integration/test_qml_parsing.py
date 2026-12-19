@@ -26,6 +26,9 @@ Tests the complete pipeline from QML files to Z3 constraints:
   items sharing an anchored `labels` mapping each get their own; the removed `family` / `optOuts` keys, a scale on another
   control and a Radio without labels are refused by the schema; an undeclared
   Radio is untouched, and the loader takes no language
+- An expression in displayed text (``{{…}}``) the loader refuses is refused
+  alike by the validation route and a walk; with its fallback it loads and
+  its item is stamped (#2858)
 - A postcondition marked `invented: true` loads, gets the twin's Z3 verdict and
   walk refusals, a non-boolean marker is refused, and a precondition takes none
 - QMLState is initialized with correct flat structure and blockId references
@@ -353,6 +356,59 @@ class TestConditionsArePure(unittest.TestCase):
         QMLLoader().load_from_string(
             _WHOLE_DOC.replace('codeBlock: "total = q.outcome // 2"', 'codeBlock: "q.outcome = 1"')
         )
+
+
+class TestDisplayTextExpressions(unittest.TestCase):
+    """#2858: a ``{{…}}`` expression the loader refuses (an answer read with
+    no fallback, an unclosed ``{{``) is refused alike by the editor's
+    validation route and by a walk, both of which load through it; with its
+    fallback the document loads and its item carries the stamp."""
+
+    DOC = (
+        "qmlVersion: '2.10.0'\n"
+        "questionnaire:\n"
+        "  title: T\n"
+        "  blocks:\n"
+        "    - id: b\n"
+        "      items:\n"
+        "        - id: q_brand\n"
+        "          kind: Question\n"
+        "          title: Brand\n"
+        "          input: {control: Textarea}\n"
+        "        - id: q_next\n"
+        "          kind: Comment\n"
+        "          title: 'TITLE'\n"
+    )
+
+    def _doc(self, title: str) -> str:
+        return self.DOC.replace("TITLE", title.replace("'", "''"))
+
+    def test_the_route_and_the_walk_refuse_what_the_loader_refuses(self):
+        from types import SimpleNamespace
+
+        from askalot_qml.api.flow_service import materialize_walk_state
+        from askalot_qml.api.validation_blueprint import validation_answer
+
+        for title, reason in (
+            ("You said {{q_brand.outcome}}.", "fallback"),
+            ("You said {{q_brand.outcome", "never closed"),
+        ):
+            with self.subTest(title=title):
+                body, status = validation_answer(self._doc(title), "doc.qml", content_origin="editor")
+                self.assertEqual(status, 400)
+                self.assertIn("the title of 'q_next'", body["error"])
+                self.assertIn(reason, body["error"])
+                with self.assertRaisesRegex(ValueError, reason):
+                    materialize_walk_state(SimpleNamespace(qml_state=None), self._doc(title), None)
+
+    def test_with_its_fallback_the_document_loads_and_is_stamped(self):
+        from askalot_qml.api.validation_blueprint import validation_answer
+
+        content = self._doc('You said {{q_brand.outcome or "nothing"}}.')
+        body, status = validation_answer(content, "doc.qml", content_origin="editor")
+        self.assertEqual(status, 200, body)
+        item = QMLState(QMLLoader().load_from_string(content)).get_item("q_next")
+        self.assertEqual(item["_text_expressions"][0]["expressions"][0]["fallback"], "nothing")
 
 
 @pytest.mark.integration

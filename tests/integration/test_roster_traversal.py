@@ -60,6 +60,10 @@ Architecture under test (all wired together by these tests):
   submit is refused (`roster_iteration_not_active`, the convenience save
   ignored) and a forward jump onto it is refused, while a forward jump inside
   the pass lands in the live iteration, so no `(roster item, None)` entry.
+- Displayed text naming the subject (#2858): a title reading the Roster's
+  `subjectFrom` item shows the iteration's label until the name is typed,
+  then the name, in every iteration; the stepper shows each visited entry
+  with its own iteration's name after the walk moved on.
 """
 
 import json
@@ -833,3 +837,91 @@ class TestDirectReanswerOfACompletedRoster(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+_QML_ROSTER_NAMED = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Household
+  blocks:
+    - id: hh
+      items:
+        - {id: q_size, kind: Question, title: "How many people?", input: {control: Slider, min: 1, max: 3}}
+    - id: people
+      kind: Roster
+      iterateOver: (1 << q_size.outcome) - 1
+      labels: {1: Person 1, 2: Person 2, 4: Person 3}
+      subjectFrom: q_name
+      items:
+        - {id: q_name, kind: Question, title: "Name of {{q_name.outcome}}?", input: {control: Textarea}}
+        - {id: q_age, kind: Question, title: "How old is {{q_name.outcome}}?", input: {control: Slider, min: 0, max: 120}}
+    - id: after
+      items:
+        - {id: q_end, kind: Comment, title: Thanks}
+"""
+
+
+class TestDisplayedTextNamesTheIterationsSubject(unittest.TestCase):
+    """F1 (#2858): inside a Roster with ``subjectFrom: q_name``, a title reading
+    ``{{q_name.outcome}}`` shows the iteration's label until the name is
+    typed, then the name; the stepper keeps each iteration's own name."""
+
+    def _present(self, walk, instrument=None):
+        step = flow_service.compute_present_current_item(
+            walk, instrument, source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, external_input_resolver=None
+        )
+        self.assertIs(step.outcome, FlowOutcome.ITEM)
+        return step.item
+
+    def _answer(self, walk, item_id, outcome):
+        step = flow_service.compute_evaluate_item(
+            walk, None, item_id=item_id, outcome=outcome, skip_postcondition=False,
+            source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, pick_token=None, external_input_resolver=None,
+        )
+        self.assertIs(step.outcome, FlowOutcome.ACCEPTED)
+
+    def _walk(self):
+        walk = NavigationWalk(None)
+        walk.mode = "direct"
+        return walk
+
+    def test_a_three_person_walk_names_each_iterations_subject(self):
+        walk = self._walk()
+        self.assertEqual(self._present(walk, _QML_ROSTER_NAMED)["id"], "q_size")
+        self._answer(walk, "q_size", 3)
+        titles = []
+        for name in ("Anna", "Ben"):
+            titles.append(self._present(walk)["title"])
+            self._answer(walk, "q_name", name)
+            titles.append(self._present(walk)["title"])
+            self._answer(walk, "q_age", 40)
+        titles.append(self._present(walk)["title"])
+
+        self.assertEqual(
+            titles,
+            ["Name of Person 1?", "How old is Anna?", "Name of Person 2?", "How old is Ben?", "Name of Person 3?"],
+        )
+
+    def test_the_stepper_shows_each_visited_question_with_its_own_iterations_name(self):
+        walk = self._walk()
+        self._present(walk, _QML_ROSTER_NAMED)
+        self._answer(walk, "q_size", 2)
+        for name in ("Anna", "Ben"):
+            for item_id, answer in (("q_name", name), ("q_age", 40)):
+                self._present(walk)
+                self._answer(walk, item_id, answer)
+        self.assertEqual(self._present(walk)["id"], "q_end")
+
+        titles = [(entry["id"], entry["title"]) for entry in flow_service.stepper_items(walk)]
+
+        self.assertEqual(
+            titles,
+            [
+                ("q_size", "How many people?"),
+                ("q_name", "Name of Anna?"),
+                ("q_age", "How old is Anna?"),
+                ("q_name", "Name of Ben?"),
+                ("q_age", "How old is Ben?"),
+                ("q_end", "Thanks"),
+            ],
+        )

@@ -31,6 +31,7 @@ from typing import Any
 
 from askalot_common.i18n import N_, Sentence
 
+from askalot_qml.core import display_text
 from askalot_qml.core.controls import stored_shape
 from askalot_qml.core.domain_validator import answer_refusal, outcome_in_domain
 from askalot_qml.core.python_runner import CodeExecutionError, CodeRefused, PythonRunner
@@ -185,6 +186,12 @@ _MASK_UNDECLARED_MESSAGE = N_(
     "label, so those iterations are not traversed."
 )
 _ITEM_MISSING_MESSAGE = N_("Item %(item)s not found in questionnaire state")
+# Names the field and the exception's class, never the value: an expression in
+# displayed text reads the respondent's answers (#2190).
+_DISPLAY_TEXT_MESSAGE = N_(
+    "An expression in the displayed text (%(field)s) failed with %(error_type)s, so "
+    "its fallback, or nothing, is shown in its place."
+)
 _PREFILL_DECLINED_MESSAGES = {
     "not_external": N_(
         "External prefill declined for %(item)s: item is not declared `external: true`."
@@ -954,6 +961,53 @@ class FlowProcessor:
             roster_block = self.state.get("roster_outcomes", {}).get(block_id, {})
             return ItemProxy(item, roster_outcomes_for_block=roster_block)
         return ItemProxy(item)
+
+    def display_context(
+        self, variables: dict[str, Any], roster_iteration: tuple[str, int] | None = None
+    ) -> dict[str, Any]:
+        """The context an expression in displayed text is evaluated in.
+
+        A condition's context (``_evaluation_context``) over the given
+        *variables* rather than the tail state's: the walk passes the state
+        before the item's own history entry, so a title reads what the item's
+        codeBlock runs on. Orphaned answers read as None, and a Roster item's
+        ``outcome`` is the live iteration's, as a condition sees them. With
+        *roster_iteration* ``(block_id, iter_key)`` that Roster's items read
+        the answers stored for that iteration instead, for a reader re-showing
+        an earlier iteration's entry (the stepper). Read-only towards the state.
+        """
+        context = copy.deepcopy(variables)
+        on_path = self._on_path()
+        for item in self.state.get_all_items():
+            if roster_iteration is not None and item.get("_roster_block_id") == roster_iteration[0]:
+                block_id, iter_key = roster_iteration
+                cells = self.state.get("roster_outcomes", {}).get(block_id, {})
+                cell = (cells.get(iter_key) or cells.get(str(iter_key)) or {}).get(item["id"])
+                stored = None
+                if cell is not None:
+                    proxy = ItemProxy(item)
+                    proxy.outcome = cell
+                    stored = proxy.to_outcome()
+                item = {**item, "outcome": stored}
+            context[item["id"]] = self._build_item_proxy(item, on_path)
+        return context
+
+    def record_display_text_fault(self, item_id: str, field: str, error: Exception) -> None:
+        """Record an expression in an item's displayed text that raised.
+
+        ``informational``: the item was shown with the expression's fallback
+        in its place, and no answer or path changed. Named by the field and the
+        exception's class only, never its text or the value (#2190).
+        """
+        _warning(
+            self.state,
+            item_id,
+            "display_text",
+            _DISPLAY_TEXT_MESSAGE,
+            severity="informational",
+            field=field,
+            error_type=_error_facts(error)[0],
+        )
 
     def _decorate_with_roster_progress(self, item: dict[str, Any]) -> dict[str, Any]:
         """
@@ -1888,8 +1942,12 @@ class FlowProcessor:
         # (declared on the item's enclosing block) evaluate BEFORE the item's
         # own postconditions — same effective semantics as the pre-R25 merge.
         if not skip_postcondition:
-            effective_post = self._effective_conditions(current_item, "postcondition")
-            for condition in effective_post:
+            block_id = current_item.get("blockId")
+            block = self.state.get_block(block_id) if block_id else None
+            owners = [(block, index) for index in range(len((block or {}).get("postcondition") or []))]
+            owners += [(current_item, index) for index in range(len(current_item.get("postcondition") or []))]
+            for owner, index in owners:
+                condition = owner["postcondition"][index]
                 if not self._evaluate_condition(
                     condition.get("predicate", ""),
                     lambda: new_context,
@@ -1897,9 +1955,14 @@ class FlowProcessor:
                     condition_type="postcondition",
                     unknown=base["unknown"],
                 ):
-                    # Return the hint message instead of just False
                     hint = condition.get("hint", "Postcondition failed")
-                    return {"success": False, "message": hint}
+                    return {
+                        "success": False,
+                        "message": hint,
+                        "display_message": self._refusal_message(
+                            current_item, owner, index, hint, new_context, timing_iter_key
+                        ),
+                    }
 
         # A prefill marker describes the value the item holds now, so an answer
         # that REPLACES the value drops it; the prefill seam sets it again after
@@ -2107,6 +2170,43 @@ class FlowProcessor:
             result["output"] = output_messages
 
         return result
+
+    def _refusal_message(
+        self,
+        item: dict[str, Any],
+        owner: dict[str, Any],
+        index: int,
+        hint: str,
+        context: dict[str, Any],
+        iter_key: Any,
+    ) -> str:
+        """The respondent's copy of a refusal message: postcondition ``index``
+        of ``owner`` (the item, or its block) filled in (``display_text.fill_hint``).
+
+        Evaluated in ``context``, the one the postcondition refused in, which
+        holds the refused answer, so "{{q_name.outcome}} would have started
+        before age 15" names the person whose answer was refused. Labels are
+        the walk state's (translated with the walk), and a Roster subject not
+        yet answered reads the iteration's own label. An expression that raised
+        is recorded like any in displayed text, naming the field, never the value.
+        """
+        if display_text.STAMP_KEY not in owner:
+            return hint
+
+        def evaluate(source: str) -> Any:
+            return self.python_runner.eval_value(source, **context)
+
+        message, faults = display_text.fill_hint(
+            owner,
+            index,
+            hint,
+            evaluate=evaluate,
+            labels_of=display_text.labels_from(self.state),
+            subject_label=lambda: display_text.seat_label(item, iter_key),
+        )
+        for fault in faults:
+            self.record_display_text_fault(item["id"], fault.field, fault.error)
+        return message
 
     @staticmethod
     def _warn_prefill_declined(

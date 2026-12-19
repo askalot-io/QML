@@ -71,6 +71,15 @@ msgstr ""
 "meg őket, mert egy visszalépés utáni módosítás kivette őket a jelenlegi "
 "útvonalból: %(items)s"
 
+#, python-format
+msgid ""
+"An expression in the displayed text (%(field)s) failed with "
+"%(error_type)s, so its fallback, or nothing, is shown in its place."
+msgstr ""
+"A megjelenített szövegben (%(field)s) nem sikerült kiértékelni az egyik "
+"kifejezést (%(error_type)s). A helyén a megadott helyettesítő szöveg "
+"jelenik meg. Ha nincs ilyen, a helye üresen marad."
+
 msgid "An item is asked before what its conditions read"
 msgstr "Egy kérdés előbb kerül sorra, mint azok a kérdések, amelyektől a feltételei függenek"
 
@@ -190,6 +199,9 @@ msgstr "A megjelenítési feltétel egy útvonalon kívüli választ olvas"
 
 msgid "Display condition reads an unanswered item"
 msgstr "A megjelenítési feltétel egy megválaszolatlan kérdést olvas"
+
+msgid "Displayed text could not be filled in"
+msgstr "Sikertelen behelyettesítés a kérdés szövegében"
 
 #, python-format
 msgid ""

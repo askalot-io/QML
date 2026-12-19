@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Questionnaire Markup Language",
-  "version": "2.9.3",
+  "version": "2.10.0",
   "type": "object",
   "required": [
     "qmlVersion",
@@ -185,7 +185,8 @@
           ]
         },
         "title": {
-          "type": "string"
+          "type": "string",
+          "description": "The item's text. From 2.10.0 it may carry expressions in double braces, `{{q_name.outcome}}`, filled in when the item is shown: an item's answer (with its own fallback, `{{q.outcome or \"that brand\"}}`, except a bare read of the enclosing Roster's subjectFrom item) or a variable. The same holds for QuestionGroup captions, MatrixQuestion row and column captions, a control's left and right captions and a postcondition's hint; option labels, precondition hints and block titles keep `{{` as text. A single brace is text."
         },
         "external": {
           "type": "boolean",
@@ -372,7 +373,7 @@
           ]
         },
         "hint": {
-          "description": "Message to be displayed if the condition is not met",
+          "description": "Message to be displayed if the condition is not met. On a postcondition it may carry `{{expression}}` (2.10.0, see Item.title); on a precondition it is text.",
           "type": "string"
         }
       }

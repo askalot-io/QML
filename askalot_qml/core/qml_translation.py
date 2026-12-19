@@ -35,6 +35,11 @@ separator. Precondition hints are not keys: nothing shows them to a respondent.
 A postcondition's ``invented`` marker is not text either, so it has no key and
 a translator never receives it; the check's hint is keyed like any other.
 
+A text may carry ``{{expression}}`` reads of answers and variables
+(``display_text``); a translation keeps each of them verbatim, in any order, and
+never inside an HTML tag or attribute (``expression_changed``). The check lives
+in ``validate_translation``, which every save path calls.
+
 Two key families behave differently:
 
 - **Coded** (``labels``): keyed by the option's code, which is stable across
@@ -79,12 +84,15 @@ from __future__ import annotations
 import copy
 import logging
 import re
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Any
 
 import yaml
+
+from askalot_qml.core import display_text
 
 QUESTIONNAIRE_SCOPE = "questionnaire"
 
@@ -108,6 +116,7 @@ class RefusalKind(StrEnum):
     INDEX_OUT_OF_RANGE = "index_out_of_range"
     LIST_LENGTH_MISMATCH = "list_length_mismatch"
     NON_STRING_VALUE = "non_string_value"
+    EXPRESSION_CHANGED = "expression_changed"
 
 
 @dataclass(frozen=True)
@@ -294,6 +303,83 @@ def _unknown_key_refusal(doc: _Document, key: str) -> TranslationRefusal:
     )
 
 
+#: The item fields that carry ``{{…}}`` (``display_text.text_fields``); every
+#: other text (labels, on/off, placeholder, block and questionnaire titles,
+#: precondition hints) keeps braces as plain text.
+_EXPRESSION_ITEM_FIELDS = frozenset({"title", "questions", "rows", "columns", "left", "right"})
+
+
+def _carries_expressions(key: str) -> bool:
+    """Whether the text under ``key`` is one the loader reads ``{{…}}`` in:
+    an item's title, captions and left/right, and any postcondition hint."""
+    parts = key.split("/")
+    if len(parts) >= 3 and parts[1] == "postcondition" and parts[-1] == "hint":
+        return True
+    return parts[0].startswith("item:") and len(parts) >= 2 and parts[1] in _EXPRESSION_ITEM_FIELDS
+
+
+def _expression_texts(text: str) -> list[str]:
+    """The whitespace-normalised source of each ``{{…}}`` in ``text``."""
+    return [" ".join(expression.source.split()) for expression in display_text.scan(text)]
+
+
+def _expression_refusals(key: str, source: str, translated: str) -> list[TranslationRefusal]:
+    """Refusals of one translated text that does not keep the source's expressions.
+
+    The multiset of expressions must equal the source's, so a translator may move
+    an expression but not drop, add or edit one. In a field the renderers insert
+    as HTML (``display_text`` says which) an expression must stand in a text
+    node, never inside a tag or an attribute.
+    """
+    if display_text.OPEN not in source and display_text.OPEN not in translated:
+        return []
+    try:
+        found = display_text.scan(translated)
+    except display_text.DisplayTextError as error:
+        return [
+            TranslationRefusal(
+                RefusalKind.EXPRESSION_CHANGED,
+                key,
+                f"The translation of {key!r} breaks an expression: {error.reason}. "
+                "Keep every {{…}} of the source text verbatim.",
+            )
+        ]
+    wanted = Counter(_expression_texts(source))
+    got = Counter(" ".join(e.source.split()) for e in found)
+    if got != wanted:
+        missing = sorted((wanted - got).elements())
+        extra = sorted((got - wanted).elements())
+        detail = "; ".join(
+            part
+            for part in (
+                f"missing {', '.join('{{' + m + '}}' for m in missing)}" if missing else "",
+                f"unexpected {', '.join('{{' + x + '}}' for x in extra)}" if extra else "",
+            )
+            if part
+        )
+        return [
+            TranslationRefusal(
+                RefusalKind.EXPRESSION_CHANGED,
+                key,
+                f"The translation of {key!r} does not keep the source's expressions ({detail}). "
+                "Keep every {{…}} verbatim; it may move but not change.",
+            )
+        ]
+    field = key.split("/")[1] if key.count("/") >= 1 else ""
+    if field in display_text.HTML_FIELDS:
+        for index in range(len(found)):
+            if display_text.inside_a_tag(translated, found, index):
+                return [
+                    TranslationRefusal(
+                        RefusalKind.EXPRESSION_CHANGED,
+                        key,
+                        f"The translation of {key!r} puts {{{{{found[index].source}}}}} inside an HTML "
+                        "tag or attribute; an expression stands in the text around the tags.",
+                    )
+                ]
+    return []
+
+
 def validate_translation(qml: dict[str, Any], texts: dict[str, Any]) -> list[TranslationRefusal]:
     """Every reason ``texts`` cannot be a translation of ``qml``; empty when it can.
 
@@ -320,6 +406,11 @@ def validate_translation(qml: dict[str, Any], texts: dict[str, Any]) -> list[Tra
                     f"The translation of {key!r} is a {type(value).__name__}, not text.",
                 )
             )
+
+    for key, value in texts.items():
+        slot = doc.slots.get(key)
+        if slot is not None and isinstance(value, str) and _carries_expressions(key):
+            refusals.extend(_expression_refusals(key, slot.value, value))
 
     for group in sorted(foreign_code_groups):
         name = _scope_name(group.rsplit("/", 1)[0])

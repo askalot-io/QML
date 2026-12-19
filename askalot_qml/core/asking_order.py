@@ -26,6 +26,10 @@ The graph (``asking_order``) follows the edges a condition needs:
   wherever the binder sits in the file, and through each binding for what its
   value, the ``if`` tests enclosing it and its store indices read (codeInit's
   bindings add those reads but no item);
+- an expression in displayed text (an item's title, captions and hint, and
+  its or its block's postcondition hints) that reads an answer or a variable
+  waits like a condition, since the text is filled in when the item is
+  presented; a fixed attribute (``q.max``) is no read;
 - an item whose codeBlock stores into an answer waits for the items the
   stored value reads;
 - an item never waits for itself: its conditions see the value before its own
@@ -345,11 +349,12 @@ class _Walker:
         # A block's conditions are read once per member: parse each text once.
         self._condition_reads: dict[str, frozenset[str]] = {}
 
-    def reads(self, node: ast.AST | None) -> set[str]:
+    def reads(self, node: ast.AST | None, *, only: set[int] | None = None) -> set[str]:
         """What ``node`` reads: the items whose answer it names (``X``,
         ``X.outcome``, a Roster's ``X.outcomes``) and a ``var:`` node for each
         variable it names. An item named for anything else (``X.max``) reads
-        its fixed configuration, which no answer sets."""
+        its fixed configuration, which no answer sets. ``only`` limits it to
+        the name nodes with those ids (a displayed text's code reads)."""
         found: set[str] = set()
         if node is None:
             return found
@@ -361,7 +366,7 @@ class _Walker:
             and isinstance(child.value, ast.Name)
         }
         for child in ast.walk(node):
-            if isinstance(child, ast.Name):
+            if isinstance(child, ast.Name) and (only is None or id(child) in only):
                 if child.id in self.known_items and id(child) not in fixed:
                     found.add(child.id)
                 if child.id in self.variables:
@@ -374,6 +379,16 @@ class _Walker:
             tree = _parse(predicate, "eval")
             reads = self._condition_reads[predicate] = frozenset(self.reads(tree) if tree is not None else ())
         self.graph[item].update(reads - {item})
+
+    def text(self, item: str, expression: str) -> None:
+        """``item``'s displayed text reads ``expression``: what it reads as
+        code reads it (``code_read_names``), so a comprehension's own
+        variable is no read of an item that shares its name."""
+        tree = _parse(expression, "eval")
+        if tree is None:
+            return
+        read_ids = {id(name) for name in code_read_names(tree)}
+        self.graph[item].update(self.reads(tree, only=read_ids) - {item})
 
     def bind(self, variable: str, context: str, reads: set[str]) -> None:
         """``context`` may bind ``variable`` to a value reading ``reads``."""
@@ -580,6 +595,10 @@ def census(state: Any) -> Census:
                         walker.condition(item_id, str(condition["predicate"]))
         if item.get("_roster_iterate_over"):
             walker.condition(item_id, str(item["_roster_iterate_over"]))
+        for owner in (block, item):
+            for entry in (owner or {}).get("_text_expressions") or []:
+                for expression in entry["expressions"]:
+                    walker.text(item_id, str(expression["expression"]))
     code_reads: dict[str, frozenset[str]] = {}
     augmented: set[str] = set()
     binds: dict[str, frozenset[str]] = {}

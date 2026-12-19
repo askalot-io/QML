@@ -74,6 +74,15 @@ msgstr ""
 "Eine Antwortprüfung liest Antworten als nie gegeben, weil eine Änderung "
 "früherer Antworten sie aus dem aktuellen Pfad genommen hat: %(items)s"
 
+#, python-format
+msgid ""
+"An expression in the displayed text (%(field)s) failed with "
+"%(error_type)s, so its fallback, or nothing, is shown in its place."
+msgstr ""
+"Ein Ausdruck im angezeigten Text (%(field)s) konnte nicht ausgewertet "
+"werden (%(error_type)s). An seiner Stelle wird der hinterlegte Ersatztext "
+"angezeigt. Ist keiner hinterlegt, bleibt die Stelle leer."
+
 msgid "An item is asked before what its conditions read"
 msgstr "Ein Item wird vor den Items abgefragt, von denen seine Bedingungen abhängen"
 
@@ -193,6 +202,9 @@ msgstr "Anzeigebedingung liest eine Antwort außerhalb des Pfads"
 
 msgid "Display condition reads an unanswered item"
 msgstr "Anzeigebedingung liest ein unbeantwortetes Item"
+
+msgid "Displayed text could not be filled in"
+msgstr "Fehler bei der Ersetzung von Platzhaltern im angezeigten Text"
 
 #, python-format
 msgid ""

@@ -74,6 +74,15 @@ msgstr ""
 "Una comprobación de respuesta lee respuestas como no dadas, porque una "
 "modificación hacia atrás las dejó fuera de la ruta actual: %(items)s"
 
+#, python-format
+msgid ""
+"An expression in the displayed text (%(field)s) failed with "
+"%(error_type)s, so its fallback, or nothing, is shown in its place."
+msgstr ""
+"No se pudo evaluar una expresión del texto mostrado (%(field)s) "
+"(%(error_type)s). En su lugar se muestra el texto alternativo definido "
+"o, si no se ha definido ninguno, no se muestra nada."
+
 msgid "An item is asked before what its conditions read"
 msgstr "Elemento planteado antes de aquellos de los que dependen sus condiciones"
 
@@ -193,6 +202,9 @@ msgstr "Condición de visualización que lee una respuesta fuera de la ruta"
 
 msgid "Display condition reads an unanswered item"
 msgstr "Condición de visualización que lee un elemento sin responder"
+
+msgid "Displayed text could not be filled in"
+msgstr "Texto mostrado que no se pudo completar"
 
 #, python-format
 msgid ""

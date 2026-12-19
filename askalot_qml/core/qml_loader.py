@@ -7,15 +7,19 @@ import keyword
 import logging
 import re
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import yaml
 from jsonschema.validators import validator_for
 
+from askalot_qml.core import display_text
+from askalot_qml.core.asking_order import _may_bind
 from askalot_qml.core.domain_validator import default_refusal
 from askalot_qml.core.python_runner import (
     WHOLE_NUMBER_FIX,
+    PythonRunner,
     fractional_construct,
     impure_construct,
     sandbox_names,
@@ -163,6 +167,22 @@ def _root_shape(value: Any) -> str:
     if isinstance(value, str):
         return "a line of text"
     return f"a {type(value).__name__}"
+
+
+@dataclass(frozen=True)
+class _DisplayText:
+    """One field holding ``{{…}}`` expressions, as the loader found it:
+    its owner (item or block mapping), where it is for a message, its path
+    inside the owner, its text, whether renderers insert it as HTML, the
+    ``subjectFrom`` of the Roster it sits in, and its scanned expressions."""
+
+    owner: dict[str, Any]
+    where: str
+    path: tuple[Any, ...]
+    text: str
+    html: bool
+    subject_from: str | None
+    expressions: list[display_text.Expression]
 
 
 class QMLLoader:
@@ -338,7 +358,10 @@ class QMLLoader:
            not injected during validation)
         5. loader-level kind validation (legacy-kind rejection) + reserved
            item-id rejection (``__init__`` / ``codeInit`` collide with Z3
-           static-builder sentinels) + whole-number arithmetic (#1813)
+           static-builder sentinels) + every ``{{expression}}`` in displayed
+           text scanned (``core/display_text.py``) + whole-number arithmetic
+           (#1813), applied to those expressions too + each expression judged
+           and its owner stamped
         6. Roster/Checkbox power-of-2 label keys + Group ``count`` positivity +
            iterateOver self-cycle, then every declared rating scale checked
            against its item's labels and lowered into ``input.options``, then
@@ -379,7 +402,9 @@ class QMLLoader:
         # 5-7. Loader-level validation that JSON Schema can't express cleanly.
         self._validate_block_kinds(self.parsed_yaml["questionnaire"])
         self._validate_reserved_item_ids(self.parsed_yaml["questionnaire"])
-        self._validate_whole_number_arithmetic(self.parsed_yaml["questionnaire"])
+        texts = self._scan_display_text(self.parsed_yaml["questionnaire"])
+        self._validate_whole_number_arithmetic(self.parsed_yaml["questionnaire"], texts)
+        self._validate_display_text(self.parsed_yaml["questionnaire"], texts)
         self._validate_roster_and_checkbox_constraints(self.parsed_yaml["questionnaire"])
         self._lower_declared_scales(self.parsed_yaml["questionnaire"])
         self._validate_defaults_in_domain(self.parsed_yaml["questionnaire"])
@@ -718,7 +743,88 @@ class QMLLoader:
                         f"such as 'len' or 'math'."
                     )
 
-    def _validate_whole_number_arithmetic(self, questionnaire: dict[str, Any]) -> None:
+    def _scan_display_text(self, questionnaire: dict[str, Any]) -> list[_DisplayText]:
+        """Every field of every item and block that carries a ``{{…}}``
+        expression, scanned (``display_text.scan``).
+
+        Raises:
+            ValueError: an unclosed ``{{``, or one whose text is not one
+                expression, naming the owner and the field.
+        """
+        found: list[_DisplayText] = []
+        for block in questionnaire.get("blocks", []):
+            subject = block.get("subjectFrom") if block.get("kind") == "Roster" else None
+            owners = [(block, f"block '{block.get('id')}'", True)]
+            owners += [(item, f"'{item.get('id')}'", False) for item in block.get("items", [])]
+            for owner, name, is_block in owners:
+                for path, text, html in display_text.text_fields(owner, block=is_block):
+                    if display_text.OPEN not in text:
+                        continue
+                    where = f"the {display_text.field_name(path)} of {name}"
+                    try:
+                        expressions = display_text.scan(text)
+                    except display_text.DisplayTextError as e:
+                        raise ValueError(f"Displayed text: in {where}, {e.reason}.") from None
+                    if expressions:
+                        found.append(_DisplayText(owner, where, path, text, html, subject, expressions))
+        return found
+
+    def _validate_display_text(self, questionnaire: dict[str, Any], texts: list[_DisplayText]) -> None:
+        """Judge every expression in displayed text and stamp its owner
+        (``display_text`` holds the rules and the stamp's shape).
+
+        In this order, per expression: the sandbox's refusal
+        (``PythonRunner.validate_expr``), an expression inside an HTML tag of
+        a field rendered as HTML, then ``display_text.judge``: a name the
+        questionnaire does not have, an item or a whole answer shown, an
+        answer read with no fallback. The names an expression may read are
+        the item ids, every name codeInit or a codeBlock may bind (the census
+        of ``asking_order``) and the sandbox's own.
+
+        Raises:
+            ValueError: naming the item or block, the field and the fault.
+        """
+        if not texts:
+            return
+        items: dict[str, tuple[str | None, str | None]] = {}
+        code = [questionnaire.get("codeInit")]
+        for block in questionnaire.get("blocks", []):
+            code.append(block.get("codeBlock"))
+            for item in block.get("items", []):
+                spec = item.get("input") if isinstance(item.get("input"), dict) else {}
+                items[item.get("id")] = (item.get("kind"), spec.get("control"))
+                code.append(item.get("codeBlock"))
+        variables: set[str] = set()
+        for source in code:
+            if not source:
+                continue
+            try:
+                variables |= _may_bind(ast.parse(str(source), mode="exec"))
+            except SyntaxError:
+                continue
+        known = display_text.Questionnaire(items=items, other_names=frozenset(variables) | sandbox_names())
+        runner = PythonRunner()
+        stamps: dict[int, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
+        for text in texts:
+            entries = []
+            for index, expression in enumerate(text.expressions):
+                refusal = runner.validate_expr(expression.source)
+                if refusal:
+                    raise ValueError(f"Displayed text: the expression in {text.where} is refused by the sandbox: {refusal}.")
+                if text.html and display_text.inside_a_tag(text.text, text.expressions, index):
+                    raise ValueError(
+                        f"Displayed text: in {text.where}, an expression stands inside an HTML tag; "
+                        "an expression may stand only in the text between tags."
+                    )
+                try:
+                    entries.append(display_text.judge(expression, known, subject_from=text.subject_from))
+                except display_text.DisplayTextError as e:
+                    raise ValueError(f"Displayed text: the expression in {text.where} is refused: {e.reason}.") from None
+            stamps.setdefault(id(text.owner), (text.owner, []))[1].append({"field": list(text.path), "expressions": entries})
+        for owner, fields in stamps.values():
+            owner[display_text.STAMP_KEY] = fields
+
+    def _validate_whole_number_arithmetic(self, questionnaire: dict[str, Any], texts: list[_DisplayText]) -> None:
         """Refuse author code that can produce a fraction (#1813), and a
         condition or ``iterateOver`` that can change an answer (#2779,
         ``impure_construct``).
@@ -728,8 +834,10 @@ class QMLLoader:
         every value as an Int, so a ``/`` would run a computation the
         verification cannot represent. Checked here for every code unit:
         codeInit, each codeBlock, each block's and item's pre/postconditions,
-        and a Roster's ``iterateOver``. A unit that does not parse is left to
-        the layers that report syntax.
+        a Roster's ``iterateOver``, and every expression in displayed text
+        (``texts``, pure as a condition is). A unit that does not parse is
+        left to the layers that report syntax; a displayed-text expression
+        always parses, since the scan refuses one that does not.
 
         Raises:
             ValueError: naming the construct, where it is, and the fix.
@@ -753,6 +861,8 @@ class QMLLoader:
                         predicate = condition.get("predicate") if isinstance(condition, dict) else None
                         if isinstance(predicate, str):
                             units.append((f"a {kind} of {owner}", predicate, "eval", True))
+        for text in texts:
+            units += [(f"the expression in {text.where}", e.source, "eval", True) for e in text.expressions]
         for where, code, mode, pure in units:
             try:
                 tree = ast.parse(str(code), mode=mode)

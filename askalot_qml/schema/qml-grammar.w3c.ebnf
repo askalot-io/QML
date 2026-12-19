@@ -1,6 +1,6 @@
 /* QML (Questionnaire Markup Language) — W3C-EBNF for railroad-diagram tools
    (e.g. https://www.bottlecaps.de/rr/ui). Derived from qml-schema.json,
-   schema version 2.0.0. Start symbol: QMLDocument.
+   schema version 2.10.0. Start symbol: QMLDocument.
    How to read this, the visualize/validate tools, the schema-vs-grammar
    gaps, and the value constraints are documented in README.md (this folder). */
 
@@ -41,15 +41,15 @@ QuestionItem       ::= "id" ItemId "kind" "Question" ItemMeta
                        "input" Input
 
 QuestionGroupItem  ::= "id" ItemId "kind" "QuestionGroup" ItemMeta
-                       "questions" String*
+                       "questions" DisplayText*
                        "input" Input
 
 MatrixQuestionItem ::= "id" ItemId "kind" "MatrixQuestion" ItemMeta
-                       "rows" String*
-                       "columns" String*
+                       "rows" DisplayText*
+                       "columns" DisplayText*
                        "input" Input
 
-ItemMeta           ::= ( "title" String )?
+ItemMeta           ::= ( "title" DisplayText )?
                        ( "scale" Scale )?
                        ( "precondition" Condition* )?
                        ( "postcondition" Postcondition* )?
@@ -63,8 +63,8 @@ Input         ::= SwitchInput | RadioInput | DropdownInput | CheckboxInput
 SwitchInput   ::= "control" "Switch"
                   ( "off" String )?
                   ( "on" String )?
-                  ( "left" String )?
-                  ( "right" String )?
+                  ( "left" DisplayText )?
+                  ( "right" DisplayText )?
                   ( "default" SwitchDefault )?
 
 RadioInput    ::= "control" "Radio"
@@ -77,15 +77,15 @@ CheckboxInput ::= "control" "Checkbox"
 
 DropdownInput ::= "control" "Dropdown"
                   "labels" Labels
-                  ( "left" String )?
-                  ( "right" String )?
+                  ( "left" DisplayText )?
+                  ( "right" DisplayText )?
                   ( "default" Integer )?
 
 EditboxInput  ::= "control" "Editbox"
                   "min" Integer
                   "max" Integer
-                  ( "left" String )?
-                  ( "right" String )?
+                  ( "left" DisplayText )?
+                  ( "right" DisplayText )?
                   ( "default" Integer )?
 
 TextareaInput ::= "control" "Textarea"
@@ -102,8 +102,8 @@ RangeInput    ::= "control" "Range" SliderBody
 SliderBody    ::= "min" Integer
                   "max" Integer
                   ( "step" Integer )?
-                  ( "left" String )?
-                  ( "right" String )?
+                  ( "left" DisplayText )?
+                  ( "right" DisplayText )?
                   ( "labels" Labels )?
 
 /* low <= high, both inside min..max */
@@ -118,10 +118,26 @@ Condition     ::= "predicate" ( String | Boolean | Number )
 
 /* invented (2.7.0): author metadata, a check derived rather than stated by
    the source; never shown, never translated, ignored by every evaluation. */
-Postcondition ::= Condition
+Postcondition ::= "predicate" ( String | Boolean | Number )
+                  ( "hint" DisplayText )?
                   ( "invented" Boolean )?
 
 Labels        ::= ( IntegerKey String )*
+
+/* DisplayText (2.10.0): text that may carry expressions, filled in when the
+   item is shown. "{{" opens one; it closes at the first "}}" after which the
+   text between parses as one Python expression (PythonExpr, judged as a
+   condition is). An unclosed "{{" is refused; a single brace is text. An
+   expression reads item answers and variables; every answer read carries its
+   own fallback, "{{q.outcome or 'that brand'}}", except a bare read of the
+   enclosing Roster's subjectFrom item; a whole QuestionGroup, Matrix or
+   Range answer is never shown, only a cell or an end; in a title, a
+   QuestionGroup caption or a hint it stands outside any HTML tag (enforced
+   by the loader). A bare read of a Radio, Dropdown or Checkbox Question
+   shows the answer's label. Option labels (Labels), precondition hints and
+   block titles are String: "{{" there is text. */
+DisplayText   ::= ( TextChar | "{{" PythonExpr "}}" )*
+TextChar      ::= String
 
 /* scale (2.9.0): the structure of a declared rating scale, on a Question,
    QuestionGroup or MatrixQuestion whose control is Radio or Dropdown. The

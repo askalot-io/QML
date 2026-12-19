@@ -33,6 +33,7 @@ WARNING_TYPE_LABELS: dict[str, str] = {
     "precondition_orphaned_answer": N_("Display condition reads an answer that is off the path"),
     "postcondition_orphaned_answer": N_("Answer check reads an answer that is off the path"),
     "item_missing": N_("Item not found"),
+    "display_text": N_("Displayed text could not be filled in"),
     "roster_iterate_over": N_("Repeated-question list could not be read"),
     "roster_mask_undeclared": N_("Repeated-question list names undeclared options"),
     "external_prefill_not_external": N_("Supplied value ignored: the item takes no outside value"),
@@ -1291,7 +1292,9 @@ class QMLState(dict):
                 '<kind>_orphaned_answer' forms (a condition that read an answer
                 a backward edit took off the path as None),
                 'codeblock', 'roster_iterate_over', 'roster_mask_undeclared',
-                'item_missing', or an 'external_prefill_<gate>' decline.
+                'item_missing', 'display_text' (an expression in an item's
+                displayed text that raised), or an 'external_prefill_<gate>'
+                decline.
             message: The description as a ``Sentence`` (#2191): its English
                 text is stored as ``message`` (what agents, logs and rollups
                 read) and its msgid and variables as ``message_msgid`` /

@@ -44,8 +44,9 @@ timing opens at presentation and closes in ``process_item``; a step that moves
 the answerer off an unanswered item closes its event uncommitted; the
 ``skip_postcondition`` back path saves an answer without validating it; and
 answering an earlier item rewinds the walk (B256), which ``process_item`` does
-for every driver. Items handed back to callers are shallow copies, so the
-per-response decoration (navigation progress, roster banner fields) never
+for every driver. Every item handed back goes through ``presented_item``, the
+one presentation exit: a copy, so the per-response decoration (navigation
+progress, roster banner fields, the ``{{expression}}`` text filled in) never
 lands in the stored state.
 
 A survey's language is chosen before its first answer (``choose_language``).
@@ -90,6 +91,7 @@ from askalot_common.repository.mixins.survey import (
     language_pick_token,
 )
 
+from askalot_qml.core import display_text
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.core.qml_source import load_fielded_qml_content, load_qml_content
@@ -197,7 +199,7 @@ class FlowOutcome(StrEnum):
     COMPLETED = "completed"  # The walk was already completed (``item``: its last item, if any)
     AT_END = "at_end"  # Nothing left to present, walk not completed (reading only)
     ACCEPTED = "accepted"  # The answer was recorded
-    REJECTED = "rejected"  # The answer was refused (``message`` holds the hint)
+    REJECTED = "rejected"  # The answer was refused (``message`` holds the hint, filled in)
     PICK_CHANGED = "pick_changed"  # The answer was shown under an earlier language pick
     NO_PREVIOUS = "no_previous"  # Backward navigation from the first item
     ITEM_NOT_FOUND = "item_not_found"  # The navigation target is not in the instrument
@@ -221,7 +223,12 @@ class FlowStep:
     item: dict[str, Any] | None = None
     #: The walk's status was ``completed`` when the step began.
     was_completed: bool = False
+    #: What the answerer is shown: a refusal's hint with its ``{{…}}`` filled
+    #: in from the refused answer. Never logged.
     message: str | None = None
+    #: A refusal's hint as the author wrote it, for a reader that logs or
+    #: raises it (Portor's operator walk): it carries no answer.
+    written_message: str | None = None
     #: Print output of the answered item's codeBlock, when it produced any.
     output: list[str] | None = None
     #: Whether a reachable unvisited item remains — set after persist, see
@@ -551,7 +558,8 @@ def _with_navigation_progress(walk, item: dict[str, Any]) -> dict[str, Any]:
 def _with_roster_banner(walk, item: dict[str, Any]) -> dict[str, Any]:
     """Surface a Roster item's iteration so the UI can label it ("2 of 4 · Lunch").
 
-    Item titles render verbatim — no template substitution.
+    The banner is the iteration's label; an expression in the item's own text
+    is filled in by ``presented_item``.
     """
     roster_block_id = item.get("_roster_block_id")
     if not roster_block_id:
@@ -576,13 +584,152 @@ def _with_roster_banner(walk, item: dict[str, Any]) -> dict[str, Any]:
     return item
 
 
-def presented_item(walk, item: dict[str, Any]) -> dict[str, Any]:
-    """A stored item as every step returns one: a copy with position and Roster banner.
+def presented_item(
+    walk, item: dict[str, Any], processor: FlowProcessor | None = None
+) -> dict[str, Any]:
+    """A stored item as every step returns one: a copy with position, Roster
+    banner and its displayed text filled in.
 
-    For a driver that re-shows an item outside a step (the respondent lane
-    after a postcondition rejection), so it carries what a step's item does.
+    The one exit every step and every driver presents an item through, so an
+    expression in its text (``{{q_name.outcome}}``) is filled in on every lane
+    alike (``_fill_display_text``). A driver that re-shows an item outside a
+    step (the respondent lane after a postcondition rejection) calls it too.
+    ``processor`` is the step's own, when it has one.
     """
-    return _with_roster_banner(walk, _with_navigation_progress(walk, dict(item)))
+    shown = _with_roster_banner(walk, _with_navigation_progress(walk, dict(item)))
+    if display_text.STAMP_KEY in shown:
+        _fill_display_text(walk, shown, processor or processor_for(walk.qml_state))
+    return shown
+
+
+def _fill_display_text(
+    walk,
+    shown: dict[str, Any],
+    processor: FlowProcessor,
+    *,
+    record: bool = True,
+    escape: bool = True,
+    history_index: int | None = None,
+    history_iter_key: Any = None,
+) -> None:
+    """Fill in the expressions of a presented item's copy (``display_text.fill``).
+
+    Evaluated in the context a condition sees (``FlowProcessor.display_context``):
+    the variables of the state before the item's own history entry in its
+    iteration, as ``process_item`` runs it on, and the tail state when it has
+    none, so a title reads the same value on its forward presentation and
+    after Back however a later codeBlock rebinds it. Labels are the walk
+    state's, so a translated walk shows translated labels.
+
+    Presenting reads the live Roster iteration and records an expression
+    that raised as a ``display_text`` warning, written with the step when the
+    step persists (a read-only step's warning is recorded by the next
+    presenting step, which fills the same text). A re-showing reader
+    (``record=False``: the stepper, the respondent lane's progress) records
+    nothing, since presenting the item already did; ``escape=False`` leaves
+    every value raw for a reader that inserts even the title as text.
+    ``history_index`` (with that entry's ``history_iter_key``) re-shows an
+    earlier history entry, whose state and Roster iteration's stored answers
+    are read.
+    """
+    state = walk.qml_state
+    item_id = shown["id"]
+    block_id = shown.get("_roster_block_id")
+    roster_iteration = None
+    if history_index is None:
+        iter_key = state.current_iter_key(item_id)
+        entry_idx = state.entry_index(item_id, iter_key)
+    else:
+        entry_idx = history_index
+        iter_key = history_iter_key
+        if block_id and iter_key is not None:
+            roster_iteration = (block_id, iter_key)
+    base = state.state_before(entry_idx) if entry_idx is not None else state.tail_state()
+    context = processor.display_context(base["vars"], roster_iteration)
+
+    def evaluate(source: str) -> Any:
+        return processor.python_runner.eval_value(source, **context)
+
+    faults = display_text.fill(
+        shown,
+        evaluate=evaluate,
+        labels_of=display_text.labels_from(state),
+        subject_label=lambda: display_text.seat_label(shown, iter_key),
+        escape=escape,
+    )
+    if record:
+        for fault in faults:
+            processor.record_display_text_fault(item_id, fault.field, fault.error)
+
+
+def history_titles(
+    walk, *, escape: bool = False, processor: FlowProcessor | None = None
+) -> list[dict[str, Any]]:
+    """Each history entry's item with its title filled in against that entry.
+
+    One ``{"id", "iterationKey", "item", "title"}`` per entry whose item the
+    state holds, in walk order: ``iterationKey`` is the entry's Roster
+    iteration (``None`` outside a Roster) and the title is filled against the
+    entry's own state and iteration, so "How old is Ben?" stays Ben's after
+    the walk moved on to the next person. Nothing is recorded: presenting the
+    item already did. Values are raw for a reader that shows the title as
+    text (the stepper sidebar); ``escape=True`` escapes them as a presented
+    title is, for a reader that treats the title as HTML.
+    """
+    state = walk.qml_state
+    entries = []
+    for index, (item_id, iter_key) in enumerate(state.get_history_with_iter()):
+        item = state.get_item(item_id)
+        if not item:
+            continue
+        title = item.get("title", item_id)
+        if display_text.STAMP_KEY in item:
+            processor = processor or processor_for(state)
+            shown = dict(item)
+            _fill_display_text(
+                walk,
+                shown,
+                processor,
+                record=False,
+                escape=escape,
+                history_index=index,
+                history_iter_key=iter_key,
+            )
+            title = shown.get("title", item_id)
+        entries.append({"id": item_id, "iterationKey": iter_key, "item": item, "title": title})
+    return entries
+
+
+def stepper_items(walk) -> list[dict[str, Any]]:
+    """The stepper sidebar's entries: each history entry (``history_titles``),
+    then the current item when it is not on history yet."""
+    state = walk.qml_state
+    processor = processor_for(state)
+    current_item_id = walk.current_item_id
+    entries = [
+        {
+            "id": entry["id"],
+            "title": entry["title"],
+            "status": "current" if entry["id"] == current_item_id else "visited",
+            "navigable": True,
+        }
+        for entry in history_titles(walk, processor=processor)
+    ]
+    if current_item_id and current_item_id not in state.get_history():
+        item = state.get_item(current_item_id)
+        if item:
+            shown = dict(item)
+            if display_text.STAMP_KEY in item:
+                _fill_display_text(walk, shown, processor, record=False, escape=False)
+            entries.append(
+                {
+                    "id": current_item_id,
+                    "title": shown.get("title", current_item_id),
+                    "status": "current",
+                    "navigable": True,
+                }
+            )
+    return entries
 
 
 def _initialize_if_needed(
@@ -648,7 +795,7 @@ def _current_item(
         history = walk.qml_state.get_history()
         if history:
             stored = walk.qml_state.get_item(history[-1])
-            last_item = dict(stored) if stored else None
+            last_item = presented_item(walk, stored, processor) if stored else None
         return FlowStep(
             FlowOutcome.COMPLETED,
             item=last_item,
@@ -666,10 +813,9 @@ def _current_item(
         # be a second place for that rule to live.
         _open_presentation(walk, item.get("id"), source, channel)
 
-    shown = _with_roster_banner(walk, _with_navigation_progress(walk, dict(item)))
     return FlowStep(
         FlowOutcome.ITEM,
-        item=shown,
+        item=presented_item(walk, item, processor),
         was_completed=was_completed,
         persist=presentation is not None or initialized,
         audit_actions=audit_actions,
@@ -875,6 +1021,7 @@ def compute_evaluate_item(
         return FlowStep(
             FlowOutcome.REJECTED,
             message=_NOT_PRESENTED_MESSAGE,
+            written_message=_NOT_PRESENTED_MESSAGE,
             persist=initialized,
             audit_actions=audit_actions,
             processor=processor,
@@ -889,9 +1036,11 @@ def compute_evaluate_item(
         skip_postcondition=skip_postcondition,
     )
     if not result.get("success", False):
+        written = result.get("message", "Failed to process item")
         return FlowStep(
             FlowOutcome.REJECTED,
-            message=result.get("message", "Failed to process item"),
+            message=result["display_message"] if "display_message" in result else written,
+            written_message=written,
             persist=initialized,
             audit_actions=audit_actions,
             processor=processor,
@@ -959,7 +1108,7 @@ def compute_previous_item(
 
     return FlowStep(
         FlowOutcome.ITEM,
-        item=_with_roster_banner(walk, _with_navigation_progress(walk, dict(item))),
+        item=presented_item(walk, item, processor),
         persist=True,
         audit_actions=audit_actions,
     )
@@ -994,7 +1143,7 @@ def compute_reenter_last_item(
     _open_presentation(walk, item.get("id"), source, channel)
     return FlowStep(
         FlowOutcome.ITEM,
-        item=_with_roster_banner(walk, _with_navigation_progress(walk, dict(item))),
+        item=presented_item(walk, item, processor),
         persist=True,
         audit_actions=audit_actions,
     )
@@ -1113,7 +1262,7 @@ def compute_navigate_to_item(
 
     return FlowStep(
         FlowOutcome.ITEM,
-        item=_with_roster_banner(walk, _with_navigation_progress(walk, dict(target_item))),
+        item=presented_item(walk, target_item, processor),
         persist=True,
         audit_actions=audit_actions,
     )
@@ -1193,7 +1342,7 @@ def compute_resume(
 
     return FlowStep(
         FlowOutcome.RESUMED,
-        item=dict(item) if item else None,
+        item=presented_item(walk, item, processor) if item else None,
         was_completed=True,
         persist=True,
         audit_actions=[*audit_actions, "resumed"],

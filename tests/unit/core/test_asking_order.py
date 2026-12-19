@@ -70,6 +70,11 @@ Tests ``askalot_qml.core.asking_order`` (the census, its graph and its order):
   it are reads of the item; a loop target spelling an item id, a store at
   ``d[k]`` (which binds no ``k``) and a copy codeInit made are not; a sum
   keeps file order among all its code readers and binders in the proposal
+- an expression in displayed text waits like a condition: a title or a
+  block postcondition hint reading a later answer is a file-order conflict
+  (the hint's reads apply to each member), one reading a variable waits for
+  its binders, a refusal message reading its own item's answer and a fixed
+  attribute (``q.max``) make no edge
 
 These unit tests load small questionnaires through the real loader and read the
 order the module computes, with no solver, so each rule of the text-only order
@@ -77,6 +82,7 @@ is pinned by the shape that needs it.
 """
 
 import copy
+import json
 from pathlib import Path
 
 from askalot_qml.core.asking_order import (
@@ -110,10 +116,13 @@ def _state(text: str) -> QMLState:
     return QMLState(QMLLoader().load_from_string(text))
 
 
-def _item(item_id: str, *, control: str = "Editbox", pre: str = "", code: str = "") -> str:
-    """One item of a block, in the loader's YAML."""
+def _item(item_id: str, *, control: str = "Editbox", pre: str = "", code: str = "", title: str = "", post: str = "", hint: str = "") -> str:
+    """One item of a block, in the loader's YAML; ``title`` replaces the
+    default ``"<id>?"``, and ``post`` with its ``hint`` adds a postcondition."""
     control_spec = "{control: Textarea}" if control == "Textarea" else "{control: Editbox, min: 0, max: 5}"
-    text = f"        - id: {item_id}\n          kind: Question\n          title: \"{item_id}?\"\n          input: {control_spec}\n"
+    text = f"        - id: {item_id}\n          kind: Question\n          title: {json.dumps(title or f'{item_id}?')}\n          input: {control_spec}\n"
+    if post:
+        text += f"          postcondition:\n            - predicate: {json.dumps(post)}\n              hint: {json.dumps(hint)}\n"
     if pre:
         text += f"          precondition:\n            - predicate: \"{pre}\"\n"
     if code:
@@ -121,13 +130,15 @@ def _item(item_id: str, *, control: str = "Editbox", pre: str = "", code: str = 
     return text
 
 
-def _doc(*items: str, code_init: str = "", block_pre: str = "") -> str:
+def _doc(*items: str, code_init: str = "", block_pre: str = "", block_post: str = "", block_hint: str = "") -> str:
     text = 'qmlVersion: "2.0"\nquestionnaire:\n  title: T\n'
     if code_init:
         text += "  codeInit: |\n" + "".join(f"    {line}\n" for line in code_init.splitlines())
     text += "  blocks:\n    - id: b\n      title: B\n"
     if block_pre:
         text += f"      precondition:\n        - predicate: \"{block_pre}\"\n"
+    if block_post:
+        text += f"      postcondition:\n        - predicate: {json.dumps(block_post)}\n          hint: {json.dumps(block_hint)}\n"
     return text + "      items:\n" + "".join(items)
 
 
@@ -1076,3 +1087,45 @@ def test_two_blocks_waiting_on_each_other_through_acyclic_items_get_no_whole_blo
     assert [conflict.reader for conflict in file_order_conflicts(computed)] == ["a2"]
     proposal = proposed_order(computed)
     assert not proposal.clears and proposal.advice is None
+
+
+def test_a_title_reading_a_later_answer_is_a_file_order_conflict():
+    computed = asking_order(_state(_doc(_item("a"), _item("r", title='Is {{s.outcome or "x"}} right?'), _item("s"))))
+    assert computed.census.graph["r"] == frozenset({"s"})
+    assert [(conflict.reader, conflict.answers) for conflict in file_order_conflicts(computed)] == [("r", ("s",))]
+
+
+def test_a_block_postcondition_hint_reading_a_later_answer_waits_for_it_in_each_member():
+    text = _doc(_item("a"), _item("r"), _item("s"), block_post="a.outcome > 0", block_hint='Not {{s.outcome or "x"}}')
+    graph = asking_order(_state(text)).census.graph
+    # ``a`` is the predicate's own item, so only the hint's read is an edge for it.
+    assert graph["a"] == frozenset({"s"})
+    assert graph["r"] == frozenset({"a", "s"})
+
+
+def test_a_refusal_message_reading_its_own_items_answer_makes_no_edge():
+    text = _doc(_item("a"), _item("r", post="r.outcome > 0", hint='Not {{r.outcome or "x"}}'), _item("s"))
+    assert asking_order(_state(text)).census.graph["r"] == frozenset()
+
+
+def test_a_title_reading_a_variable_waits_for_its_earlier_binder():
+    text = _doc(_item("a", code="x = 1"), _item("r", title='Is {{x or "n"}}?'), _item("s"))
+    computed = asking_order(_state(text))
+    assert computed.census.graph["r"] == frozenset({"var:x"})
+    assert file_order_conflicts(computed) == ()
+    late = _doc(_item("r", title='Is {{x or "n"}}?'), _item("a", code="x = 1"))
+    assert [(c.reader, c.variables) for c in file_order_conflicts(asking_order(_state(late)))] == [("r", ("x",))]
+
+
+def test_a_fixed_attribute_in_a_title_is_no_answer_read():
+    text = _doc(_item("a"), _item("r", title='Up to {{s.max or "?"}}'), _item("s"))
+    assert asking_order(_state(text)).census.graph["r"] == frozenset()
+
+
+def test_a_comprehension_variable_in_a_title_is_no_read_of_an_item_it_shares_a_name_with():
+    """A displayed text reads what code reads: ``s`` bound by the
+    comprehension is no read of the later item ``s``."""
+    title = '{{sum(s for s in [a.outcome or 0]) or "x"}}'
+    computed = asking_order(_state(_doc(_item("a"), _item("r", title=title), _item("s"))))
+    assert computed.census.graph["r"] == frozenset({"a"})
+    assert not file_order_conflicts(computed)

@@ -6,7 +6,7 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
 - `version` is valid three-part semver
 - `QML_SCHEMA_VERSION` is read from (never hardcoded apart from) the schema
   file — the single-source-of-truth / no-drift guarantee
-- the current contract version is 2.9.3 (the 2.0.0 breaking collapse of block
+- the current contract version is 2.10.0 (the 2.0.0 breaking collapse of block
   kinds to Group + Roster, the 2.1.0 backward-compatible addition of the optional
   Roster `subjectFrom` key, the 2.1.1 PATCH tightening that closes the
   Item and Condition objects with `unevaluatedProperties: false`, the 2.2.0
@@ -19,8 +19,9 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
   the 2.8.0 backward-compatible optional Item `scale`, the 2.9.0
   structural form of that declaration, the 2.9.1 PATCH refusal of a
   condition that can change an answer, the 2.9.2 PATCH asking order
-  computed from the text alone, and the 2.9.3 PATCH file-order asking with
-  its blocking file-order conflict)
+  computed from the text alone, the 2.9.3 PATCH file-order asking with
+  its blocking file-order conflict, and the 2.10.0 backward-compatible
+  `{{expression}}` in displayed text)
 - the schema version is independent of the askalot_qml package version
 - `$defs.Input` is closed (2.6.0): a misspelt or retired key is refused, while
   the keys stored documents carry (Textarea `minLength`, Switch `left` /
@@ -92,7 +93,7 @@ class TestSchemaVersionContract:
         # sourced from the schema and cannot drift from a hardcoded copy.
         assert QML_SCHEMA_VERSION == self._schema()["version"]
 
-    def test_current_contract_version_is_2_9_2(self):
+    def test_current_contract_version_is_2_10_0(self):
         # 2.0.0 was the first breaking (MAJOR) change: block kinds collapse to
         # Group + Roster (Sequence/Sample removed, is_random dropped, kind made
         # optional). 2.1.0 is a backward-compatible (MINOR) addition: the
@@ -212,7 +213,18 @@ class TestSchemaVersionContract:
         # 4 dev heads blocked, none pinned by a campaign (0 of 323 pinned
         # versions) and none behind an in-progress survey; eu1 0 of 1 head, no
         # campaigns. A survey already started keeps its stored order.
-        assert QML_SCHEMA_VERSION == "2.9.3"
+        # 2.10.0 is a backward-compatible (MINOR) addition (#2858): an item's
+        # title, a QuestionGroup's and a MatrixQuestion's captions, a control's
+        # left / right captions and a postcondition's hint may carry
+        # `{{expression}}`, filled in when the item is shown, and the loader
+        # refuses one that is unclosed, unknown, impure, fractional, inside an
+        # HTML tag, shows a whole answer or reads an answer with no fallback.
+        # MINOR, not PATCH: text gains a meaning it did not have. It changes
+        # no stored document, because none held `{{` (checked 2026-12-19:
+        # stored dev questionnaires and translations, library templates and
+        # fixtures); a single brace (`{do/did}`, six dev questionnaires) stays
+        # text.
+        assert QML_SCHEMA_VERSION == "2.10.0"
 
     def test_schema_version_decoupled_from_package_version(self):
         # Decoupled by policy: a code-only release moves the package version

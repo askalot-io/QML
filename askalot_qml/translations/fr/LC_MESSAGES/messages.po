@@ -75,6 +75,15 @@ msgstr ""
 "Un contrôle de réponse considère des réponses comme jamais données, car "
 "une modification en arrière les a sorties du parcours actuel : %(items)s"
 
+#, python-format
+msgid ""
+"An expression in the displayed text (%(field)s) failed with "
+"%(error_type)s, so its fallback, or nothing, is shown in its place."
+msgstr ""
+"L’évaluation d’une expression du texte affiché (%(field)s) a échoué "
+"(%(error_type)s). Le texte de remplacement prévu s’affiche à sa place. "
+"Si aucun texte de remplacement n’est défini, rien ne s’affiche à cet endroit."
+
 msgid "An item is asked before what its conditions read"
 msgstr "Élément posé avant ceux dont dépendent ses conditions"
 
@@ -194,6 +203,9 @@ msgstr "Condition d'affichage ayant lu une réponse hors du parcours"
 
 msgid "Display condition reads an unanswered item"
 msgstr "Condition d'affichage lisant un élément sans réponse"
+
+msgid "Displayed text could not be filled in"
+msgstr "Texte affiché impossible à compléter"
 
 #, python-format
 msgid ""

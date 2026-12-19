@@ -838,36 +838,7 @@ def create_flow_blueprint(
 
             survey = flow_service.prepare_walk(survey)
             current_item_id = survey.current_item_id
-            navigation_history = survey.qml_state.get_history()
-            navigable_nodes = set(navigation_history)
-
-            # Build stepper items from navigation history (only visited + current)
-            stepper_items = []
-            for item_id in navigation_history:
-                item = survey.qml_state.get_item(item_id)
-                if not item:
-                    continue
-                status = "current" if item_id == current_item_id else "visited"
-                stepper_items.append(
-                    {
-                        "id": item_id,
-                        "title": item.get("title", item_id),
-                        "status": status,
-                        "navigable": item_id in navigable_nodes or item_id == current_item_id,
-                    }
-                )
-            # If current item is not yet in history (just navigated forward), add it
-            if current_item_id and current_item_id not in navigable_nodes:
-                item = survey.qml_state.get_item(current_item_id)
-                if item:
-                    stepper_items.append(
-                        {
-                            "id": current_item_id,
-                            "title": item.get("title", current_item_id),
-                            "status": "current",
-                            "navigable": True,
-                        }
-                    )
+            stepper_items = flow_service.stepper_items(survey)
 
             return jsonify({"currentItemId": current_item_id, "stepperItems": stepper_items}), 200
         except OrganizationSealedError:
@@ -1085,6 +1056,8 @@ def create_flow_blueprint(
 
             # Update survey position and save
             flow_service.update_position(survey, first_item)
+            if first_item:
+                first_item = flow_service.presented_item(survey, first_item, processor)
             _store().save(survey)
 
             if first_item:

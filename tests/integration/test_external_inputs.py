@@ -15,7 +15,9 @@ init from a service-supplied `{item_id: value}` injection map:
   an answer that replaces the value drops it, one re-submitting it keeps it (R12).
 - Precondition-false: a precondition-false external stays absent despite a value.
 - Postcondition-fail: an in-domain value failing the postcondition leaves the
-  item unresolved (no history, no provenance) and asked in the flow.
+  item unresolved (no history, no provenance) and asked in the flow; a hint
+  that reads the answer (``{{q_ext.outcome or "…"}}``) is recorded as written,
+  so neither the warning nor a log line carries the supplied value.
 - History: an auto-answered external item appears in state['history'] so U3 can
   extract it.
 - Re-entrancy: a second apply pass does not re-inject or re-run codeBlocks.
@@ -366,6 +368,36 @@ questionnaire:
         assert warning["severity"] == "degraded"
         # The gate's own hint identifies which rule refused the value.
         assert "Must be 1" in warning["message"]
+
+    def test_a_declined_prefill_records_the_hint_as_written(self, caplog):
+        """A refusal message that reads the answer is recorded as written: the
+        warning and the log line name the rule, never the supplied value."""
+        qml = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Named external
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_ext
+          kind: Question
+          title: Employer
+          external: true
+          postcondition:
+            - predicate: "q_ext.outcome != 'Quixotica Ltd'"
+              hint: "{{q_ext.outcome or \\"That employer\\"}} is not on the list."
+          input:
+            control: Textarea
+"""
+        state = _state(qml)
+        with caplog.at_level("DEBUG"):
+            FlowProcessor(state).apply_external_inputs(state, {"q_ext": "Quixotica Ltd"})
+
+        warning = _decline_warning(state, "q_ext", "postcondition")
+        assert '{{q_ext.outcome or "That employer"}} is not on the list.' in warning["message"]
+        assert "Quixotica" not in str(state.get_warnings())
+        assert "Quixotica" not in caplog.text
 
     def test_reentrancy_does_not_reinject(self):
         """A second apply pass honors the external_inputs_applied sentinel — no

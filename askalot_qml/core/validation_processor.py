@@ -27,6 +27,7 @@ from askalot_common.i18n.language_names import questionnaire_language_name
 from askalot_common.tracing import create_span
 from z3 import And, Bool, Not, Solver, sat
 
+from askalot_qml.core import display_text
 from askalot_qml.core.asking_order import (
     GIVE_WAY_BLOCK,
     GIVE_WAY_CODE,
@@ -2701,11 +2702,13 @@ class ValidationProcessor:
         # A Comment carries no outcome by contract (ItemProxy.from_outcome), so
         # a title asking for one is unanswerable by construction: the item
         # renders as text with no control, and the respondent is asked a
-        # question the instrument then refuses to record.
+        # question the instrument then refuses to record. An expression in
+        # the title ({{q.outcome or "?"}}) is masked first: its code asks
+        # nothing of the respondent.
         for item in self.state.get_all_items():
             if item.get("kind") != "Comment":
                 continue
-            title = (item.get("title") or "").strip()
+            title = display_text.mask(item.get("title") or "").strip()
             if not title:
                 continue
             if not (

@@ -20,6 +20,10 @@ Tests the pure functions in askalot_qml.core.qml_translation:
   translated labels keeping order and out-of-scale flags (two items sharing one anchored
   `input` or `labels` mapping each keep their own translation), and a seeded row lacks
   exactly the label a new version added
+- A translation keeps every `{{expression}}` of its source text: one reworded or reordered around
+  the same reads saves, one dropped, renamed or added is refused naming the key, and one moved
+  into an HTML tag or attribute is refused
+- Carry-forward keeps the translation of a source text with an expression while it is unchanged
 
 These unit tests run on documents parsed by the real QMLLoader (the flattened
 shape the flow service materializes) and on the real ValidationProcessor, so the
@@ -264,6 +268,108 @@ class TestValidateTranslation:
         qml = _load(ALL_FIELDS_QML)
 
         assert validate_translation(qml, _hungarian(qml)) == []
+
+
+EXPRESSION_QML = """
+qmlVersion: "2.0"
+questionnaire:
+  title: "Expressions"
+  blocks:
+    - id: b_main
+      title: "Main"
+      items:
+        - id: q_name
+          kind: Question
+          title: "Name?"
+          input:
+            control: Textarea
+        - id: q_age
+          kind: Question
+          title: 'How old is {{q_name.outcome or "your child"}}?'
+          input:
+            control: Editbox
+            min: 0
+            max: 20
+        - id: q_pair
+          kind: Question
+          title: 'Is {{ q_name.outcome or "they" }} older than {{q_age.outcome or 0}}?'
+          input:
+            control: Switch
+"""
+
+AGE = 'item:q_age/title'
+PAIR = 'item:q_pair/title'
+
+
+class TestExpressionsSurviveTranslation:
+    """A translation is the author's wording around the same reads."""
+
+    def test_a_translation_keeping_its_expression_saves(self):
+        qml = _load(EXPRESSION_QML)
+
+        texts = {AGE: 'Hány éves {{q_name.outcome or "your child"}}?'}
+
+        assert validate_translation(qml, texts) == []
+
+    def test_a_dropped_expression_is_refused_naming_the_key(self):
+        qml = _load(EXPRESSION_QML)
+
+        refusals = validate_translation(qml, {AGE: "Hány éves a gyermeke?"})
+
+        assert _kinds_and_keys(refusals) == {(RefusalKind.EXPRESSION_CHANGED, AGE)}
+        assert AGE in refusals[0].message
+
+    def test_a_renamed_or_added_expression_is_refused(self):
+        qml = _load(EXPRESSION_QML)
+        texts = {
+            AGE: 'Hány éves {{q_other.outcome or "your child"}}?',
+            "item:q_name/title": "Név? {{1 + 1}}",
+        }
+
+        assert _kinds_and_keys(validate_translation(qml, texts)) == {
+            (RefusalKind.EXPRESSION_CHANGED, AGE),
+            (RefusalKind.EXPRESSION_CHANGED, "item:q_name/title"),
+        }
+
+    def test_a_broken_expression_is_refused(self):
+        qml = _load(EXPRESSION_QML)
+
+        refusals = validate_translation(qml, {AGE: "Hány éves {{q_name.outcome?"})
+
+        assert _kinds_and_keys(refusals) == {(RefusalKind.EXPRESSION_CHANGED, AGE)}
+
+    def test_reordering_and_respacing_expressions_saves(self):
+        qml = _load(EXPRESSION_QML)
+
+        texts = {PAIR: '{{q_age.outcome or 0}} évesnél idősebb {{q_name.outcome or "they"}}?'}
+
+        assert validate_translation(qml, texts) == []
+
+    def test_an_expression_inside_a_tag_attribute_is_refused(self):
+        qml = _load(EXPRESSION_QML)
+
+        refusals = validate_translation(
+            qml, {AGE: '<a href="{{q_name.outcome or "your child"}}">Hány éves?</a>'}
+        )
+
+        assert _kinds_and_keys(refusals) == {(RefusalKind.EXPRESSION_CHANGED, AGE)}
+        assert "tag" in refusals[0].message
+
+    def test_an_expression_between_tags_saves(self):
+        qml = _load(EXPRESSION_QML)
+
+        texts = {AGE: '<b>Hány éves</b> <i>{{q_name.outcome or "your child"}}</i>?'}
+
+        assert validate_translation(qml, texts) == []
+
+    def test_an_unchanged_source_text_with_an_expression_carries_forward(self):
+        v1 = _load(EXPRESSION_QML)
+        v2 = _load(EXPRESSION_QML.replace('"Name?"', '"Your name?"'))
+        translated = {AGE: 'Hány éves {{q_name.outcome or "your child"}}?', "item:q_name/title": "Név?"}
+
+        carried = carry_forward(v1, translated, v2)
+
+        assert carried == {AGE: translated[AGE]}
 
 
 class TestTextKeys:
@@ -761,3 +867,37 @@ class TestSeedingADeclaredScale:
         assert seed_translations(repository, "q-1", "v2") == ["hu"]
         assert inserted[0].untranslated == ["item:q_mood/labels/8"]
         assert inserted[0].texts == _hungarian(old_qml)
+
+
+LITERAL_BRACES_QML = """
+qmlVersion: "2.0"
+questionnaire:
+  title: "Literal {{braces}}"
+  blocks:
+    - id: b_main
+      title: "Block {{braces}}"
+      items:
+        - id: q_pick
+          kind: Question
+          title: "Pick one"
+          input:
+            control: Radio
+            labels:
+              1: "Pick {{first name}}"
+              2: "Other"
+"""
+
+
+class TestBracesOutsideExpressionFields:
+    """Only the fields the loader reads ``{{…}}`` in are held to keep their
+    expressions; elsewhere double braces are text a translator rewrites freely."""
+
+    def test_double_braces_in_labels_and_titles_without_expressions_translate(self):
+        qml = _load(LITERAL_BRACES_QML)
+        texts = {
+            "questionnaire/title": "Szó szerinti",
+            "block:b_main/title": "Blokk",
+            "item:q_pick/labels/1": "Válassz",
+        }
+
+        assert validate_translation(qml, texts) == []
