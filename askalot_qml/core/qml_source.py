@@ -319,6 +319,11 @@ class RepositoryQMLSource:
         return probe
 
     def list_names(self) -> list[str]:
-        """Canonical names of every live QML document in the organization."""
-        documents = self.repository.list_documents(kind="qml")
+        """Canonical names of the QML documents of the organization's live questionnaires.
+
+        Every name listed is one :meth:`read` resolves: the document of a
+        deleted questionnaire is kept for the campaigns that pin it, and its
+        name resolves to nothing here.
+        """
+        documents = self.repository.list_questionnaire_documents()
         return sorted(canonical_qml_rel_path(d.project_id, d.key) for d in documents)

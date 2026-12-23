@@ -163,8 +163,11 @@ class _FakeRepo:
             raise ValueError(f"Version {version_id!r} does not belong to {document_id!r}")
         return version
 
-    def list_documents(self, *, project_id=None, kind=None, include_deleted=False):
-        return [_FakeDocument(DOCUMENT_ID, PROJECT_ID, QUESTIONNAIRE_ID)] if kind == "qml" else []
+    def list_questionnaire_documents(self):
+        """Live questionnaires' documents only, as the repository answers them."""
+        if self._questionnaire is None:
+            return []
+        return [_FakeDocument(DOCUMENT_ID, PROJECT_ID, QUESTIONNAIRE_ID)]
 
     # -- domain rows ----------------------------------------------------
     def get_questionnaire(self, questionnaire_id):
@@ -421,6 +424,13 @@ class TestRepositoryQMLSource:
         assert RepositoryQMLSource(repo).list_names() == [
             canonical_qml_rel_path(PROJECT_ID, QUESTIONNAIRE_ID)
         ]
+
+    def test_a_deleted_questionnaires_name_is_not_listed(self, repo):
+        """What the listing offers, the source reads: a deleted questionnaire's
+        document stays live for the campaigns that pin it, and its name does not."""
+        repo._questionnaire = None
+
+        assert RepositoryQMLSource(repo).list_names() == []
 
     def test_read_within_returns_the_body_and_its_own_size_when_it_fits(self, repo):
         """Portor's inline-vs-signed-URL threshold reads this instead of
