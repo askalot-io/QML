@@ -221,6 +221,7 @@ from askalot_qml.core.validation_processor import (
     _COMMENT_ASKS_INSCRIPTION,
     ValidationProcessor,
     _admitted_outcomes,
+    _denies_every_other_option,
     _none_unsafe_item_references,
 )
 from askalot_qml.models.qml_state import QMLState
@@ -1448,6 +1449,24 @@ class TestLanguageNeutralVerdicts:
         """A leading denial reads as "none" in every language; a "don't know"
         or "no answer" option never does, though several share its stem."""
         assert bool(_CHECKBOX_NONE_LABEL.search(label)) is denies
+
+    @pytest.mark.parametrize(
+        ("label", "language", "denies"),
+        [
+            ("No lo necesito", "es", False),
+            ("No tuve tiempo suficiente", "es", False),
+            ("No", "es", True),
+            ("No, ninguno", "es", True),
+            ("Ninguno de estos", "es", True),
+            ("Nada", "es", True),
+            ("No vehicle", "en", True),
+            ("No vehicle", None, True),
+        ],
+    )
+    def test_a_spanish_sentence_opening_with_no_is_not_a_none_option(self, label, language, denies):
+        """Spanish "No" before a word opens a sentence, so a questionnaire known
+        to be Spanish does not read a reason such as "No lo necesito" as "none"."""
+        assert _denies_every_other_option(label, language) is denies
 
     @pytest.mark.parametrize(
         ("title", "asks"),

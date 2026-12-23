@@ -513,6 +513,23 @@ _CHECKBOX_NONE_LABEL = re.compile(
     re.IGNORECASE,
 )
 
+#: Spanish "No" before a word opens a sentence ("No lo necesito", "No tuve
+#: tiempo"), where English "No" before a word denies ("No vehicle"). One label
+#: cannot say which language it is in, so only a questionnaire known to be
+#: Spanish reads it this way.
+_SPANISH_NO_SENTENCE = re.compile(r"^\s*no\s+\w", re.IGNORECASE)
+
+
+def _denies_every_other_option(label: str, language: str | None) -> bool:
+    """Whether a Checkbox label reads as "none of the above" in *language*.
+
+    ``None`` (a bare file) reads the union of every supported language's words.
+    """
+    if language == "es" and _SPANISH_NO_SENTENCE.search(label):
+        return False
+    return bool(_CHECKBOX_NONE_LABEL.search(label))
+
+
 _CMP_OPS: dict[type[ast.cmpop], Any] = {
     ast.Eq: operator.eq,
     ast.NotEq: operator.ne,
@@ -2811,7 +2828,7 @@ class ValidationProcessor:
             )
             issues.extend(self._mandated_answer_issues(item, postconditions))
             if self._words_judged:
-                issues.extend(self._combinable_none_option_issues(item, postconditions))
+                issues.extend(self._combinable_none_option_issues(item, postconditions, self.language))
 
         issues.extend(self._out_of_scale_ordering_issues())
         return issues
@@ -2992,7 +3009,7 @@ class ValidationProcessor:
 
     @staticmethod
     def _combinable_none_option_issues(
-        item: QuestionnaireItem, postconditions: list[Condition]
+        item: QuestionnaireItem, postconditions: list[Condition], language: str | None
     ) -> list[dict[str, Any]]:
         """A Checkbox "none of the above" option that can be ticked beside others (#559).
 
@@ -3020,7 +3037,7 @@ class ValidationProcessor:
         issues = []
         for bit in bits:
             label = str(raw_labels.get(bit, raw_labels.get(str(bit), "")))
-            if not _CHECKBOX_NONE_LABEL.search(label):
+            if not _denies_every_other_option(label, language):
                 continue
             combinations = [bit | other for other in bits if other != bit]
             admitted = _admitted_outcomes(conjunction or "True", item_id, combinations)

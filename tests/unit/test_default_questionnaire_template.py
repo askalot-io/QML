@@ -97,8 +97,10 @@ def built_library(tmp_path_factory) -> Path:
 
 
 @cache
-def _gate_issues(path: Path) -> tuple:
-    result = evaluate_publish_gate_content(path.read_text(encoding="utf-8"), source_label=path.name)
+def _gate_issues(path: Path, language: str) -> tuple:
+    result = evaluate_publish_gate_content(
+        path.read_text(encoding="utf-8"), source_label=path.name, language=language
+    )
     assert result.ok, f"library template {path} fails the publish gate: {result.issues}"
     return tuple(result.issues)
 
@@ -155,6 +157,6 @@ class TestQuestionnaireTemplateLibrary:
     def test_built_template_passes_publish_gate_with_the_english_issues(
         self, built_library: Path, language: str, asset: str
     ):
-        english = _gate_issues(built_library / "en" / asset)
+        english = _gate_issues(built_library / "en" / asset, "en")
         assert english == (), f"library template en/{asset} has publish-gate issues: {english}"
-        assert _gate_issues(built_library / language / asset) == english
+        assert _gate_issues(built_library / language / asset, language) == english
