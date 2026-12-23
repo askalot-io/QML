@@ -1360,10 +1360,16 @@ def emit_audit(audit_callback: AuditCallback | None, walk, action: str) -> None:
         return
     try:
         audit_callback(
-            "survey",
+            # A preview is no survey: Portor's walk doors name it so too.
+            "preview_run" if isinstance(walk, DTO_PreviewRun) else "survey",
             walk.id,
             action,
-            {"questionnaire_id": walk.questionnaire_id, "campaign_id": walk.campaign_id},
+            {
+                "questionnaire_id": walk.questionnaire_id,
+                "campaign_id": walk.campaign_id,
+                # A preview run has no respondent.
+                "respondent_id": getattr(walk, "respondent_id", None),
+            },
         )
     except Exception as error:
         # The class, never the text: the step that failed may carry an answer (#2193).

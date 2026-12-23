@@ -1824,3 +1824,14 @@ class TestTheHouseholdShowcaseReadsAsWritten:
 
         assert step.outcome is FlowOutcome.REJECTED
         assert step.message == "Anna would have started before age 15. Please check."
+
+
+def test_a_previews_event_names_a_preview_run():
+    """An event under ``survey`` with a preview's id names a survey that does not exist."""
+    from askalot_common.repository.entities import DTO_PreviewRun
+
+    recorded = []
+    preview = DTO_PreviewRun(id="p-1", questionnaire_id="q-1")
+    flow_service.emit_audit(lambda *event: recorded.append(event), preview, "started")
+
+    assert recorded[0][:3] == ("preview_run", "p-1", "started")
