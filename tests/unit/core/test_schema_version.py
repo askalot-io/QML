@@ -6,7 +6,7 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
 - `version` is valid three-part semver
 - `QML_SCHEMA_VERSION` is read from (never hardcoded apart from) the schema
   file — the single-source-of-truth / no-drift guarantee
-- the current contract version is 2.10.0 (the 2.0.0 breaking collapse of block
+- the current contract version is 2.11.0 (the 2.0.0 breaking collapse of block
   kinds to Group + Roster, the 2.1.0 backward-compatible addition of the optional
   Roster `subjectFrom` key, the 2.1.1 PATCH tightening that closes the
   Item and Condition objects with `unevaluatedProperties: false`, the 2.2.0
@@ -20,8 +20,9 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
   structural form of that declaration, the 2.9.1 PATCH refusal of a
   condition that can change an answer, the 2.9.2 PATCH asking order
   computed from the text alone, the 2.9.3 PATCH file-order asking with
-  its blocking file-order conflict, and the 2.10.0 backward-compatible
-  `{{expression}}` in displayed text)
+  its blocking file-order conflict, the 2.10.0 backward-compatible
+  `{{expression}}` in displayed text, and the 2.11.0 backward-compatible
+  `subjectFrom` of an earlier Roster)
 - the schema version is independent of the askalot_qml package version
 - `$defs.Input` is closed (2.6.0): a misspelt or retired key is refused, while
   the keys stored documents carry (Textarea `minLength`, Switch `left` /
@@ -224,7 +225,11 @@ class TestSchemaVersionContract:
         # stored dev questionnaires and translations, library templates and
         # fixtures); a single brace (`{do/did}`, six dev questionnaires) stays
         # text.
-        assert QML_SCHEMA_VERSION == "2.10.0"
+        # 2.11.0 is a backward-compatible (MINOR) addition (#2859): a Roster's
+        # `subjectFrom` may name an item of an earlier Roster that has all its
+        # label keys. The syntax was accepted before; it showed the static
+        # label and drew a warning, so a stored document gains the names.
+        assert QML_SCHEMA_VERSION == "2.11.0"
 
     def test_schema_version_decoupled_from_package_version(self):
         # Decoupled by policy: a code-only release moves the package version

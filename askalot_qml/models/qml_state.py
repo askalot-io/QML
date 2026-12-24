@@ -1,7 +1,10 @@
+from __future__ import annotations
+
 import copy
 import logging
 import time
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
 from typing import Any, NotRequired, TypedDict
 
 from askalot_common.i18n import N_, Paragraph, Sentence, gettext
@@ -252,6 +255,62 @@ class QuestionnaireBlock(TypedDict):
     count: NotRequired[int]  # Group-only: optional positive integer N (first-N cap)
 
 
+@dataclass(frozen=True)
+class AnswerPath:
+    """Which stored answers are the respondent's now, read off a walk's history.
+
+    The one rule every reader of an answer asks (#1022, #2855): the engine's
+    conditions and texts, the Roster subject, Bronze and completeness.
+    """
+
+    items: frozenset[str]
+    cells: frozenset[tuple[str, int]]
+    """``(item id, iteration)`` of every Roster entry."""
+    iterations: frozenset[tuple[str, int]]
+    """``(Roster block id, iteration)`` of every Roster entry."""
+
+    @classmethod
+    def of(cls, state: Mapping[str, Any]) -> AnswerPath:
+        """The path of a walk state, or of its stored plain dict."""
+        history = state.get("history", [])
+        blocks = {item["id"]: item.get("_roster_block_id") for item in state.get("items", [])}
+        cells = frozenset(
+            (item_id, key)
+            for item_id, key in zip(history, state.get("history_iter_key", []), strict=False)
+            if key is not None
+        )
+        return cls(
+            items=frozenset(history),
+            cells=cells,
+            iterations=frozenset(
+                (block_id, key) for item_id, key in cells if (block_id := blocks.get(item_id))
+            ),
+        )
+
+    def including(self, item: Mapping[str, Any], iter_key: int | None) -> AnswerPath:
+        """This path with the entry being processed, which joins history afterwards."""
+        if iter_key is None:
+            return replace(self, items=self.items | {item["id"]})
+        return AnswerPath(
+            self.items | {item["id"]},
+            self.cells | {(item["id"], iter_key)},
+            self.iterations | {(item["_roster_block_id"], iter_key)},
+        )
+
+    def left(self, item: Mapping[str, Any], iter_key: Any) -> bool:
+        """The respondent answered a Roster *item* for this person, and a
+        backward edit has since taken that answer off the path. A value a
+        codeBlock set there was never asked, and is not one of these."""
+        return iter_key in item.get("_asked_in", ()) and (item["id"], iter_key) not in self.cells
+
+    def holds(self, item: Mapping[str, Any], iter_key: Any) -> bool:
+        """Whether the value stored for a Roster *item* and iteration counts:
+        the path reaches that person, and it is not an answer that left it."""
+        return (item.get("_roster_block_id"), iter_key) in self.iterations and not self.left(
+            item, iter_key
+        )
+
+
 class QMLState(dict):
     """
     QML execution state with flat item structure and exposed types.
@@ -446,7 +505,7 @@ class QMLState(dict):
         #  * `history_state`   Parallel list to `history`, lockstep-indexed like
         #                      `history_iter_key`. Entry i is
         #                      {"vars": {...}, "unknown": [names],
-        #                       "outcome_undo": {item_id: [outcome, visited, written]}}:
+        #                       "outcome_undo": {item_id: [outcome, visited, written, asked]}}:
         #                      the variables after entry i's codeBlock ran, the
         #                      subset of them computed from an unanswered item
         #                      (#1044), and the prior value of every OTHER item's
@@ -684,10 +743,12 @@ class QMLState(dict):
         iter_key = self["history_iter_key"][idx]
         entry_item = self.get_item(self["history"][idx])
         roster_block = entry_item.get("_roster_block_id") if entry_item else None
-        for item_id, (outcome, visited, written) in entry["outcome_undo"].items():
+        for item_id, (outcome, visited, written, *asked) in entry["outcome_undo"].items():
             item = self.get_item(item_id)
             if item is None:
                 continue
+            if any(asked):
+                self.mark_asked(item, iter_key if item.get("_roster_block_id") else None)
             if (
                 iter_key is not None
                 and roster_block is not None
@@ -716,7 +777,41 @@ class QMLState(dict):
         del history[length:]
         del self["history_iter_key"][length:]
         del self["history_state"][length:]
+        self._leave_roster_passes({item_id for item_id, _ in removed})
         return removed
+
+    def _leave_roster_passes(self, removed: set[str]) -> None:
+        """End the pass of every Roster the cut left without an entry, so the
+        walk enters it again from its first iteration with a fresh mask. A pass
+        left open resumed at the person it had reached and never asked the ones
+        before again, whose answers had just left the path; one entered for
+        nobody kept its empty mask."""
+        for block in self.get_blocks_by_kind("Roster"):
+            members = self.get_items_by_block(block["id"])
+            ids = {item["id"] for item in members}
+            if ids.isdisjoint(self["history"]) and (
+                ids & removed or self.get_roster_active_keys(block["id"]) is not None
+            ):
+                for item in members:
+                    item["visited"] = False
+                self.clear_roster_iter_state(block["id"])
+
+    @staticmethod
+    def mark_asked(item: QuestionnaireItem, iter_key: int | None) -> None:
+        """Tag *item*'s value (in one Roster iteration) as the respondent's answer."""
+        item["_asked"] = True
+        if iter_key is not None and iter_key not in item.setdefault("_asked_in", []):
+            item["_asked_in"].append(iter_key)
+
+    @staticmethod
+    def unmark_asked(item: QuestionnaireItem, iter_key: int | None) -> bool:
+        """Untag a value a codeBlock replaced; whether it was tagged."""
+        if iter_key is None:
+            return bool(item.pop("_asked", False))
+        if iter_key not in item.get("_asked_in", ()):
+            return False
+        item["_asked_in"].remove(iter_key)
+        return True
 
     def remove_history_entries(self, item_id: str) -> None:
         """Drop every history entry for *item_id* in place (capped-Group
@@ -832,8 +927,8 @@ class QMLState(dict):
         # Clear runtime state from all items
         for item in self.get_items():
             # Remove runtime fields
-            item.pop("outcome", None)
-            item.pop("visited", None)
+            for field in ("outcome", "visited", "_asked", "_asked_in", "_outcome_iter"):
+                item.pop(field, None)
 
     def set_current_item(self, item_id: str) -> None:
         """
@@ -927,6 +1022,23 @@ class QMLState(dict):
             for label_key, per_iter in block_bucket.items()
             if item_id in per_iter
         }
+
+    def roster_subject(self, block_id: str, iter_key: int) -> str | None:
+        """What the respondent answered to a Roster's ``subjectFrom`` item for one iteration.
+
+        The item may sit in this Roster or in an earlier one over the same label
+        keys, as a household's names asked once serve its later Rosters (#2859).
+        ``None`` when it names no Roster item, when it has no answer yet, and
+        when that answer is off the path (#2855): the caller then shows the
+        iteration's static label.
+        """
+        subject_from = (self.get_block(block_id) or {}).get("subjectFrom")
+        item = self.get_item(subject_from) if subject_from else None
+        source = (item or {}).get("_roster_block_id")
+        if source is None or not AnswerPath.of(self).holds(item, iter_key):
+            return None
+        value = self.get_roster_outcome(source, iter_key, subject_from)
+        return None if value in (None, "") else str(value)
 
     def clear_roster_iter_state(self, block_id: str) -> None:
         """Clear transient pass state (current iter + frozen active keys) on roster exit."""

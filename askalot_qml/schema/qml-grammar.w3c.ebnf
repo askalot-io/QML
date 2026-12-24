@@ -1,6 +1,6 @@
 /* QML (Questionnaire Markup Language) — W3C-EBNF for railroad-diagram tools
    (e.g. https://www.bottlecaps.de/rr/ui). Derived from qml-schema.json,
-   schema version 2.10.0. Start symbol: QMLDocument.
+   schema version 2.11.0. Start symbol: QMLDocument.
    How to read this, the visualize/validate tools, the schema-vs-grammar
    gaps, and the value constraints are documented in README.md (this folder). */
 

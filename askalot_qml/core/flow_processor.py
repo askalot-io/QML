@@ -38,7 +38,7 @@ from askalot_qml.core.python_runner import CodeExecutionError, CodeRefused, Pyth
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_topology import QMLTopology
 from askalot_qml.models.item_proxy import ItemProxy
-from askalot_qml.models.qml_state import SOURCE_EXTERNAL_PREFILL, QMLState
+from askalot_qml.models.qml_state import SOURCE_EXTERNAL_PREFILL, AnswerPath, QMLState
 from askalot_qml.predicate_ast import (
     name_reads,
     none_tested_names,
@@ -626,7 +626,7 @@ class FlowProcessor:
             severity=_UNANSWERED_OPERAND_SEVERITY,
         )
 
-    def _presented(self, item: dict[str, Any], on_path: frozenset[str]) -> bool:
+    def _presented(self, item: dict[str, Any], on_path: AnswerPath) -> bool:
         """The flow presented *item* on the current path and it was processed.
 
         The one predicate for "the respondent was shown this" (#1022/#1023):
@@ -636,21 +636,46 @@ class FlowProcessor:
         writing another item's outcome; history also holds the presented item
         not yet answered.
         """
-        return item["id"] in on_path and bool(item.get("visited"))
+        return item["id"] in on_path.items and bool(item.get("visited"))
 
-    @staticmethod
-    def _orphaned(item: dict[str, Any], on_path: frozenset[str]) -> bool:
+    def _orphaned(self, item: dict[str, Any], on_path: AnswerPath, iter_key: int | None = None) -> bool:
         """An answer the respondent gave to an item a backward edit has since
         taken off the path (D12: mask, never evict). ``_asked`` is what
         separates it from an outcome codeInit or a codeBlock set on an item
-        nobody asked, which reads through wherever the item is."""
-        return bool(item.get("_asked")) and item["id"] not in on_path
+        nobody asked, which reads through wherever the item is.
 
-    def _on_path(self) -> frozenset[str]:
-        return frozenset(self.state.get_history())
+        A Roster item is judged in one iteration (#2855): *iter_key*, else the
+        one whose answer its ``outcome`` holds (``_outcome_iter``: the live
+        one, or the last one a finished Roster restored). Being on the path for
+        another person does not make a stale answer this person's.
+        """
+        if not item.get("_asked"):
+            return False
+        if item.get("_roster_block_id") is None or "_asked_in" not in item:
+            return item["id"] not in on_path.items
+        if iter_key is None:
+            iter_key = item.get("_outcome_iter")
+        return on_path.left(item, iter_key)
+
+    def _roster_cells(self, item: dict[str, Any], on_path: AnswerPath) -> dict[int, dict[str, Any]]:
+        """The stored answers of a Roster *item* that are on the path, by iteration.
+
+        An iteration the current walk has not reached is one the respondent
+        removed, or not walked again yet: its answers stay stored, so a person
+        added back finds them, and are nobody's answers until then (#2855).
+        """
+        block_id = item["_roster_block_id"]
+        return {
+            iter_key: {item["id"]: cells[item["id"]]}
+            for iter_key, cells in self.state.get("roster_outcomes", {}).get(block_id, {}).items()
+            if item["id"] in cells and on_path.holds(item, iter_key)
+        }
+
+    def _on_path(self) -> AnswerPath:
+        return AnswerPath.of(self.state)
 
     def _unanswered(
-        self, operands: frozenset[str], item_id: str | None, on_path: frozenset[str]
+        self, operands: frozenset[str], item_id: str | None, on_path: AnswerPath
     ) -> frozenset[str]:
         """The *operands* the respondent was shown and left without an answer.
 
@@ -672,15 +697,24 @@ class FlowProcessor:
             if name != item_id
             and (item := self.state.get_item(name))
             and self._presented(item, on_path)
-            and item.get("outcome") is None
+            and (item.get("outcome") is None or self._orphaned(item, on_path))
         )
+
+    def _sets_aside(self, item: dict[str, Any], on_path: AnswerPath) -> bool:
+        """Whether a reader of *item* now misses an answer the state holds."""
+        block_id = item.get("_roster_block_id")
+        if block_id and self.state.get_current_roster_iter(block_id) is None:
+            stored = self.state.get_roster_outcomes_for_item(block_id, item["id"])
+            visible = self._roster_cells(item, on_path)
+            return any(value is not None and key not in visible for key, value in stored.items())
+        return self._orphaned(item, on_path) and item.get("outcome") is not None
 
     def _record_orphan_reads(
         self,
         operands: frozenset[str],
         item_id: str | None,
         condition_type: str,
-        on_path: frozenset[str],
+        on_path: AnswerPath,
     ) -> None:
         """Record a condition that read an orphaned answer as None (#1022).
 
@@ -697,8 +731,7 @@ class FlowProcessor:
             for name in operands
             if name != item_id
             and (item := self.state.get_item(name))
-            and self._orphaned(item, on_path)
-            and item.get("outcome") is not None
+            and self._sets_aside(item, on_path)
         )
         if orphans:
             _warning(
@@ -934,7 +967,9 @@ class FlowProcessor:
             context[item["id"]] = self._build_item_proxy(item, on_path)
         return context
 
-    def _build_item_proxy(self, item: dict[str, Any], on_path: frozenset[str]) -> ItemProxy:
+    def _build_item_proxy(
+        self, item: dict[str, Any], on_path: AnswerPath, iter_key: int | None = None
+    ) -> ItemProxy:
         """
         Construct an ItemProxy, threading roster outcomes through if applicable.
 
@@ -946,24 +981,23 @@ class FlowProcessor:
         layer below — `item['outcome']` is set to the current iteration's value
         before any precondition or codeBlock runs.
 
-        With *on_path* (the ids in history), an orphaned answer reads as None
-        (D12, #1022): off the path it is not an answer to this path, yet it
-        stays in the state for a gate that flips back. Required, so no caller
-        can build an unmasked context by omission.
+        With *on_path*, an orphaned answer reads as None and an off-path
+        iteration as absent (D12, #1022, #2855): off the path it is not an
+        answer to this path, yet it stays in the state for a gate that flips
+        back. Required, so no caller can build an unmasked context by omission.
+        *iter_key* names the iteration *item* holds when it is not the live one.
         """
-        if self._orphaned(item, on_path):
-            masked = {**item, "outcome": None}
-            if item.get("_roster_block_id"):
-                return ItemProxy(masked, roster_outcomes_for_block={})
-            return ItemProxy(masked)
-        block_id = item.get("_roster_block_id")
-        if block_id:
-            roster_block = self.state.get("roster_outcomes", {}).get(block_id, {})
-            return ItemProxy(item, roster_outcomes_for_block=roster_block)
+        if self._orphaned(item, on_path, iter_key):
+            item = {**item, "outcome": None}
+        if item.get("_roster_block_id"):
+            return ItemProxy(item, roster_outcomes_for_block=self._roster_cells(item, on_path))
         return ItemProxy(item)
 
     def display_context(
-        self, variables: dict[str, Any], roster_iteration: tuple[str, int] | None = None
+        self,
+        variables: dict[str, Any],
+        roster_iteration: tuple[str, int] | None = None,
+        shown: tuple[str, int] | None = None,
     ) -> dict[str, Any]:
         """The context an expression in displayed text is evaluated in.
 
@@ -974,23 +1008,46 @@ class FlowProcessor:
         ``outcome`` is the live iteration's, as a condition sees them. With
         *roster_iteration* ``(block_id, iter_key)`` that Roster's items read
         the answers stored for that iteration instead, for a reader re-showing
-        an earlier iteration's entry (the stepper). Read-only towards the state.
+        an earlier iteration's entry (the stepper). *shown* ``(block_id,
+        iter_key)`` is the Roster iteration the text belongs to: a subject its
+        block takes from an earlier Roster reads as this iteration's (#2859).
+        Read-only towards the state.
         """
         context = copy.deepcopy(variables)
         on_path = self._on_path()
         for item in self.state.get_all_items():
-            if roster_iteration is not None and item.get("_roster_block_id") == roster_iteration[0]:
-                block_id, iter_key = roster_iteration
-                cells = self.state.get("roster_outcomes", {}).get(block_id, {})
-                cell = (cells.get(iter_key) or cells.get(str(iter_key)) or {}).get(item["id"])
-                stored = None
-                if cell is not None:
-                    proxy = ItemProxy(item)
-                    proxy.outcome = cell
-                    stored = proxy.to_outcome()
-                item = {**item, "outcome": stored}
-            context[item["id"]] = self._build_item_proxy(item, on_path)
-        return context
+            if roster_iteration and item.get("_roster_block_id") == roster_iteration[0]:
+                proxy = self._proxy_in_iteration(item, on_path, roster_iteration[1])
+            else:
+                proxy = self._build_item_proxy(item, on_path)
+            context[item["id"]] = proxy
+        return {**context, **self._borrowed_subject(shown, on_path)}
+
+    def _proxy_in_iteration(
+        self, item: dict[str, Any], on_path: AnswerPath, iter_key: int
+    ) -> ItemProxy:
+        """*item*'s proxy holding the answer stored for one Roster iteration."""
+        cells = self.state.get("roster_outcomes", {}).get(item["_roster_block_id"], {})
+        cell = (cells.get(iter_key) or cells.get(str(iter_key)) or {}).get(item["id"])
+        stored = None
+        if cell is not None:
+            proxy = ItemProxy(item)
+            proxy.outcome = cell
+            stored = proxy.to_outcome()
+        return self._build_item_proxy({**item, "outcome": stored}, on_path, iter_key)
+
+    def _borrowed_subject(
+        self, shown: tuple[str, int] | None, on_path: AnswerPath
+    ) -> dict[str, ItemProxy]:
+        """The subject a Roster takes from an earlier one, as text shown in the
+        iteration *shown* reads it: this person's, never the earlier Roster's
+        last (#2859). Empty when the subject is the Roster's own or there is none.
+        """
+        block_id, iter_key = shown or (None, None)
+        subject = self.state.get_item((self.state.get_block(block_id) or {}).get("subjectFrom"))
+        if not subject or subject.get("_roster_block_id") in (None, block_id):
+            return {}
+        return {subject["id"]: self._proxy_in_iteration(subject, on_path, iter_key)}
 
     def record_display_text_fault(self, item_id: str, field: str, error: Exception) -> None:
         """Record an expression in an item's displayed text that raised.
@@ -1014,9 +1071,8 @@ class FlowProcessor:
         Attach current-iteration metadata to a roster item before returning it
         to a caller (MCP `get_survey_current_item`, HTTP flow blueprint).
 
-        Adds three fields when the item belongs to a roster:
+        Adds these fields when the item belongs to a roster:
           - `_roster_current_key`: the bit-value label key for the active iteration
-          - `_roster_current_label`: the human-readable label from `_roster_labels`
           - `_roster_iteration_index`: 1-based ordinal among active keys
           - `_roster_iteration_count`: total active iterations for this pass
 
@@ -1036,17 +1092,7 @@ class FlowProcessor:
         if iter_key is None:
             return item
         active_keys = self.state.get_roster_active_keys(block_id) or []
-        # Coerce label keys to int for lookup (JSON roundtrip turns them into
-        # strings — same reason the _enter_roster_pass coercion exists).
-        raw_labels = item.get("_roster_labels", {})
-        labels = {int(k): v for k, v in raw_labels.items()}
         item["_roster_current_key"] = iter_key
-        # Dynamic subject (F-001): when the block declares subjectFrom, the
-        # iteration's display label is the respondent's answer to that inner
-        # item; it falls back to the static label until that item is answered.
-        item["_roster_current_label"] = self._resolve_roster_subject(
-            block_id, iter_key, item.get("_roster_subject_from"), labels.get(iter_key)
-        )
         try:
             item["_roster_iteration_index"] = active_keys.index(iter_key) + 1
         except ValueError:
@@ -1055,24 +1101,6 @@ class FlowProcessor:
             item["_roster_iteration_index"] = None
         item["_roster_iteration_count"] = len(active_keys)
         return item
-
-    def _resolve_roster_subject(
-        self, block_id: str, iter_key: int, subject_from: str | None, static_label: Any
-    ) -> Any:
-        """The iteration's display subject (F-001).
-
-        When the Roster block declares ``subjectFrom``, return the respondent's
-        stored answer to that inner item for the current iteration (e.g. the name
-        they typed), falling back to the static label until it is answered.
-        Tries both int and str ``iter_key`` — roster_outcomes keys arrive as
-        strings after a JSONB roundtrip, the same reason the label lookup does.
-        """
-        if not subject_from:
-            return static_label
-        block_outcomes = self.state.get("roster_outcomes", {}).get(block_id, {})
-        iter_outcomes = block_outcomes.get(iter_key) or block_outcomes.get(str(iter_key)) or {}
-        value = iter_outcomes.get(subject_from)
-        return str(value) if value not in (None, "") else static_label
 
     def _restore_roster_outcomes_for_iter(self, block_id: str, iter_key: int) -> None:
         """
@@ -1087,6 +1115,7 @@ class FlowProcessor:
         iter_outcomes = self.state.get_roster_outcomes_for_iter(block_id, iter_key)
         for roster_item in self.state.get_items_by_block(block_id):
             item_id = roster_item["id"]
+            roster_item["_outcome_iter"] = iter_key
             canonical = iter_outcomes.get(item_id)
             if canonical is None:
                 roster_item["outcome"] = None
@@ -1105,7 +1134,8 @@ class FlowProcessor:
         for roster_item in self.state.get_items_by_block(block_id):
             storage = roster_item.get("outcome")
             if storage is None:
-                # Skip empty cells — get_roster_outcomes_for_item drops them anyway.
+                # An answer withdrawn on a second visit leaves its cell too.
+                self.state._put_roster_cell(block_id, iter_key, roster_item["id"], None)
                 continue
             proxy = ItemProxy(roster_item)
             # to_outcome(): the stored shape (a Range cell reads as a RangeValue).
@@ -1628,13 +1658,7 @@ class FlowProcessor:
         )
 
         if all_done:
-            # All items done - return last visited item with isLast flag
-            for item_id in reversed(navigation_path):
-                item = questionnaire_state.get_item(item_id)
-                if item and item.get("visited"):
-                    item["isLast"] = True
-                    return self._decorate_with_roster_progress(item)
-            return None
+            return self._recap(questionnaire_state)
 
         # Navigate using the pre-computed path - find next item that needs attention
         for item_id in navigation_path:
@@ -1731,14 +1755,32 @@ class FlowProcessor:
                 return self._decorate_with_roster_progress(item)
             # else: precondition not satisfied — skip silently
 
-        # Return last visited item if no more items
-        visited_items = [item for item in all_items if item.get("visited")]
-        if visited_items:
-            last_item = visited_items[-1]
-            last_item["isLast"] = True
-            return self._decorate_with_roster_progress(last_item)
+        return self._recap(questionnaire_state)
 
-        return None
+    def _recap(self, questionnaire_state: QMLState) -> dict[str, Any] | None:
+        """The last item asked, marked ``isLast``, for a walk with nothing left to ask.
+
+        Read off history: a finished Roster marks every item visited, the ones
+        its last iteration skipped included (#2863). A walk that asked nothing
+        (every answer prefilled) recaps the last visited item.
+        """
+        asked, iter_key = (questionnaire_state.get_history_with_iter() or [(None, None)])[-1]
+        visited = [
+            item_id
+            for item_id in questionnaire_state.get_navigation_path()
+            if (item := questionnaire_state.get_item(item_id)) and item.get("visited")
+        ]
+        item = questionnaire_state.get_item(asked or (visited or [""])[-1])
+        if item is None:
+            return None
+        item["isLast"] = True
+        if iter_key is not None:
+            # The item holds the last iteration's answer, which may be another person's.
+            stored = questionnaire_state.get_roster_outcome(
+                item["_roster_block_id"], iter_key, item["id"]
+            )
+            item = {**item, "outcome": stored, "visited": True, "_recap_iter": iter_key}
+        return self._decorate_with_roster_progress(item)
 
     def process_item(
         self,
@@ -1929,7 +1971,7 @@ class FlowProcessor:
         # dict-shaped `outcomes` attribute via _build_item_proxy so that
         # post-roster code (and any inner codeBlock that legitimately reads
         # other iterations) can resolve `q_satisfaction.outcomes[K]`.
-        on_path = self._on_path() | {item_id}
+        on_path = self._on_path().including(current_item, timing_iter_key)
         for item in all_items:
             item_proxy = self._build_item_proxy(item, on_path)
             if item["id"] == item_id:
@@ -2014,10 +2056,15 @@ class FlowProcessor:
             # int ``1``, #2776, though the two compare equal).
             if updated_outcome != baseline or item["id"] == item_id:
                 if item["id"] != item_id:
+                    # The value is the codeBlock's now, not an answer that can leave
+                    # the path. In another Roster it reaches no stored iteration.
+                    roster = item.get("_roster_block_id")
+                    replaces = roster in (None, current_item.get("_roster_block_id"))
                     outcome_undo[item["id"]] = [
                         item.get("outcome"),
                         item.get("visited", False),
                         updated_outcome,
+                        replaces and QMLState.unmark_asked(item, timing_iter_key if roster else None),
                     ]
                 item["outcome"] = updated_outcome
                 if updated_outcome is not None:
@@ -2028,7 +2075,7 @@ class FlowProcessor:
         # and tagged as asked: its outcome is an answer, which _orphaned masks
         # once a backward edit takes it off the path.
         current_item["visited"] = was_visited if skip_postcondition else True
-        current_item["_asked"] = True
+        QMLState.mark_asked(current_item, timing_iter_key)
 
         # Record the entry's new state. A mark follows the value: set on a name
         # assigned from unanswered data, cleared only on a name whose value the
@@ -2192,6 +2239,10 @@ class FlowProcessor:
         """
         if display_text.STAMP_KEY not in owner:
             return hint
+
+        block_id = item.get("_roster_block_id")
+        shown = (block_id, iter_key) if block_id and iter_key is not None else None
+        context = {**context, **self._borrowed_subject(shown, self._on_path())}
 
         def evaluate(source: str) -> Any:
             return self.python_runner.eval_value(source, **context)
@@ -2415,7 +2466,7 @@ class FlowProcessor:
         - When the popped item is a roster item, its visited flag is reset and
           we ensure pass state matches the iter_key we're returning to.
         - When popping the FIRST entry of a roster pass, the pass is exited
-          (state cleared) so a future forward step re-enters via _enter_roster_pass
+          (``QMLState.truncate_history`` clears its state) so a future forward step re-enters via _enter_roster_pass
           and re-evaluates iterateOver.
         - When the new top-of-history is a roster item from a different (or
           re-entered) pass, restore that pass's iter_key and outcomes context.
@@ -2437,20 +2488,10 @@ class FlowProcessor:
             return None
         popped = questionnaire_state.pop_history()
 
-        current_id, current_iter = popped
+        current_id, _ = popped
         current_item = next((item for item in all_items if item["id"] == current_id), None)
         if current_item:
             current_item["visited"] = False
-            # Roster items: also clear pass state if this was the only roster
-            # entry for the block (forward will re-enter via _enter_roster_pass).
-            if current_iter is not None:
-                block_id = current_item.get("_roster_block_id")
-                if block_id and not self._block_has_history_entries(questionnaire_state, block_id):
-                    # Reset all roster items in the block to unvisited so a fresh
-                    # pass entry doesn't get confused; clear pass state.
-                    for ri in questionnaire_state.get_items_by_block(block_id):
-                        ri["visited"] = False
-                    questionnaire_state.clear_roster_iter_state(block_id)
             # Capped-Group items: iter_key is always None, so the Roster guard
             # above never fires. When backward nav has popped the LAST group
             # history entry (we've stepped out of the pass), clear group_asked so
@@ -2562,22 +2603,11 @@ class FlowProcessor:
             undo = questionnaire_state["history_state"][idx]["outcome_undo"]
             settled.update(
                 written_id
-                for written_id, (_, _, written) in undo.items()
+                for written_id, (_, _, written, *_) in undo.items()
                 if written is not None and written_id in block_ids
             )
         for ri in block_items:
             ri["visited"] = ri["id"] in settled
-
-    @staticmethod
-    def _block_has_history_entries(state: QMLState, block_id: str) -> bool:
-        """True if any remaining history entry belongs to the given roster block."""
-        for item_id, iter_key in state.get_history_with_iter():
-            if iter_key is None:
-                continue
-            item = state.get_item(item_id)
-            if item and item.get("_roster_block_id") == block_id:
-                return True
-        return False
 
     @staticmethod
     def _block_has_group_history_entries(state: QMLState, block_id: str) -> bool:

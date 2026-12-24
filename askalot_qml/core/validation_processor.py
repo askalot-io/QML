@@ -2774,25 +2774,36 @@ class ValidationProcessor:
             )
 
         # --- A Roster subject that can never resolve ----------------------
-        # ``subjectFrom`` names the inner item whose per-iteration ANSWER
-        # becomes the iteration's display subject. A target that is missing,
-        # lives in another block, or is a Comment supplies no answer ever, and
-        # FlowProcessor._resolve_roster_subject degrades silently to the static
-        # label — so without this the defect has no surface at any layer.
-        for block in self.state.get_blocks():
-            if block.get("kind") != "Roster":
-                continue
+        # ``subjectFrom`` names the item whose per-iteration ANSWER becomes the
+        # iteration's display subject: an item of this Roster, or of an earlier
+        # one that has every one of its label keys (#2859). Any other target
+        # leaves an iteration without a subject, and QMLState.roster_subject
+        # degrades silently to the static label — so without this the defect
+        # has no surface at any layer.
+        rosters = [block for block in self.state.get_blocks() if block.get("kind") == "Roster"]
+        earlier: dict[str, set[str]] = {}
+        for block in rosters:
+            keys = {str(key) for key in block.get("labels") or {}}
+            earlier[block.get("id")] = keys
             subject_from = block.get("subjectFrom")
             if not subject_from:
                 continue
             block_id = block.get("id")
             target = self.state.get_item(subject_from)
+            source = (target or {}).get("_roster_block_id")
             if target is None:
                 reason = "names no item in this questionnaire"
-            elif target.get("_roster_block_id") != block_id:
-                reason = f"names an item outside the '{block_id}' Roster"
             elif target.get("kind") == "Comment":
                 reason = "names a Comment, which carries no outcome by contract"
+            elif source is None:
+                reason = "names an item outside any Roster"
+            elif source not in earlier:
+                reason = f"names an item of '{source}', a Roster asked later"
+            elif missing := keys - earlier[source]:
+                reason = (
+                    f"names an item of '{source}', a Roster without the label "
+                    f"keys {', '.join(sorted(missing, key=int))}"
+                )
             else:
                 continue
             issues.append(
@@ -2802,12 +2813,13 @@ class ValidationProcessor:
                     "type": "roster_subject_not_answerable",
                     "message": (
                         f"Roster '{block_id}' declares subjectFrom '{subject_from}', "
-                        f"which {reason}. The per-iteration subject can never resolve, "
-                        f"so every iteration silently falls back to its static label."
+                        f"which {reason}. An iteration it gives no subject silently "
+                        f"falls back to its static label."
                     ),
                     "suggestion": (
-                        f"Point subjectFrom at an answerable item inside '{block_id}' "
-                        f"— typically the Textarea Question collecting the subject's "
+                        f"Point subjectFrom at an answerable item inside '{block_id}', "
+                        f"or inside an earlier Roster with the same label keys — "
+                        f"typically the Textarea Question collecting the subject's "
                         f"name — or drop it and keep the static labels."
                     ),
                 }

@@ -1201,10 +1201,6 @@ class QMLLoader:
             item["_roster_block_id"] = block["id"]
             item["_roster_iterate_over"] = block.get("iterateOver", "")
             item["_roster_labels"] = block.get("labels", {})
-            # subjectFrom (optional): id of the inner item whose per-iteration
-            # answer becomes the iteration's display subject (F-001). None when
-            # the roster keeps the static labels.
-            item["_roster_subject_from"] = block.get("subjectFrom")
         # Capped-Group metadata propagation, mirroring the Roster branch. Only a
         # Group that declares `count` tags its items — an uncapped Group asks
         # all items, so there is no draw cap to carry. `count` is already

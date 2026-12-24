@@ -1606,6 +1606,40 @@ class TestAuthoringLints:
         }
         assert "b_good_roster" not in flagged
 
+    @pytest.mark.parametrize(
+        ("change", "reason"),
+        [
+            ({}, None),
+            ({"labels": {1: "A", 2: "B", 4: "C", 8: "D", 16: "E"}}, "without the label keys 16"),
+            ({"subjectFrom": "q_consent"}, "outside any Roster"),
+            ({"subjectFrom": "q_nowhere"}, "names no item"),
+        ],
+        ids=["same-people", "more-people", "not-a-roster-item", "missing"],
+    )
+    def test_a_subject_from_an_earlier_roster_needs_all_its_label_keys(self, change, reason):
+        """#2859: the labour Roster takes the names the demographics Roster asked."""
+        raw = yaml.safe_load((FIXTURES_DIR / "roster_household_labour.qml").read_text())
+        labour = next(b for b in raw["questionnaire"]["blocks"] if b["id"] == "member_labour")
+        labour.update(change)
+        assert self._subject_warning(raw, "member_labour", reason)
+
+    def test_a_subject_from_a_later_roster_warns(self):
+        raw = yaml.safe_load((FIXTURES_DIR / "roster_household_labour.qml").read_text())
+        first = next(b for b in raw["questionnaire"]["blocks"] if b["id"] == "member_demographics")
+        first["subjectFrom"] = "q_activity_status"
+        assert self._subject_warning(raw, "member_demographics", "a Roster asked later")
+
+    @staticmethod
+    def _subject_warning(raw, block_id, reason):
+        """Whether ``to_issues`` warns about *block_id*'s subject for *reason* (``None``: not at all)."""
+        state = QMLState(QMLLoader(schema_path=None).load_from_string(_dump_yaml(raw)))
+        messages = [
+            i["message"]
+            for i in ValidationProcessor(state).to_issues()
+            if i["type"] == "roster_subject_not_answerable" and i["item_id"] == block_id
+        ]
+        return messages == [] if reason is None else len(messages) == 1 and reason in messages[0]
+
     def test_authoring_lints_never_flip_is_valid(self):
         """Both are advisory: an instrument that runs, just not as its wording
         promises. Portor's gate is error-only, so a warning here must not reach

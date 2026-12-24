@@ -568,12 +568,13 @@ def _with_roster_banner(walk, item: dict[str, Any]) -> dict[str, Any]:
     active_keys = walk.qml_state.get_roster_active_keys(roster_block_id) or []
     labels = item.get("_roster_labels") or {}
     if iter_key is not None:
+        iter_key = item.get("_recap_iter", iter_key)
         item["iterationKey"] = iter_key
-        # Prefer the engine-resolved subject (dynamic subjectFrom, or the static
-        # label — FlowProcessor._resolve_roster_subject). Label keys may arrive
-        # as strings after a JSONB round trip; try both.
+        # The respondent's own subject first, resolved here so a jump to another
+        # iteration never shows the last one's. Label keys may arrive as
+        # strings after a JSONB round trip; try both.
         item["iterationLabelText"] = (
-            item.get("_roster_current_label")
+            walk.qml_state.roster_subject(roster_block_id, iter_key)
             or labels.get(iter_key)
             or labels.get(str(iter_key))
             or ""
@@ -636,6 +637,10 @@ def _fill_display_text(
     item_id = shown["id"]
     block_id = shown.get("_roster_block_id")
     roster_iteration = None
+    if history_index is None and "_recap_iter" in shown:
+        # The finished walk re-shows its last entry, whoever its Roster stopped at.
+        history_index = len(state.get_history()) - 1
+        history_iter_key = shown["_recap_iter"]
     if history_index is None:
         iter_key = state.current_iter_key(item_id)
         entry_idx = state.entry_index(item_id, iter_key)
@@ -645,7 +650,8 @@ def _fill_display_text(
         if block_id and iter_key is not None:
             roster_iteration = (block_id, iter_key)
     base = state.state_before(entry_idx) if entry_idx is not None else state.tail_state()
-    context = processor.display_context(base["vars"], roster_iteration)
+    shown_in = (block_id, iter_key) if block_id and iter_key is not None else None
+    context = processor.display_context(base["vars"], roster_iteration, shown_in)
 
     def evaluate(source: str) -> Any:
         return processor.python_runner.eval_value(source, **context)

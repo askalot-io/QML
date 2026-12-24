@@ -63,7 +63,11 @@ Architecture under test (all wired together by these tests):
 - Displayed text naming the subject (#2858): a title reading the Roster's
   `subjectFrom` item shows the iteration's label until the name is typed,
   then the name, in every iteration; the stepper shows each visited entry
-  with its own iteration's name after the walk moved on.
+  with its own iteration's name after the walk moved on. A later Roster over
+  the same people takes the names given in the earlier one (#2859).
+- An answer off the path is nobody's (#2855): a removed iteration, and an item a
+  person is no longer asked, are read by no later condition or codeBlock, stay
+  stored, and pre-fill when they come back.
 """
 
 import json
@@ -71,6 +75,7 @@ import unittest
 from pathlib import Path
 
 import pytest
+import yaml
 from askalot_qml.api import flow_service
 from askalot_qml.api.flow_service import FlowOutcome
 from askalot_qml.core.flow_processor import FlowProcessor
@@ -310,6 +315,97 @@ class TestEmptyMaskSkipsRoster(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 
+_QML_ROSTER_NAME_BY_CODE = """
+qmlVersion: "2.11"
+questionnaire:
+  title: Household
+  blocks:
+    - id: people
+      kind: Roster
+      iterateOver: "3"
+      labels: {1: Person 1, 2: Person 2}
+      subjectFrom: q_name
+      items:
+        - id: q_self
+          kind: Question
+          title: "Is this you?"
+          codeBlock: |
+            if q_self.outcome == 1:
+                q_name.outcome = "You"
+          input: {control: Radio, labels: {1: "It is me", 2: "Somebody else"}}
+        - id: q_name
+          kind: Question
+          title: "Name?"
+          precondition: [{predicate: q_self.outcome == 2}]
+          input: {control: Textarea}
+    - id: after
+      items:
+        - {id: q_end, kind: Question, title: "Anything else?", input: {control: Textarea}}
+"""
+
+_QML_ROSTER_MASK_FROM_ROSTER = """
+qmlVersion: "2.11"
+questionnaire:
+  title: Household
+  blocks:
+    - id: people
+      kind: Roster
+      iterateOver: "1"
+      labels: {1: Person 1}
+      items:
+        - {id: q_jobs, kind: Question, title: "How many jobs?", input: {control: Editbox, min: 0, max: 2}}
+    - id: jobs
+      kind: Roster
+      iterateOver: (1 << q_jobs.outcomes[1]) - 1
+      labels: {1: Job 1, 2: Job 2}
+      items:
+        - {id: q_job, kind: Question, title: "Which job?", input: {control: Textarea}}
+    - id: after
+      items:
+        - {id: q_more, kind: Question, title: "More?", input: {control: Textarea}}
+        - {id: q_end, kind: Question, title: "Anything else?", input: {control: Textarea}}
+"""
+
+
+_QML_ROSTER_STALE_ANSWER = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Household
+  codeInit: employed = 0
+  blocks:
+    - id: start
+      items:
+        - {id: q_size, kind: Question, title: "How many people?", input: {control: Editbox, min: 1, max: 2}}
+    - id: people
+      kind: Roster
+      iterateOver: (1 << q_size.outcome) - 1
+      labels: {1: Person 1, 2: Person 2}
+      items:
+        - {id: q_age, kind: Question, title: "Age?", input: {control: Slider, min: 0, max: 120}}
+        - id: q_activity
+          kind: Question
+          title: "Working?"
+          precondition: [{predicate: q_age.outcome >= 15}]
+          input: {control: Radio, labels: {1: "Yes, works", 2: "No, does not"}}
+        - id: q_hours
+          kind: Question
+          title: "Hours?"
+          precondition: [{predicate: q_activity.outcome == 1}]
+          input: {control: Slider, min: 0, max: 80}
+    - id: after
+      items:
+        - id: q_end
+          kind: Question
+          title: "Anything else?"
+          codeBlock: |
+            employed = 0
+            for bit in [1, 2]:
+                if q_activity.outcomes.get(bit) == 1:
+                    employed = employed + 1
+          input: {control: Textarea}
+"""
+
+
 class TestMidSurveyMaskChange(unittest.TestCase):
     def test_swap_breakfast_for_lunch_retains_dinner_hides_breakfast(self):
         processor, state = _load("roster_multiselect.qml")
@@ -363,6 +459,194 @@ class TestMidSurveyMaskChange(unittest.TestCase):
         self.assertEqual(per_meal[2], {"q_satisfaction": 3, "q_notes": "short break"})
         # Bit 4 retained.
         self.assertEqual(per_meal[4], {"q_satisfaction": 5, "q_notes": "great"})
+
+    def _walk_back_to(self, processor, state, item_id):
+        for _ in range(20):
+            if processor.get_current_item(state, backward=True)["id"] == item_id:
+                return
+        raise AssertionError(f"Back never reached {item_id}")
+
+    def test_a_removed_iteration_is_not_read_by_a_later_condition(self):
+        """#2855: Breakfast is answered, then unticked. A later gate and a
+        codeBlock read it as never ticked; ticked again, it is back with its
+        answers pre-filled."""
+        raw = yaml.safe_load((FIXTURES_DIR / "roster_multiselect.qml").read_text())
+        raw["questionnaire"]["blocks"].append(
+            {
+                "id": "after",
+                "items": [
+                    {
+                        "id": "q_breakfast_followup",
+                        "kind": "Question",
+                        "title": "More about breakfast?",
+                        "precondition": [{"predicate": "q_satisfaction.outcomes.get(1, 0) >= 1"}],
+                        "input": {"control": "Textarea"},
+                    },
+                    {
+                        "id": "q_end",
+                        "kind": "Question",
+                        "title": "Anything else?",
+                        "codeBlock": "rated = len(q_satisfaction.outcomes)",
+                        "input": {"control": "Textarea"},
+                    },
+                ],
+            }
+        )
+        state = QMLState(QMLLoader().load_from_string(yaml.safe_dump(raw, sort_keys=False)))
+        processor = FlowProcessor(state)
+        answers = {
+            "q_meals_eaten": 5,
+            "q_satisfaction": 4,
+            "q_notes": "fine",
+            "q_breakfast_followup": "toast",
+            "q_end": "no",
+        }
+        walked = _walk_and_answer(processor, state, answers)
+        self.assertIn(("q_breakfast_followup", None), walked)
+        self.assertEqual(state.tail_state()["vars"]["rated"], 2)
+
+        self._walk_back_to(processor, state, "q_meals_eaten")
+        processor.process_item(state, "q_meals_eaten", 4, source=SOURCE_RESPONDENT)
+        walked = _walk_and_answer(processor, state, answers)
+        self.assertEqual(walked, [("q_satisfaction", 4), ("q_notes", 4), ("q_end", None)])
+        self.assertEqual(state.tail_state()["vars"]["rated"], 1)
+        # A value a codeBlock wrote in a removed iteration leaves with it too.
+        state.get_item("q_notes")["_asked_in"].remove(1)
+        notes = processor._evaluation_context(state.get_all_items())["q_notes"].outcomes
+        self.assertEqual(list(notes), [4])
+
+        self._walk_back_to(processor, state, "q_meals_eaten")
+        processor.process_item(state, "q_meals_eaten", 5, source=SOURCE_RESPONDENT)
+        breakfast = processor.get_current_item(state)
+        self.assertEqual((breakfast["id"], breakfast["outcome"]), ("q_satisfaction", 4))
+
+    def _names(self, processor, state):
+        names = processor._evaluation_context(state.get_all_items())["q_name"].outcomes
+        self.assertEqual({k: state.roster_subject("people", k) for k in names}, dict(names))
+        return dict(names)
+
+    def test_a_name_set_by_code_counts_for_the_person_it_was_set_for(self):
+        state = QMLState(QMLLoader().load_from_string(_QML_ROSTER_NAME_BY_CODE))
+        processor = FlowProcessor(state)
+        _walk_and_answer(processor, state, {("q_self", 1): 1, ("q_self", 2): 2, "q_name": "Ben", "q_end": "no"})
+        self.assertEqual(self._names(processor, state), {1: "You", 2: "Ben"})
+
+    def test_a_name_set_by_code_replaces_an_answer_given_before_stepping_back(self):
+        """Person 1 typed Ann, stepped back and said it is them; then took that back."""
+        state = QMLState(QMLLoader().load_from_string(_QML_ROSTER_NAME_BY_CODE))
+        processor = FlowProcessor(state)
+        rest = {("q_self", 2): 2, ("q_name", 2): "Ben", "q_end": "no"}
+        _walk_and_answer(processor, state, {("q_self", 1): 2, ("q_name", 1): "Ann", **rest})
+
+        def back_to_the_first_question():
+            while state.get_history_with_iter() != [("q_self", 1)]:
+                processor.get_current_item(state, backward=True)
+
+        back_to_the_first_question()
+        processor.process_item(state, "q_self", 1, source=SOURCE_RESPONDENT)
+        # q_name is nowhere on the path, and the value set for person 1 still reads.
+        self.assertFalse(processor._orphaned(state.get_item("q_name"), processor._on_path(), 1))
+        self.assertEqual(self._names(processor, state), {1: "You"})
+        _walk_and_answer(processor, state, rest)
+        self.assertEqual(self._names(processor, state), {1: "You", 2: "Ben"})
+
+        back_to_the_first_question()
+        processor.process_item(state, "q_self", 2, source=SOURCE_RESPONDENT)
+        self.assertEqual(self._names(processor, state), {})
+        asked = processor.get_current_item(state)
+        self.assertEqual((asked["id"], asked["outcome"]), ("q_name", "Ann"))
+
+    def test_a_roster_entered_for_nobody_is_entered_again_after_a_jump_back(self):
+        state = QMLState(QMLLoader().load_from_string(_QML_ROSTER_MASK_FROM_ROSTER))
+        processor = FlowProcessor(state)
+        processor.get_current_item(state)
+        processor.process_item(state, "q_jobs", 0, source=SOURCE_RESPONDENT)
+        self.assertEqual(processor.get_current_item(state)["id"], "q_more")
+        processor.process_item(state, "q_jobs", 2, source=SOURCE_RESPONDENT)
+        answers = {"q_job": "clerk", "q_more": "no", "q_end": "no"}
+        self.assertEqual(
+            _walk_and_answer(processor, state, answers),
+            [("q_job", 1), ("q_job", 2), ("q_more", None), ("q_end", None)],
+        )
+
+    def test_an_answer_withdrawn_on_a_second_visit_is_gone(self):
+        processor, state = _load("roster_multiselect.qml")
+        _walk_and_answer(processor, state, {"q_meals_eaten": 1, "q_satisfaction": 4, "q_notes": "fine"})
+        processor.process_item(state, "q_notes", None, source=SOURCE_RESPONDENT)
+        self.assertIsNone(state.get_roster_outcome("per_meal", 1, "q_notes"))
+        self.assertIsNone(processor.get_current_item(state)["outcome"])
+
+    def test_the_same_answers_ask_the_same_questions_however_they_were_reached(self):
+        """The last person was once 30 and working, and is 10: a gate on the
+        activity is as undecided as if they had said 10 at once."""
+        qml = _QML_ROSTER_STALE_ANSWER.replace(
+            "        - id: q_end\n",
+            "        - id: q_not_working\n"
+            "          kind: Question\n"
+            '          title: "Why not?"\n'
+            "          precondition: [{predicate: q_activity.outcome != 1}]\n"
+            "          input: {control: Textarea}\n"
+            "        - id: q_end\n",
+        )
+        answers = {"q_size": 2, ("q_age", 1): 40, "q_activity": 1, "q_hours": 38, "q_end": "no"}
+        histories = []
+        for first_age in (10, 30):
+            state = QMLState(QMLLoader().load_from_string(qml))
+            processor = FlowProcessor(state)
+            _walk_and_answer(processor, state, {**answers, ("q_age", 2): first_age})
+            while state.get_history_with_iter()[-1] != ("q_age", 2):
+                processor.get_current_item(state, backward=True)
+            processor.process_item(state, "q_age", 10, source=SOURCE_RESPONDENT)
+            _walk_and_answer(processor, state, answers)
+            histories.append(state.get_history_with_iter())
+        self.assertEqual(histories[0], histories[1])
+        self.assertNotIn(("q_not_working", None), histories[0])
+
+    def test_an_answer_the_person_no_longer_gets_asked_is_not_read_for_them(self):
+        """#2855 inside one iteration: Ann had a job at 40; corrected to 10, her
+        activity question is skipped, and the old answer must not open the job
+        question, though Ben was asked about his activity."""
+        state = QMLState(QMLLoader().load_from_string(_QML_ROSTER_STALE_ANSWER))
+        processor = FlowProcessor(state)
+        _walk_and_answer(
+            processor,
+            state,
+            {"q_size": 2, "q_age": 40, "q_activity": 1, "q_hours": 38, "q_end": "no"},
+        )
+        self._walk_back_to(processor, state, "q_size")
+        processor.process_item(state, "q_size", 2, source=SOURCE_RESPONDENT)
+        walked = _walk_and_answer(
+            processor,
+            state,
+            {
+                ("q_age", 1): 40,
+                ("q_age", 2): 10,
+                "q_activity": 1,
+                "q_hours": 38,
+                "q_end": "no",
+            },
+        )
+        self.assertEqual(
+            walked,
+            [
+                ("q_age", 1),
+                ("q_activity", 1),
+                ("q_hours", 1),
+                ("q_age", 2),
+                ("q_end", None),
+            ],
+        )
+        self.assertEqual(state.tail_state()["vars"]["employed"], 1)
+        self.assertEqual(state["roster_outcomes"]["people"][2]["q_activity"], 1)
+        # A finished Roster's item holds the last person's answer: off the path, it reads as none.
+        self.assertTrue(
+            processor._evaluate_condition(
+                "q_activity.outcome is None",
+                lambda: processor._evaluation_context(state.get_all_items()),
+                item_id="q_end",
+                condition_type="precondition",
+            )
+        )
 
     def test_grow_mask_keeps_existing_iters_and_adds_new(self):
         processor, state = _load("roster_multiselect.qml")
@@ -861,6 +1145,31 @@ questionnaire:
 """
 
 
+_QML_TWO_ROSTERS = """
+qmlVersion: "2.10"
+questionnaire:
+  title: Two rosters
+  blocks:
+    - id: start
+      items:
+        - {id: q_size, kind: Question, title: "How many people?", input: {control: Editbox, min: 1, max: 3}}
+    - id: people
+      kind: Roster
+      iterateOver: (1 << q_size.outcome) - 1
+      labels: {1: Person 1, 2: Person 2, 4: Person 3}
+      subjectFrom: q_name
+      items:
+        - {id: q_name, kind: Question, title: "Name?", input: {control: Textarea}}
+    - id: jobs
+      kind: Roster
+      iterateOver: (1 << q_size.outcome) - 1
+      labels: {1: Person 1, 2: Person 2, 4: Person 3}
+      subjectFrom: q_name
+      items:
+        - {id: q_job, kind: Question, title: "Job of {{q_name.outcome}}?", input: {control: Textarea}}
+"""
+
+
 class TestDisplayedTextNamesTheIterationsSubject(unittest.TestCase):
     """F1 (#2858): inside a Roster with ``subjectFrom: q_name``, a title reading
     ``{{q_name.outcome}}`` shows the iteration's label until the name is
@@ -884,6 +1193,102 @@ class TestDisplayedTextNamesTheIterationsSubject(unittest.TestCase):
         walk = NavigationWalk(None)
         walk.mode = "direct"
         return walk
+
+    def test_a_later_roster_shows_the_names_given_in_an_earlier_one(self):
+        """#2859: the second Roster over the same people takes its subject from
+        the first, in the banner, in a title and in the stepper, person by
+        person; a person never named keeps the static label."""
+        walk = self._walk()
+        self._present(walk, _QML_TWO_ROSTERS)
+        self._answer(walk, "q_size", 3)
+        for name in ("Anna", "Ben", ""):
+            self._present(walk)
+            self._answer(walk, "q_name", name or None)
+        shown = []
+        for _ in range(3):
+            item = self._present(walk)
+            shown.append((item["iterationLabelText"], item["title"]))
+            self._answer(walk, "q_job", "clerk")
+
+        self.assertEqual(
+            shown,
+            [("Anna", "Job of Anna?"), ("Ben", "Job of Ben?"), ("Person 3", "Job of Person 3?")],
+        )
+        titles = [e["title"] for e in flow_service.history_titles(walk) if e["id"] == "q_job"]
+        self.assertEqual(titles, ["Job of Anna?", "Job of Ben?", "Job of Person 3?"])
+
+    def _two_rosters(self, size, names, **jobs):
+        """The two-Roster walk up to the second Roster; *jobs* replaces keys of its question."""
+        raw = yaml.safe_load(_QML_TWO_ROSTERS)
+        raw["questionnaire"]["blocks"][2]["items"][0].update(jobs)
+        walk = self._walk()
+        self._present(walk, yaml.safe_dump(raw, sort_keys=False))
+        self._answer(walk, "q_size", size)
+        for name in names:
+            self._present(walk)
+            self._answer(walk, "q_name", name)
+        return walk
+
+    def test_a_recap_shows_the_person_last_asked_and_their_answer(self):
+        """Only Anna is asked about a job: the recap is hers, not Ben's."""
+        walk = self._two_rosters(
+            2, ("Anna", "Ben"), precondition=[{"predicate": 'q_name.outcomes.get(1) == "Anna" and q_job.outcomes.get(1) is None'}]
+        )
+        self.assertEqual(self._present(walk)["title"], "Job of Anna?")
+        self._answer(walk, "q_job", "clerk")
+        recap = self._present(walk)
+        self.assertTrue(recap["isLast"] and recap["visited"])  # what ends a synthetic fill
+        self.assertEqual((recap["title"], recap["outcome"]), ("Job of Anna?", "clerk"))
+        self.assertEqual(recap.get("iterationLabelText", "Anna"), "Anna")
+
+    def test_a_refusal_in_a_later_roster_names_the_person_refused(self):
+        walk = self._two_rosters(
+            2,
+            ("Anna", "Ben"),
+            postcondition=[{"predicate": 'q_job.outcome != "x"', "hint": "Not for {{q_name.outcome}}."}],
+        )
+        self._present(walk)
+        step = flow_service.compute_evaluate_item(
+            walk, None, item_id="q_job", outcome="x", skip_postcondition=False,
+            source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, pick_token=None, external_input_resolver=None,
+        )
+        self.assertIs(step.outcome, FlowOutcome.REJECTED)
+        self.assertEqual(step.message, "Not for Anna.")
+
+    def test_jumping_back_asks_a_later_roster_again_from_its_first_person(self):
+        """Ben's job is on screen when Anna's name is corrected: both jobs are
+        asked again, or Anna's would be off the path and lost to the data."""
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        self._present(walk)
+        self._answer(walk, "q_job", "clerk")
+        self._present(walk)
+        self._answer(walk, "q_name", "Hanna")
+        asked = _walk_and_answer(
+            FlowProcessor.from_cached_state(walk.qml_state),
+            walk.qml_state,
+            {"q_name": "Ben", "q_job": "clerk"},
+        )
+        self.assertEqual(asked, [("q_name", 2), ("q_job", 1), ("q_job", 2)])
+
+    def test_a_removed_persons_name_is_not_their_iterations_subject(self):
+        """The name stays stored; until the walk asks it again the seat label stands."""
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        state = walk.qml_state
+        self.assertEqual(state.roster_subject("jobs", 2), "Ben")
+        processor = FlowProcessor.from_cached_state(state)
+        while processor.get_current_item(state, backward=True)["id"] != "q_size":
+            pass
+        processor.process_item(state, "q_size", 1, source=SOURCE_RESPONDENT)
+        self.assertEqual(state.get_roster_outcome("people", 2, "q_name"), "Ben")
+        self.assertIsNone(state.roster_subject("jobs", 2))
+
+    def test_the_banner_follows_the_live_iteration_not_the_last_presentation(self):
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        item = walk.qml_state.get_item("q_job")
+        for iter_key, name in ((2, "Ben"), (1, "Anna")):
+            walk.qml_state["roster_iter"]["jobs"] = iter_key
+            walk.qml_state["roster_active_keys"]["jobs"] = [1, 2]
+            self.assertEqual(flow_service.presented_item(walk, item)["iterationLabelText"], name)
 
     def test_a_three_person_walk_names_each_iterations_subject(self):
         walk = self._walk()

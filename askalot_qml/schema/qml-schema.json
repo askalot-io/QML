@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Questionnaire Markup Language",
-  "version": "2.10.0",
+  "version": "2.11.0",
   "type": "object",
   "required": [
     "qmlVersion",
@@ -84,7 +84,7 @@
         },
         "subjectFrom": {
           "type": "string",
-          "description": "Roster only (optional): id of an inner item whose per-iteration answer becomes the iteration's display subject (e.g. the name a respondent enters). Falls back to the matching 'labels' entry until that item is answered."
+          "description": "Optional id of the item whose per-iteration answer names each iteration in place of its static label, which is shown until that item is answered. It is an item of this Roster or, from 2.11.0, of an earlier Roster that has every one of this Roster's label keys: each iteration takes the answer given under the same key. Display only: the power-of-2 key stays the iteration's identity."
         },
         "count": {
           "type": "integer",

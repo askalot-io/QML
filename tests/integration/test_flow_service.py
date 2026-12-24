@@ -1812,6 +1812,12 @@ class TestTheHouseholdShowcaseReadsAsWritten:
             step = _show(survey)
 
         assert survey.qml_state.get_history() == [item_id for item_id, _, _ in script]
+        # Nothing is left: the recap is the last question asked, not one Cara skipped (#2863).
+        assert (step.item["id"], step.item["title"]) == (
+            "q_activity",
+            "What was Cara's main activity last week?",
+        )
+        assert survey.current_item_id == "q_activity"
 
     def test_a_refused_tenure_names_its_subject(self, clock):
         """Anna, 41, cannot have had her job for 30 years."""
