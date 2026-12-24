@@ -160,6 +160,8 @@ _YAML_LITERAL_SUGGESTIONS: dict[str, str] = {
 #: "tragen Sie … ein", "füllen Sie … aus", "nennen Sie", "zählen Sie … auf" —
 #: the gap stops at the sentence's end, and a clause carrying "kein"/"nicht"
 #: is an instruction NOT to write, as "Geben Sie keine Daten an" is).
+#: The reflexive "inscrivez-vous" and "tragen Sie sich ein" mean "sign up",
+#: not "write in", and stay silent.
 #: "Por favor, lea", "Veuillez lire" and "Bitte lesen Sie"
 #: are instructions to read and stay silent. Every ``en`` instrument and its
 #: twin in another supported language get the same verdict. A language added
@@ -173,11 +175,11 @@ _COMMENT_ASKS_INSCRIPTION = re.compile(
     r"|írja\s+(?:be|le|ide)|adja\s+meg|sorolja\s+fel|nevezze\s+meg|töltse\s+ki"
     r"|escriba|indique|anote|especifique|enumere|introduzca|rellene"
     r"|[ée]crivez|[ée]crire|indiquez|indiquer|pr[ée]cisez|pr[ée]ciser"
-    r"|inscrivez|inscrire|[ée]num[ée]rez|[ée]num[ée]rer"
+    r"|inscrivez(?!-vous)|inscrire|[ée]num[ée]rez|[ée]num[ée]rer"
     r"|saisissez|saisir|remplissez|remplir"
     r"|schreiben\s+Sie|nennen\s+Sie"
     r"|geben\s+Sie\b(?![^.;:?!]*\b(?:kein|nicht))[^.;:?!]*?\b(?:an|ein)(?=\s*(?:[.;:?!,]|$))"
-    r"|tragen\s+Sie\b(?![^.;:?!]*\b(?:kein|nicht))[^.;:?!]*?\bein(?=\s*(?:[.;:?!,]|$))"
+    r"|tragen\s+Sie\b(?!\s+sich\b)(?![^.;:?!]*\b(?:kein|nicht))[^.;:?!]*?\bein(?=\s*(?:[.;:?!,]|$))"
     r"|füllen\s+Sie\b(?![^.;:?!]*\b(?:kein|nicht))[^.;:?!]*?\baus(?=\s*(?:[.;:?!,]|$))"
     r"|zählen\s+Sie\b[^.;:?!]*?\bauf(?=\s*(?:[.;:?!,]|$)))\b",
     re.IGNORECASE,

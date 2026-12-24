@@ -1484,6 +1484,10 @@ class TestLanguageNeutralVerdicts:
             ("Bitte tragen Sie Ihren Namen ein.", True),
             ("Geben Sie an, wie oft Sie pendeln.", True),
             ("Bitte lesen Sie die Anweisungen.", False),
+            ("Inscrivez votre nom.", True),
+            ("Inscrivez-vous aux webinaires.", False),
+            ("Veuillez vous inscrire ici.", False),
+            ("Tragen Sie sich hier für das Webinar ein.", False),
         ],
     )
     def test_inscription_verbs_cover_every_language(self, title, asks):
