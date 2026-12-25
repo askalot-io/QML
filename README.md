@@ -1,8 +1,8 @@
 # QML: Formally Verified Branching Questionnaires, Checklists and Procedures
 
-**QML (Questionnaire Markup Language) is a declarative YAML language for
-structured data collection that is designed in one place and time and carried
-out in another.** Its validator uses the Z3 SMT solver to check the branching
+**QML is a declarative YAML language for structured data collection that is
+designed in one place and time and carried out in another.** The name comes from
+*Questionnaire Markup Language*, its first application. Its validator uses the Z3 SMT solver to check the branching
 logic mathematically *before* anyone runs it. It proves that there are no dead
 ends, no isolated questions and no contradictions, and that there is always a
 possible path from the beginning to the end.
