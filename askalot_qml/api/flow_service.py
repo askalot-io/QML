@@ -341,11 +341,12 @@ def materialize_walk_state(
         parsed = apply_translation(parsed, translation)
     walk.qml_state = QMLState(parsed)
     processor = processor_for(walk.qml_state)
-    # Pre-answer external items from the respondent record before the flow is
-    # walked. Idempotent (the resolver's own sentinel guards re-entry) and
+    # Take the values the respondent record holds for external items; the walk
+    # answers each item when it reaches it. Idempotent (the resolver's own sentinel guards re-entry) and
     # fail-safe (never raises).
     if external_input_resolver is not None:
         external_input_resolver(walk, processor)
+        processor.give_supplied_answers(walk.qml_state)
     return processor
 
 
@@ -639,8 +640,9 @@ def _fill_display_text(
     roster_iteration = None
     if history_index is None and "_recap_iter" in shown:
         # The finished walk re-shows its last entry, whoever its Roster stopped at.
-        history_index = len(state.get_history()) - 1
         history_iter_key = shown["_recap_iter"]
+        entries = state.get_history_with_iter()
+        history_index = max(i for i, e in enumerate(entries) if e == (item_id, history_iter_key))
     if history_index is None:
         iter_key = state.current_iter_key(item_id)
         entry_idx = state.entry_index(item_id, iter_key)
@@ -1033,6 +1035,10 @@ def compute_evaluate_item(
             processor=processor,
         )
 
+    # After Back, the item on screen may lie behind supplied ones.
+    if item_id not in walk.qml_state.get_history():
+        processor.give_supplied_answers(walk.qml_state)
+
     result = processor.process_item(
         walk.qml_state,
         item_id,
@@ -1051,6 +1057,8 @@ def compute_evaluate_item(
             audit_actions=audit_actions,
             processor=processor,
         )
+    if not skip_postcondition:
+        processor.give_supplied_answers(walk.qml_state)
     return FlowStep(
         FlowOutcome.ACCEPTED,
         output=result.get("output") or None,
@@ -1190,8 +1198,10 @@ def compute_navigate_to_item(
             FlowOutcome.ITEM_NOT_FOUND, persist=initialized, audit_actions=audit_actions
         )
 
-    navigation_history = walk.qml_state.get_history()
-    is_in_history = target_item_id in navigation_history
+    # After Back, supplied items may lie between the walk and the target.
+    if target_item_id not in walk.qml_state.get_history():
+        processor.give_supplied_answers(walk.qml_state)
+    is_in_history = target_item_id in walk.qml_state.get_history()
 
     has_valid_path = False
     if not is_in_history:
@@ -1252,6 +1262,10 @@ def compute_navigate_to_item(
         # pass, that entry's iteration, its outcomes and its visited flags
         # back (#1808), so a re-answer stays one `(item, iteration)` entry.
         processor.rewind_to_first_entry(walk.qml_state, target_item_id)
+        if walk.qml_state.is_externally_supplied(target_item_id):
+            # Unvisited is what says a supplied item is on screen
+            # (``FlowProcessor._shown_entries``): Back then leaves this one.
+            target_item["visited"] = False
     else:
         # A forward jump: the target joins the path in its live Roster
         # iteration (None outside a Roster), and a capped-Group target takes
@@ -1310,6 +1324,10 @@ def compute_finish(walk, *, at_end: bool) -> FlowStep:
     if walk.status == "completed":
         return FlowStep(FlowOutcome.ALREADY_COMPLETED, was_completed=True)
 
+    # Back's convenience save cuts the supplied answers behind the item it
+    # leaves; an answer that stays given keeps them.
+    if isinstance(walk.qml_state, QMLState) and walk.qml_state.get("external_values"):
+        processor_for(walk.qml_state).give_supplied_answers(walk.qml_state)
     close_walk(walk)
     if at_end:
         return FlowStep(FlowOutcome.JUST_COMPLETED, persist=True, audit_actions=["completed"])

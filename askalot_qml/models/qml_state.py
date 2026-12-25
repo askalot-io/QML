@@ -41,7 +41,6 @@ WARNING_TYPE_LABELS: dict[str, str] = {
     "roster_mask_undeclared": N_("Repeated-question list names undeclared options"),
     "external_prefill_not_external": N_("Supplied value ignored: the item takes no outside value"),
     "external_prefill_block_kind": N_("Supplied value ignored: the item is in a repeating block"),
-    "external_prefill_precondition": N_("Supplied value ignored: the item is not shown"),
     "external_prefill_domain": N_("Supplied value ignored: it is not a valid answer"),
     "external_prefill_postcondition": N_("Supplied value ignored: it fails the answer check"),
 }
@@ -460,7 +459,7 @@ class QMLState(dict):
         # External-input prefill state (QML External Inputs plan, U2).
         #
         #  * `external_provenance`  Per-item provenance marker for outcomes the
-        #                           platform AUTO-ANSWERED at survey init from
+        #                           platform AUTO-ANSWERED in the walk from
         #                           an external source (respondent demographics
         #                           / custom_attributes). Shape:
         #                           {item_id: {"source": "<label>"}}. Read by
@@ -478,6 +477,11 @@ class QMLState(dict):
         #                           before applying to avoid re-injecting (and
         #                           re-running external codeBlocks) on a
         #                           re-entrant init.
+        #  * `external_values`     {item_id: [value, source label]}, held from
+        #                           init for the walk's whole life, a completed
+        #                           one included: a backward edit, after the
+        #                           end too, can take an item off the path and
+        #                           bring it back.
         self.setdefault("external_provenance", {})
 
         # Restore int keys for roster_outcomes after a JSON roundtrip. JSON
@@ -918,6 +922,7 @@ class QMLState(dict):
         # (the sentinel and per-item provenance markers must not survive a
         # wholesale outcome reset — the resolver re-runs on the next init).
         self["external_provenance"] = {}
+        self.pop("external_values", None)
         self.pop("external_inputs_applied", None)
 
         # Clear navigation_path to trigger re-initialization in FlowProcessor
@@ -1119,6 +1124,18 @@ class QMLState(dict):
         """True iff this item's outcome was auto-answered from an external source."""
         return item_id in self.get("external_provenance", {})
 
+    def hold_external_value(self, item_id: str, value: Any, source: str) -> None:
+        """Keep a value the platform holds for *item_id* until the walk reaches it."""
+        self.setdefault("external_values", {})[item_id] = [value, source]
+
+    def held_external_value(self, item_id: str) -> list[Any] | None:
+        """``[value, source label]`` held for an item, or None."""
+        return self.get("external_values", {}).get(item_id)
+
+    def drop_external_value(self, item_id: str) -> None:
+        """Forget an item's held value: its check refused it, or somebody answered."""
+        self.get("external_values", {}).pop(item_id, None)
+
     def external_inputs_applied(self) -> bool:
         """True once the U2 resolver has run for this survey (re-entrancy guard)."""
         return bool(self.get("external_inputs_applied", False))
@@ -1246,6 +1263,17 @@ class QMLState(dict):
         event["s"] = _now_ms()
         event["c"] = committed
 
+    def discard_open_timing_event(self, item_id: str, iter_key: int | None) -> None:
+        """Remove the open event of a supplied value its item refused.
+
+        The one removal from the log: nobody was shown the item, so the event
+        is no presentation, and left open it would carry the prefill's source
+        onto the answer the respondent then gives.
+        """
+        event = self._find_open_timing_event(item_id, iter_key)
+        if event is not None and event["src"] == SOURCE_EXTERNAL_PREFILL:
+            self["response_timing"] = [e for e in self["response_timing"] if e is not event]
+
     def install_synthetic_timing(
         self,
         pairs: list[tuple[str, int | None]],
@@ -1263,7 +1291,10 @@ class QMLState(dict):
         survey's completion moment), so the events read as one sitting rather
         than as overlapping intervals that no respondent could have produced.
 
-        Refuses to touch a log containing any non-synthetic event. That is the
+        A supplied answer (``SOURCE_EXTERNAL_PREFILL``) keeps its own event ahead
+        of the timeline: the fill did not generate it, and no person measured it.
+
+        Refuses to touch a log containing any other event. That is the
         load-bearing guard: without it this method could overwrite a real
         respondent's measured timing with invented numbers that look exactly as
         plausible, and nothing downstream could tell the difference. Every event
@@ -1281,7 +1312,7 @@ class QMLState(dict):
 
         Raises:
             ValueError: On a length mismatch, or when the existing log holds an
-                event from any source other than synthetic.
+                event a person made.
         """
         if len(pairs) != len(spans_ms):
             raise ValueError(
@@ -1289,7 +1320,11 @@ class QMLState(dict):
             )
 
         existing = self.get("response_timing", [])
-        foreign = {event.get("src") for event in existing} - {SOURCE_SYNTHETIC}
+        supplied = [event for event in existing if event.get("src") == SOURCE_EXTERNAL_PREFILL]
+        foreign = {event.get("src") for event in existing} - {
+            SOURCE_SYNTHETIC,
+            SOURCE_EXTERNAL_PREFILL,
+        }
         if foreign:
             raise ValueError(
                 f"refusing to synthesize timing over measured events from {sorted(foreign)}"
@@ -1310,7 +1345,7 @@ class QMLState(dict):
             )
             cursor -= span
         events.reverse()
-        self["response_timing"] = events
+        self["response_timing"] = supplied + events
 
     def has_open_timing_event(self, item_id: str, iter_key: int | None) -> bool:
         """True while this (item, iteration) is presented but not yet submitted.

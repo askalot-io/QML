@@ -1,47 +1,45 @@
 """
 Integration tests for external-input prefill (QML External Inputs plan, U2).
 
-Tests the auto-answer resolver `FlowProcessor.apply_external_inputs`, which
-drives `external: true` items through the normal `process_item` path at survey
-init from a service-supplied `{item_id: value}` injection map:
+Tests `FlowProcessor.apply_external_inputs`, which holds the values a campaign
+supplies for `external: true` items, and the walk, which gives each one as the
+answer when it reaches its item:
 
-- Happy: an in-domain injection auto-answers the item, runs its codeBlock, and
-  hides it from the flow (AE1 / R9).
-- Missing: an external item with no injection is asked in the normal flow (AE2 / R10).
-- Out-of-domain: a value outside the item's declared domain is rejected and the
-  item is asked (AE3 / R11); a single number for a Range item is declined the
-  same way, since a Range answer is a pair (#1474).
-- Provenance: an auto-answered outcome carries the externally-supplied marker;
-  an answer that replaces the value drops it, one re-submitting it keeps it (R12).
-- Precondition-false: a precondition-false external stays absent despite a value.
-- Postcondition-fail: an in-domain value failing the postcondition leaves the
-  item unresolved (no history, no provenance) and asked in the flow; a hint
-  that reads the answer (``{{q_ext.outcome or "…"}}``) is recorded as written,
-  so neither the warning nor a log line carries the supplied value.
-- History: an auto-answered external item appears in state['history'] so U3 can
-  extract it.
-- Re-entrancy: a second apply pass does not re-inject or re-run codeBlocks.
-- Guard: a non-external item with an injection value is ignored.
-- Ordering: an external item whose codeBlock feeds a later external resolves in
-  dependency order.
-- Timing (R9): a prefilled answer records a committed event tagged
-  `external_prefill` with zero elapsed time — the honest record for a value
-  nobody read a question to produce.
-- Decline warnings (R17): every gate that turns a supplied value away records a
-  `external_prefill_<gate>` warning naming itself, so a dropped value is
-  detectable instead of surviving only as a counter in a log line.
+- Happy: an in-domain value answers the item through `process_item` (codeBlock,
+  history, provenance marker, a zero-duration timing event tagged
+  `external_prefill`), and the item is not shown.
+- At its turn (#2789): a gate on an earlier answer decides with that answer, both
+  ways; an item the path skips takes no value and records no warning.
+- Refused at init, with a warning naming the gate and never the value: an item
+  that is not external, one in a repeated block, a value outside the domain (a
+  single number for a Range included, #1474).
+- Refused at its turn: a value the item's check refuses; the item is asked.
+- Back steps over an item that was never shown, also from the end; the walk
+  forward answers it again when it is still on the path.
+- An answer that replaces the supplied value drops the marker and the held value;
+  one re-submitting it keeps the marker (R12).
+- Held values survive a JSON roundtrip and leave the state when the walk ends.
+- Re-entrancy: a second apply pass holds nothing.
 
 These integration tests build a FlowProcessor over inline QML (no service
-layer, no repository) and assert on the resulting QMLState — the shared apply
-logic both survey runtimes (Portor + SirWay) call in U5.
+layer, no repository) and assert on the resulting QMLState, because every survey
+runtime shares this logic.
 """
 
+import inspect
+import json
+import sys
 from typing import Any
 
 import pytest
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.qml_loader import QMLLoader
-from askalot_qml.models.qml_state import SOURCE_EXTERNAL_PREFILL, SOURCE_RESPONDENT, QMLState
+from askalot_qml.models.qml_state import (
+    SOURCE_EXTERNAL_PREFILL,
+    SOURCE_RESPONDENT,
+    SOURCE_SYNTHETIC,
+    QMLState,
+)
 
 
 def _state(qml: str) -> QMLState:
@@ -116,6 +114,64 @@ def _first_item_id(state: QMLState) -> str | None:
     return item.get("id") if item else None
 
 
+# A question, an external item its answer gates (the skip form stored
+# questionnaires use), and a last question.
+_QML_GATED = """
+questionnaire:
+  title: Gated external
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_gate
+          kind: Question
+          title: Gate
+          input:
+            control: Radio
+            labels:
+              1: "Yes"
+              2: "No"
+        - id: q_ext
+          kind: Question
+          title: External gated on q_gate
+          external: true
+          precondition:
+            - predicate: "%s"
+          input:
+            control: Radio
+            labels:
+              0: "No"
+              1: "Yes"
+        - id: q_last
+          kind: Question
+          title: Last
+          input:
+            control: Radio
+            labels:
+              1: A
+              2: B
+"""
+
+
+def _supplied(qml: str, values: dict[str, Any]) -> QMLState:
+    """A walk's state with ``values`` taken at init, before its first step."""
+    state = _state(qml)
+    FlowProcessor(state).apply_external_inputs(state, values)
+    return state
+
+
+def _answer(state: QMLState, item_id: str, value: Any) -> None:
+    result = FlowProcessor.from_cached_state(state).process_item(
+        state, item_id, value, source=SOURCE_RESPONDENT
+    )
+    assert result["success"], result
+
+
+def _back(state: QMLState) -> str | None:
+    item = FlowProcessor.from_cached_state(state).get_current_item(state, backward=True)
+    return item["id"] if item else None
+
+
 def _decline_warning(state: QMLState, item_id: str, gate: str) -> dict[str, Any]:
     """The single decline warning this gate recorded for the item.
 
@@ -141,18 +197,18 @@ class TestApplyExternalInputs:
         processor = FlowProcessor(state)
         summary = processor.apply_external_inputs(state, {"q_rotate_out": 1})
 
-        assert summary["applied"] == 1
-        assert "q_rotate_out" in summary["item_ids"]
+        assert summary == {"held": 1, "declined": 0, "item_ids": ["q_rotate_out"]}
+        assert state.get_item("q_rotate_out").get("outcome") is None
+        # Not presented: the walk answers it and goes on to the follow-up.
+        assert _first_item_id(state) == "q_followup"
 
         item = state.get_item("q_rotate_out")
         assert item["outcome"] == 1
         assert item["visited"] is True
         # codeBlock ran: the prefilled item joined history and its derived
         # variable is in the state later items are reached with.
-        assert state.get_history() == ["q_rotate_out"]
+        assert state.get_history() == ["q_rotate_out", "q_followup"]
         assert state.tail_state()["vars"]["rotate_flag"] == 1
-        # Not presented — the flow skips straight to the follow-up.
-        assert _first_item_id(state) == "q_followup"
 
     def test_missing_value_is_asked_in_flow(self):
         """AE2 / R10: an external item with no injection entry is presented."""
@@ -160,7 +216,7 @@ class TestApplyExternalInputs:
         processor = FlowProcessor(state)
         summary = processor.apply_external_inputs(state, {})
 
-        assert summary["applied"] == 0
+        assert summary["held"] == 0
         item = state.get_item("q_rotate_out")
         assert item.get("outcome") is None
         assert item.get("visited") is False
@@ -178,8 +234,8 @@ class TestApplyExternalInputs:
         processor = FlowProcessor(state)
         summary = processor.apply_external_inputs(state, {"q_rotate_out": 7})
 
-        assert summary["applied"] == 0
-        assert summary["skipped"] == 1
+        assert summary["held"] == 0
+        assert summary["declined"] == 1
         item = state.get_item("q_rotate_out")
         assert item.get("outcome") is None
         assert item.get("visited") is False
@@ -198,14 +254,15 @@ class TestApplyExternalInputs:
         state = _state(_QML_RANGE_EXTERNAL)
         summary = FlowProcessor(state).apply_external_inputs(state, {"q_budget": 5})
 
-        assert summary["applied"] == 0
+        assert summary["held"] == 0
         assert state.get_item("q_budget").get("outcome") is None
         assert _decline_warning(state, "q_budget", "domain")["severity"] == "degraded"
 
         state = _state(_QML_RANGE_EXTERNAL)
         summary = FlowProcessor(state).apply_external_inputs(state, {"q_budget": [2, 8]})
 
-        assert summary["applied"] == 1
+        assert summary["held"] == 1
+        assert _first_item_id(state) == "q_followup"
         assert state.get_item("q_budget")["outcome"] == [2, 8]
 
     def test_provenance_marker_recorded(self):
@@ -213,6 +270,7 @@ class TestApplyExternalInputs:
         state = _state(_QML_BASIC)
         processor = FlowProcessor(state)
         processor.apply_external_inputs(state, {"q_rotate_out": 0})
+        _first_item_id(state)
 
         assert state.is_externally_supplied("q_rotate_out")
         assert state.get_external_provenance("q_rotate_out") == {"source": "q_rotate_out"}
@@ -227,11 +285,14 @@ class TestApplyExternalInputs:
         state = _state(_QML_BASIC)
         processor = FlowProcessor(state)
         processor.apply_external_inputs(state, {"q_rotate_out": 0})
+        _first_item_id(state)
         assert state.is_externally_supplied("q_rotate_out")
 
         processor.process_item(state, "q_rotate_out", 1, source=SOURCE_RESPONDENT)
 
         assert not state.is_externally_supplied("q_rotate_out")
+        # The respondent's answer stands: the held value is not given again.
+        assert state.held_external_value("q_rotate_out") is None
 
     @pytest.mark.parametrize("skip_postcondition", [True, False])
     def test_resubmitting_the_prefilled_value_keeps_the_marker(self, skip_postcondition):
@@ -242,6 +303,7 @@ class TestApplyExternalInputs:
         state = _state(_QML_BASIC)
         processor = FlowProcessor(state)
         processor.apply_external_inputs(state, {"q_rotate_out": 0})
+        _first_item_id(state)
 
         processor.process_item(
             state,
@@ -261,6 +323,7 @@ class TestApplyExternalInputs:
         state = _state(_QML_BASIC)
         processor = FlowProcessor(state)
         processor.apply_external_inputs(state, {"q_rotate_out": 1})
+        _first_item_id(state)
 
         events = state.get_timing_events_for_item("q_rotate_out")
         assert len(events) == 1
@@ -278,62 +341,212 @@ class TestApplyExternalInputs:
         state = _state(_QML_BASIC)
         processor = FlowProcessor(state)
         processor.apply_external_inputs(state, {"q_rotate_out": 1})
+        _first_item_id(state)
 
         assert "q_rotate_out" in state.get_history()
         # iter_key lockstep: non-roster entry carries None.
         idx = state.get_history().index("q_rotate_out")
         assert state.get("history_iter_key")[idx] is None
 
-    def test_precondition_false_external_stays_absent(self):
-        """A precondition-false external is left unvisited despite a value being
-        present (absent, not answered) — running its codeBlock at init would
-        corrupt downstream branching."""
-        qml = """
+    @pytest.mark.parametrize(
+        ("gate", "answer", "supplied"),
+        [
+            ("not (q_gate.outcome == 2)", 2, False),
+            ("not (q_gate.outcome == 2)", 1, True),
+            ("q_gate.outcome == 1", 1, True),
+            ("q_gate.outcome >= 1", 1, True),
+            ("q_gate.outcome == 1", 2, False),
+        ],
+    )
+    def test_a_gate_on_an_earlier_answer_decides_with_that_answer(self, gate, answer, supplied):
+        """#2789: the value is given when the walk reaches the item, so a path
+        that skips the item takes none and one that reaches it is not asked."""
+        state = _supplied(_QML_GATED % gate, {"q_ext": 1})
+        assert _first_item_id(state) == "q_gate"
+        assert state.get_history() == ["q_gate"]
+
+        _answer(state, "q_gate", answer)
+
+        assert _first_item_id(state) == "q_last"
+        assert state.get_item("q_ext").get("outcome") == (1 if supplied else None)
+        assert state.is_externally_supplied("q_ext") is supplied
+        assert state.get_history() == ["q_gate", *(["q_ext"] if supplied else []), "q_last"]
+        assert state.get_warnings() == []
+
+    def test_back_steps_over_an_item_that_was_never_shown(self):
+        """Back from the item after a supplied one lands on the last item shown,
+        and changing that answer takes the supplied item off the path."""
+        state = _supplied(_QML_GATED % "q_gate.outcome == 1", {"q_ext": 1})
+        _first_item_id(state)
+        _answer(state, "q_gate", 1)
+        assert _first_item_id(state) == "q_last"
+
+        assert _back(state) == "q_gate"
+        assert state.get_history() == ["q_gate"]
+        assert state.get_item("q_ext")["visited"] is False
+
+        _answer(state, "q_gate", 2)
+        assert _first_item_id(state) == "q_last"
+        assert state.get_history() == ["q_gate", "q_last"]
+
+        # Back on the path, it is answered from outside again.
+        assert _back(state) == "q_gate"
+        _answer(state, "q_gate", 1)
+        assert _first_item_id(state) == "q_last"
+        assert state.get_history() == ["q_gate", "q_ext", "q_last"]
+        assert state.is_externally_supplied("q_ext")
+
+    def test_back_at_the_first_shown_item_goes_nowhere(self):
+        """With only supplied items before it, the first item shown has no way
+        back, and the refused step changes nothing."""
+        state = _supplied(_QML_BASIC, {"q_rotate_out": 1})
+        assert _first_item_id(state) == "q_followup"
+
+        assert _back(state) is None
+        assert state.get_history() == ["q_rotate_out", "q_followup"]
+
+    def test_the_end_of_a_walk_whose_last_item_was_supplied(self):
+        """The recap and the way back from the end screen are the last item
+        shown; the supplied item after it was on no screen."""
+        qml = (_QML_GATED % "q_gate.outcome == 1").split("        - id: q_last")[0]
+        state = _supplied(qml, {"q_ext": 1})
+        _first_item_id(state)
+        _answer(state, "q_gate", 1)
+
+        recap = FlowProcessor.from_cached_state(state).get_current_item(state)
+        assert (recap["id"], recap["isLast"]) == ("q_gate", True)
+        assert state.get_history() == ["q_gate", "q_ext"]
+        assert _back(state) is None
+
+        item = FlowProcessor.from_cached_state(state).reenter_top_of_history(state)
+        assert item["id"] == "q_gate"
+        assert state.get_history() == ["q_gate"]
+        assert state.get_item("q_ext")["visited"] is False
+
+    def test_a_supplied_item_the_respondent_jumped_to_stays_on_screen(self):
+        """A jump by id re-opens the item on its own history entry; reading the
+        step again (a page refresh) must not answer it from outside once more."""
+        state = _supplied(_QML_BASIC, {"q_rotate_out": 1})
+        assert _first_item_id(state) == "q_followup"
+
+        FlowProcessor.from_cached_state(state).rewind_to_first_entry(state, "q_rotate_out")
+        state.get_item("q_rotate_out")["visited"] = False
+
+        assert _first_item_id(state) == "q_rotate_out"
+        assert state.get_item("q_rotate_out")["outcome"] == 1
+
+    def test_back_from_a_supplied_item_the_respondent_jumped_to(self):
+        """On screen after a jump, the item is the one Back leaves, so Back
+        lands on the item right before it."""
+        state = _supplied(_QML_GATED % "q_gate.outcome == 1", {"q_ext": 1})
+        _first_item_id(state)
+        _answer(state, "q_gate", 1)
+        assert _first_item_id(state) == "q_last"
+        FlowProcessor.from_cached_state(state).rewind_to_first_entry(state, "q_ext")
+        state.get_item("q_ext")["visited"] = False
+
+        assert _back(state) == "q_gate"
+
+    def test_a_value_refused_after_an_edit_leaves_nothing_behind(self):
+        """The check accepted the value on the first path and refuses it on the
+        edited one: the item is asked blank, unmarked, and timed as shown, not
+        as supplied."""
+        qml = (_QML_GATED % "q_gate.outcome >= 1").replace(
+            "        - id: q_last",
+            """          postcondition:
+            - predicate: "q_ext.outcome == 2 - q_gate.outcome"
+              hint: Mismatch
+        - id: q_last""",
+        )
+        state = _supplied(qml, {"q_ext": 1})
+        _first_item_id(state)
+        _answer(state, "q_gate", 1)
+        assert _first_item_id(state) == "q_last"
+        assert _back(state) == "q_gate"
+        _answer(state, "q_gate", 2)
+
+        assert _first_item_id(state) == "q_ext"
+        assert state.get_item("q_ext")["outcome"] is None
+        assert not state.is_externally_supplied("q_ext")
+        assert not state.has_open_timing_event("q_ext", None)
+        assert _back(state) == "q_gate"
+        _answer(state, "q_gate", 2)
+        assert _first_item_id(state) == "q_ext"
+        _answer(state, "q_ext", 0)
+        assert state.get_timing_events_for_item("q_ext")[-1]["src"] == SOURCE_RESPONDENT
+
+    def test_a_walk_of_supplied_items_only_steps_back_onto_the_last(self):
+        """Nothing was shown, so the end screen's way back is the item the
+        recap shows; and a long run of them takes no stack."""
+        items = "".join(
+            f"""
+        - id: q{n}
+          kind: Question
+          title: Q{n}
+          external: true
+          input: {{control: Radio, labels: {{1: A, 2: B}}}}"""
+            for n in range(60)
+        )
+        qml = f"""
 questionnaire:
-  title: Gated external
+  title: Supplied only
   blocks:
     - id: main
       kind: Group
-      items:
-        - id: q_gate
-          kind: Question
-          title: Gate
-          input:
-            control: Radio
-            labels:
-              1: "Yes"
-              2: "No"
-        - id: q_ext
-          kind: Question
-          title: External gated on q_gate
-          external: true
-          precondition:
-            - predicate: "q_gate.outcome == 1"
-          input:
-            control: Radio
-            labels:
-              0: "No"
-              1: "Yes"
+      items:{items}
 """
-        state = _state(qml)
-        processor = FlowProcessor(state)
-        # q_gate is unanswered at init, so q_ext's precondition is False.
-        summary = processor.apply_external_inputs(state, {"q_ext": 1})
+        state = _supplied(qml, {f"q{n}": 1 for n in range(60)})
+        limit = sys.getrecursionlimit()
+        depth = len(inspect.stack())
+        sys.setrecursionlimit(depth + 60)
+        try:
+            assert _first_item_id(state) == "q59"
+        finally:
+            sys.setrecursionlimit(limit)
+        item = FlowProcessor.from_cached_state(state).reenter_top_of_history(state)
+        assert item["id"] == "q59"
 
-        assert summary["applied"] == 0
-        assert summary["skipped"] == 1
-        item = state.get_item("q_ext")
-        assert item.get("outcome") is None
-        assert item.get("visited") is False
-        assert not state.is_externally_supplied("q_ext")
+    def test_a_fill_keeps_a_supplied_answers_event(self):
+        """Generated timing replaces generated events only; a supplied answer's
+        zero-length event stays, and a person's still refuses the fill."""
+        state = _supplied(_QML_BASIC, {"q_rotate_out": 1})
+        _first_item_id(state)
+        FlowProcessor.from_cached_state(state).process_item(
+            state, "q_followup", 1, source=SOURCE_SYNTHETIC
+        )
+        state.install_synthetic_timing([("q_followup", None)], [4000])
+        assert [(e["i"], e["src"]) for e in state.get_timing_events()] == [
+            ("q_rotate_out", SOURCE_EXTERNAL_PREFILL),
+            ("q_followup", SOURCE_SYNTHETIC),
+        ]
+        _answer(state, "q_followup", 2)
+        with pytest.raises(ValueError, match="measured events"):
+            state.install_synthetic_timing([("q_followup", None)], [4000])
 
-        warning = _decline_warning(state, "q_ext", "precondition")
-        assert warning["severity"] == "degraded"
-        assert "precondition" in warning["message"]
+    def test_held_values_survive_storage_and_leave_with_a_reset(self):
+        """The runtimes store the state between steps, so a held value must come
+        back from JSON; a reset drops it, and init takes the values anew."""
+        state = _supplied(_QML_GATED % "q_gate.outcome == 1", {"q_ext": 1})
+        state = QMLState(json.loads(json.dumps(state)))
+        _first_item_id(state)
+        _answer(state, "q_gate", 1)
+        assert _first_item_id(state) == "q_last"
+        assert state.is_externally_supplied("q_ext")
+
+        # The respondent replaces the supplied answer, which a reset forgets too.
+        FlowProcessor.from_cached_state(state).rewind_to_first_entry(state, "q_ext")
+        _answer(state, "q_ext", 0)
+
+        state.reset()
+
+        assert "external_values" not in state
+        assert not state.external_inputs_applied()
+        taken = FlowProcessor(state).apply_external_inputs(state, {"q_ext": 1})
+        assert taken["item_ids"] == ["q_ext"]
 
     def test_postcondition_fail_leaves_unresolved(self):
         """An in-domain value that fails the item's postcondition leaves the item
-        unresolved — no history entry, no provenance — and asked in the flow."""
+        unresolved, with no provenance, and asked in the flow."""
         qml = """
 questionnaire:
   title: Postcondition external
@@ -357,12 +570,14 @@ questionnaire:
         state = _state(qml)
         processor = FlowProcessor(state)
         # 0 is in-domain but fails the postcondition (must be 1).
-        summary = processor.apply_external_inputs(state, {"q_ext": 0})
+        processor.apply_external_inputs(state, {"q_ext": 0})
 
-        assert summary["applied"] == 0
-        assert summary["skipped"] == 1
-        assert "q_ext" not in state.get_history()
+        assert _first_item_id(state) == "q_ext"
+        assert state.get_item("q_ext").get("outcome") is None
+        assert state.held_external_value("q_ext") is None
         assert not state.is_externally_supplied("q_ext")
+        # Refused once: a second read of the step records no second warning.
+        assert _first_item_id(state) == "q_ext"
 
         warning = _decline_warning(state, "q_ext", "postcondition")
         assert warning["severity"] == "degraded"
@@ -393,6 +608,7 @@ questionnaire:
         state = _state(qml)
         with caplog.at_level("DEBUG"):
             FlowProcessor(state).apply_external_inputs(state, {"q_ext": "Quixotica Ltd"})
+            _first_item_id(state)
 
         warning = _decline_warning(state, "q_ext", "postcondition")
         assert '{{q_ext.outcome or "That employer"}} is not on the list.' in warning["message"]
@@ -405,13 +621,14 @@ questionnaire:
         state = _state(_QML_BASIC)
         processor = FlowProcessor(state)
         first = processor.apply_external_inputs(state, {"q_rotate_out": 1})
-        assert first["applied"] == 1
+        assert first["held"] == 1
         assert state.external_inputs_applied()
 
         # Second pass (fresh processor, e.g. a re-entrant init) is a no-op.
         processor2 = FlowProcessor.from_cached_state(state)
         second = processor2.apply_external_inputs(state, {"q_rotate_out": 0})
-        assert second["applied"] == 0
+        assert second["held"] == 0
+        _first_item_id(state)
         # Outcome unchanged from the first pass (not overwritten with 0).
         assert state.get_item("q_rotate_out")["outcome"] == 1
         # History not duplicated.
@@ -425,7 +642,7 @@ questionnaire:
         processor = FlowProcessor(state)
         summary = processor.apply_external_inputs(state, {"q_followup": 2})
 
-        assert summary["applied"] == 0
+        assert summary["held"] == 0
         item = state.get_item("q_followup")
         assert item.get("outcome") is None
         assert item.get("visited") is False
@@ -464,8 +681,8 @@ questionnaire:
         processor = FlowProcessor(state)
         summary = processor.apply_external_inputs(state, {"q_ext": 1})
 
-        assert summary["applied"] == 0
-        assert summary["skipped"] == 1
+        assert summary["held"] == 0
+        assert summary["declined"] == 1
         assert state.get_item("q_ext").get("outcome") is None
 
         warning = _decline_warning(state, "q_ext", "block_kind")
@@ -512,14 +729,15 @@ questionnaire:
         # A=1 → base becomes 11 → B's precondition (base == 11) holds → B applies.
         summary = processor.apply_external_inputs(state, {"q_a": 1, "q_b": 1})
 
-        assert summary["applied"] == 2
+        assert summary["held"] == 2
+        # Nothing was asked, so the recap is the last item answered.
+        assert _first_item_id(state) == "q_b"
         assert state.get_item("q_a")["outcome"] == 1
         assert state.get_item("q_b")["outcome"] == 1
         assert state.is_externally_supplied("q_b")
 
     def test_no_external_items_is_noop_but_marks_sentinel(self):
-        """A questionnaire with no external items: apply is a no-op and the
-        resulting state is byte-identical to today apart from the sentinel."""
+        """With no external item nothing is held, and the sentinel is still set."""
         qml = """
 questionnaire:
   title: No externals
@@ -540,6 +758,7 @@ questionnaire:
         processor = FlowProcessor(state)
         summary = processor.apply_external_inputs(state, {"q1": 1})
 
-        assert summary == {"applied": 0, "skipped": 0, "item_ids": []}
+        assert summary == {"held": 0, "declined": 1, "item_ids": []}
+        assert "external_values" not in state
         assert state.get_item("q1").get("outcome") is None
         assert state.external_inputs_applied()

@@ -8324,7 +8324,7 @@ class StaticBuilder:
           nothing but ``and`` / ``or`` over whole-literal upper bounds of the
           counter (``_climbing_bound``).
         - No code stores an answer, directly or through an alias
-          (``_code_written_items``), and no item is ``external``.
+          (``_code_written_items``).
 
         Then a writer's gate reads only the counter, which never falls in any
         order of the writes, and a blank answer only marks it unknown (#1044),
@@ -8336,18 +8336,14 @@ class StaticBuilder:
         conditions was shown by a reproducing walk to reorder the writes or
         change what they read (a raising, random or answer-reading gate part,
         a second counter, a re-asked item rewriting an answer, an aliased
-        answer store, a writer answered by code, an external item prefilled
-        before the walk)."""
+        answer store, a writer answered by code). An external item is no
+        exception: a prefill answers it when the walk reaches it (#2841)."""
         if self._climbing is None:
             items = self.state.get_all_items()
             units = [self.state.get_code_init() or ""] + [item.get("codeBlock") or "" for item in items]
             trees = [self._parsed(code, "exec") for code in units if code]
             climbing: set[str] = set()
-            if (
-                all(tree is not None for tree in trees)
-                and not any(item.get("external") for item in items)
-                and not self._code_written_items()
-            ):
+            if all(tree is not None for tree in trees) and not self._code_written_items():
                 code_trees = [self._parsed(item["codeBlock"], "exec") for item in items if item.get("codeBlock")]
                 for name in self.accumulator_variables():
                     if any(_binds_otherwise(tree, name) for tree in code_trees):

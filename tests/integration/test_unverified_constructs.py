@@ -3007,7 +3007,7 @@ _ONCE_BELOW_ONE = _code("if x < 1:\n    x = x + 1")
 #: answers a writer, or the writer rewrites its own answer; or an external
 #: item survey init prefills writes the counter, stores another writer's
 #: answer, or checks the counter before any writer runs.
-REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
+REORDERED_CLIMBING: dict[str, tuple[str, dict | None, str]] = {
     "short_circuit_past_a_raising_part": (
         _items_document(
             _radio("z")
@@ -3018,7 +3018,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         {"z": 1, "a": 1, "t": 1, "w": 1, "g": 1},
-        {},
         "g",
     ),
     "answer_changed_through_an_alias": (
@@ -3030,7 +3029,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         {"a": 1, "t": 1, "w": 1, "g": 1},
-        {},
         "g",
     ),
     "random_draw": (
@@ -3041,18 +3039,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         None,
-        {},
-        "g",
-    ),
-    "external_writer_prefilled": (
-        _items_document(
-            _radio("t", _pre("x < 9"), _code("x = x + 2"))
-            + _radio("w", "          external: true\n", _pre("x < 9"), _ONCE_BELOW_ONE)
-            + _radio("g", _pre("x == 3")),
-            "x = 0",
-        ),
-        {"t": 1, "g": 1},
-        {"w": 1},
         "g",
     ),
     "answer_a_re_asked_item_rewrites": (
@@ -3066,7 +3052,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         {"a": 1, "z": 1, "b1": 1, "t": 1, "w": 1, "g": 1},
-        {},
         "g",
     ),
     "second_counter_holding_no_number": (
@@ -3079,20 +3064,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0\ny = None",
         ),
         {"t": 1, "w": 1, "g": 1, "u1": 1, "u2": 1},
-        {},
-        "g",
-    ),
-    "external_item_stores_a_writers_answer": (
-        _items_document(
-            _radio("w", _code("x = x + 1"))
-            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
-            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
-            + _radio("g", _pre("x == 4"))
-            + _radio("z", "          external: true\n", _code("w.outcome = 1")),
-            "x = 0",
-        ),
-        {"t": 1, "v": 1, "g": 1},
-        {"z": 1},
         "g",
     ),
     "variable_a_re_asked_item_rewrites": (
@@ -3105,7 +3076,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0\ny = 0",
         ),
         dict.fromkeys(["z", "b1", "t", "w", "g"], 1),
-        {},
         "g",
     ),
     "write_stopped_by_a_raise_on_a_rewritten_variable": (
@@ -3118,7 +3088,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0\ny = 0",
         ),
         dict.fromkeys(["z", "b1", "t", "w", "g"], 1),
-        {},
         "g",
     ),
     "writer_answered_by_code": (
@@ -3134,7 +3103,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         dict.fromkeys(["a", "z", "b1", "t", "s", "w", "v", "g"], 1),
-        {},
         "g",
     ),
     "writer_rewrites_its_own_answer": (
@@ -3152,7 +3120,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         dict.fromkeys(["a", "z", "b1", "t", "w", "v", "g"], 1),
-        {},
         "g",
     ),
     "aliased_store_reopens_another_writer": (
@@ -3165,7 +3132,6 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         dict.fromkeys(["a", "u", "t", "v", "g"], 1),
-        {},
         "g",
     ),
     "random_gate_on_another_writer": (
@@ -3177,20 +3143,7 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
             "x = 0",
         ),
         None,
-        {},
         "g",
-    ),
-    "external_item_checks_before_the_writers": (
-        _items_document(
-            _radio("w", _code("x = x + 1"))
-            + _radio("t", _pre("x < 9"), _code("x = x + 2"))
-            + _radio("v", _pre("x < 9"), _code("x = x + 2"))
-            + _radio("z", "          external: true\n", _post("x == 0")),
-            "x = 0",
-        ),
-        {"w": 1, "t": 1, "v": 1},
-        {"z": 1},
-        "z",
     ),
 }
 
@@ -3200,16 +3153,15 @@ REORDERED_CLIMBING: dict[str, tuple[str, dict | None, dict, str]] = {
 @pytest.mark.parametrize("shape", sorted(REORDERED_CLIMBING))
 def test_a_climbing_counter_whose_writers_the_walk_may_reorder_stays_free(shape: str) -> None:
     """Only a gate made of nothing but upper bounds on one climbing counter
-    stays closed once closed, only writes that read nothing but the counter
-    and their own answer keep their value, and only a questionnaire without
-    external items keeps file order (#2839): any other shape leaves the
-    counter to the #2835 rule, so the item a walk reaches (or prefill
-    accepts) is never called unreachable or its check infeasible."""
-    document, answers, prefill, judged = REORDERED_CLIMBING[shape]
+    stays closed once closed, and only writes that read nothing but the
+    counter and their own answer keep their value (#2839): any other shape
+    leaves the counter to the #2835 rule, so the item a walk reaches is never
+    called unreachable or its check infeasible."""
+    document, answers, judged = REORDERED_CLIMBING[shape]
 
     if answers is not None:
         state = QMLState(QMLLoader(schema_path=None).load_from_string(document))
-        applied = FlowProcessor(state).apply_external_inputs(state, prefill)["item_ids"]
+        FlowProcessor(state)
         shown: list[str] = []
         while (item := FlowProcessor.from_cached_state(state).get_current_item(state, backward=False)) and not (
             item.get("isLast") or item["id"] in shown
@@ -3218,13 +3170,60 @@ def test_a_climbing_counter_whose_writers_the_walk_may_reorder_stays_free(shape:
             FlowProcessor.from_cached_state(state).process_item(
                 state, item["id"], answers[item["id"]], source=SOURCE_RESPONDENT
             )
-        assert judged in shown + applied, (shown, applied)
+        assert judged in shown, shown
 
     builder = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(document))).static_builder
     assert "x" in builder._reordered_accumulators()
     result = evaluate_publish_gate_content(document)
     refused = {"unreachable_item", "infeasible_postcondition", "globally_false_postcondition"}
     assert not {i["type"] for i in result.issues if i["item_id"] == judged} & refused, result.issues
+
+
+#: An external writer ``w`` of a variable an earlier item writes, and the
+#: item ``g`` that reads it (#2841): the items asked when ``w`` is supplied.
+_EXTERNAL = "          external: true\n"
+EXTERNAL_WRITERS = {
+    "gate_on_the_sum": (_code("x = x + 2"), _EXTERNAL + _ONCE_BELOW_ONE, _pre("x == 3"), ["t"]),
+    "check_on_the_sum": (_code("x = x + 2"), _EXTERNAL + _ONCE_BELOW_ONE, _post("x == 2"), ["t", "g"]),
+    "climbing_counter": (
+        _pre("x < 9") + _code("x = x + 2"),
+        _EXTERNAL + _pre("x < 9") + _code("x = x + 1"),
+        _pre("x < 0"),
+        ["t"],
+    ),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize("shape", sorted(EXTERNAL_WRITERS))
+def test_an_external_writer_writes_at_its_place(shape: str) -> None:
+    """A prefilled item's codeBlock runs after the writers before it, as the
+    model chains the writes (#2841), so the walk asks the same items whether
+    ``w`` is supplied or asked, an item it shows is never refused, and a
+    climbing counter with an external writer keeps its exact verdict."""
+    t, w, g, asked = EXTERNAL_WRITERS[shape]
+    document = _items_document(_radio("t", t) + _radio("w", w) + _radio("g", g), "x = 0")
+
+    for supplied in ({"w": 1}, {}):
+        state = QMLState(QMLLoader(schema_path=None).load_from_string(document))
+        FlowProcessor(state).apply_external_inputs(state, supplied)
+        shown: list[str] = []
+        while (item := FlowProcessor.from_cached_state(state).get_current_item(state)) and not item.get("isLast"):
+            shown.append(item["id"])
+            result = FlowProcessor.from_cached_state(state).process_item(
+                state, item["id"], 1, source=SOURCE_RESPONDENT
+            )
+            assert result["success"], result
+        assert shown == (asked if supplied else [asked[0], "w", *asked[1:]])
+        assert state.get_history()[:2] == ["t", "w"]
+
+    issues = {(i["type"], i["item_id"]) for i in evaluate_publish_gate_content(document).issues}
+    refused = {("unreachable_item", "g"), ("infeasible_postcondition", "g"), ("globally_false_postcondition", "g")}
+    if "g" in asked:
+        assert not issues & refused, issues
+    if shape == "climbing_counter":
+        assert ("unreachable_item", "g") in issues, issues
 
 
 @pytest.mark.integration

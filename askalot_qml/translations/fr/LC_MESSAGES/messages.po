@@ -81,8 +81,9 @@ msgid ""
 "%(error_type)s, so its fallback, or nothing, is shown in its place."
 msgstr ""
 "L’évaluation d’une expression du texte affiché (%(field)s) a échoué "
-"(%(error_type)s). Le texte de remplacement prévu s’affiche à sa place. "
-"Si aucun texte de remplacement n’est défini, rien ne s’affiche à cet endroit."
+"(%(error_type)s). Le texte de remplacement prévu s’affiche à sa place. Si"
+" aucun texte de remplacement n’est défini, rien ne s’affiche à cet "
+"endroit."
 
 msgid "An item is asked before what its conditions read"
 msgstr "Élément posé avant ceux dont dépendent ses conditions"
@@ -142,26 +143,20 @@ msgstr "Le code lit une valeur définie plus loin"
 msgid "Code that is not allowed"
 msgstr "Code non autorisé"
 
-msgid "Id used more than once"
-msgstr "Identifiant utilisé plusieurs fois"
-
 msgid "Comment worded as a question"
 msgstr "Commentaire formulé comme une question"
 
 msgid "Completion could not be proven"
 msgstr "Complétion impossible à démontrer"
 
-msgid "Condition the logic check could not decide in time"
-msgstr "Condition que la vérification logique n'a pas pu trancher à temps"
-
-msgid "The logic check did not finish in time"
-msgstr "La vérification logique n'a pas pu se terminer à temps"
-
 msgid "Condition on a value that never changes"
 msgstr "Condition sur une valeur qui ne change jamais"
 
 msgid "Condition reads free text"
 msgstr "Condition lisant du texte libre"
+
+msgid "Condition the logic check could not decide in time"
+msgstr "Condition que la vérification logique n'a pas pu trancher à temps"
 
 msgid "Condition the logic check could not verify"
 msgstr "Condition que la vérification logique n'a pas pu vérifier"
@@ -227,14 +222,6 @@ msgstr ""
 
 #, python-format
 msgid ""
-"External prefill declined for %(item)s: the item's precondition is false,"
-" so it is not asked at all."
-msgstr ""
-"Préremplissage externe refusé pour %(item)s : la condition d'affichage de"
-" l'élément est fausse, il n'est donc pas posé du tout."
-
-#, python-format
-msgid ""
 "External prefill declined for %(item)s: the supplied value fails the "
 "item's postcondition (%(hint)s)."
 msgstr ""
@@ -248,6 +235,9 @@ msgid ""
 msgstr ""
 "Préremplissage externe refusé pour %(item)s : la valeur fournie est hors "
 "du domaine déclaré de l'élément."
+
+msgid "Id used more than once"
+msgstr "Identifiant utilisé plusieurs fois"
 
 msgid "Inventory entry for something the questionnaire does not ask"
 msgstr ""
@@ -294,31 +284,36 @@ msgstr "Aucun élément précédent disponible"
 msgid "No respondent can complete the questionnaire"
 msgstr "Aucun répondant ne peut terminer le questionnaire"
 
+msgid ""
+"Not graded: an item is asked before what its conditions read, so the "
+"logic check classified no item."
+msgstr ""
+"Non noté : un élément est posé avant ce que lisent ses conditions ; la "
+"vérification logique n'a donc classé aucun élément."
+
 msgid "Not graded: the logic check classified no items."
 msgstr "Non noté : la vérification logique n'a classé aucun élément."
-
-msgid "Not graded: an item is asked before what its conditions read, so the logic check classified no item."
-msgstr "Non noté : un élément est posé avant ce que lisent ses conditions ; la vérification logique n'a donc classé aucun élément."
 
 msgid ""
 "Not graded: the logic check could not follow the order an interview asks "
 "the items in, so it classified no item."
 msgstr ""
-"Non noté : la vérification logique n'a pas pu suivre l'ordre dans lequel un "
-"entretien pose les éléments ; elle n'a donc classé aucun élément."
+"Non noté : la vérification logique n'a pas pu suivre l'ordre dans lequel "
+"un entretien pose les éléments ; elle n'a donc classé aucun élément."
 
 msgid ""
-"Not graded: the logic check left every item this dimension grades undecided."
+"Not graded: the logic check left every item this dimension grades "
+"undecided."
 msgstr ""
-"Non noté : la vérification logique a laissé indécis tous les éléments que "
-"cette dimension note."
+"Non noté : la vérification logique a laissé indécis tous les éléments que"
+" cette dimension note."
 
 msgid ""
 "Not graded: the logic check ran out of its time budget, so it did not "
 "finish."
 msgstr ""
-"Non noté : la vérification logique a épuisé son temps imparti et ne s'est "
-"donc pas terminée."
+"Non noté : la vérification logique a épuisé son temps imparti et ne s'est"
+" donc pas terminée."
 
 msgid "Not graded: there are no numeric-input items to bound."
 msgstr "Non noté : aucun élément à saisie numérique n'est à borner."
@@ -401,9 +396,6 @@ msgstr "Valeur fournie ignorée : ce n'est pas une réponse valide"
 
 msgid "Supplied value ignored: the item is in a repeating block"
 msgstr "Valeur fournie ignorée : l'élément se trouve dans un bloc répété"
-
-msgid "Supplied value ignored: the item is not shown"
-msgstr "Valeur fournie ignorée : l'élément n'est pas affiché"
 
 msgid "Supplied value ignored: the item takes no outside value"
 msgstr "Valeur fournie ignorée : l'élément n'accepte aucune valeur externe"
@@ -508,6 +500,9 @@ msgstr ""
 
 msgid "The logic check could not run"
 msgstr "La vérification logique n'a pas pu s'exécuter"
+
+msgid "The logic check did not finish in time"
+msgstr "La vérification logique n'a pas pu se terminer à temps"
 
 msgid "The questionnaire could not be loaded"
 msgstr "Le questionnaire n'a pas pu être chargé"

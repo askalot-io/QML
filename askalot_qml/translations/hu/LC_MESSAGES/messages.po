@@ -81,7 +81,9 @@ msgstr ""
 "jelenik meg. Ha nincs ilyen, a helye üresen marad."
 
 msgid "An item is asked before what its conditions read"
-msgstr "Egy kérdés előbb kerül sorra, mint azok a kérdések, amelyektől a feltételei függenek"
+msgstr ""
+"Egy kérdés előbb kerül sorra, mint azok a kérdések, amelyektől a "
+"feltételei függenek"
 
 msgid "Answer check could not be evaluated"
 msgstr "A válaszellenőrzés nem értékelhető ki"
@@ -138,26 +140,20 @@ msgstr "A kód később beállított értéket olvas"
 msgid "Code that is not allowed"
 msgstr "Nem engedélyezett kód"
 
-msgid "Id used more than once"
-msgstr "Többször használt azonosító"
-
 msgid "Comment worded as a question"
 msgstr "Kérdésként megfogalmazott megjegyzés"
 
 msgid "Completion could not be proven"
 msgstr "A kitölthetőség nem bizonyítható"
 
-msgid "Condition the logic check could not decide in time"
-msgstr "A logikai ellenőrzés által időben el nem döntött feltétel"
-
-msgid "The logic check did not finish in time"
-msgstr "A logikai ellenőrzés nem fejeződött be az időkorláton belül"
-
 msgid "Condition on a value that never changes"
 msgstr "Soha nem változó értékre vonatkozó feltétel"
 
 msgid "Condition reads free text"
 msgstr "Szabad szöveget olvasó feltétel"
+
+msgid "Condition the logic check could not decide in time"
+msgstr "A logikai ellenőrzés által időben el nem döntött feltétel"
 
 msgid "Condition the logic check could not verify"
 msgstr "A logikai ellenőrzés által nem igazolható feltétel"
@@ -223,14 +219,6 @@ msgstr ""
 
 #, python-format
 msgid ""
-"External prefill declined for %(item)s: the item's precondition is false,"
-" so it is not asked at all."
-msgstr ""
-"A(z) %(item)s külső előtöltése elutasítva: a kérdés megjelenítési "
-"feltétele nem teljesül, így a kérdés meg sem jelenik."
-
-#, python-format
-msgid ""
 "External prefill declined for %(item)s: the supplied value fails the "
 "item's postcondition (%(hint)s)."
 msgstr ""
@@ -244,6 +232,9 @@ msgid ""
 msgstr ""
 "A(z) %(item)s külső előtöltése elutasítva: a megadott érték kívül esik a "
 "kérdés deklarált értékkészletén."
+
+msgid "Id used more than once"
+msgstr "Többször használt azonosító"
 
 msgid "Inventory entry for something the questionnaire does not ask"
 msgstr "Leltárbejegyzés olyasmiről, amit a kérdőív nem kérdez"
@@ -288,11 +279,15 @@ msgstr "Nincs előző kérdés"
 msgid "No respondent can complete the questionnaire"
 msgstr "Egyetlen válaszadó sem tudja kitölteni a kérdőívet"
 
+msgid ""
+"Not graded: an item is asked before what its conditions read, so the "
+"logic check classified no item."
+msgstr ""
+"Nincs értékelve: egy kérdés előbb kerül elő, mint amit a feltételei "
+"olvasnak, ezért a logikai ellenőrzés egyetlen kérdést sem sorolt be."
+
 msgid "Not graded: the logic check classified no items."
 msgstr "Nincs értékelve: a logikai ellenőrzés egyetlen kérdést sem sorolt be."
-
-msgid "Not graded: an item is asked before what its conditions read, so the logic check classified no item."
-msgstr "Nincs értékelve: egy kérdés előbb kerül elő, mint amit a feltételei olvasnak, ezért a logikai ellenőrzés egyetlen kérdést sem sorolt be."
 
 msgid ""
 "Not graded: the logic check could not follow the order an interview asks "
@@ -303,7 +298,8 @@ msgstr ""
 "sem sorolt be."
 
 msgid ""
-"Not graded: the logic check left every item this dimension grades undecided."
+"Not graded: the logic check left every item this dimension grades "
+"undecided."
 msgstr ""
 "Nincs értékelve: a logikai ellenőrzés az ehhez a dimenzióhoz tartozó "
 "kérdések egyikét sem tudta besorolni."
@@ -390,9 +386,6 @@ msgstr "A megadott érték figyelmen kívül marad: nem érvényes válasz"
 
 msgid "Supplied value ignored: the item is in a repeating block"
 msgstr "A megadott érték figyelmen kívül marad: a kérdés ismétlődő blokkban van"
-
-msgid "Supplied value ignored: the item is not shown"
-msgstr "A megadott érték figyelmen kívül marad: a kérdés nem jelenik meg"
 
 msgid "Supplied value ignored: the item takes no outside value"
 msgstr "A megadott érték figyelmen kívül marad: a kérdés nem fogad külső értéket"
@@ -496,6 +489,9 @@ msgstr ""
 
 msgid "The logic check could not run"
 msgstr "A logikai ellenőrzés nem futtatható"
+
+msgid "The logic check did not finish in time"
+msgstr "A logikai ellenőrzés nem fejeződött be az időkorláton belül"
 
 msgid "The questionnaire could not be loaded"
 msgstr "A kérdőív nem tölthető be"

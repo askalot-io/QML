@@ -597,19 +597,17 @@ class TestEngineWordsAreTranslated:
         from pathlib import Path
 
         import askalot_qml
-        from askalot_qml.core.flow_processor import _UNEVALUATABLE_CONDITION_POLICY
+        from askalot_qml.core.flow_processor import (
+            _PREFILL_DECLINED_MESSAGES,
+            _UNEVALUATABLE_CONDITION_POLICY,
+        )
         from askalot_qml.models import WARNING_TYPE_LABELS
 
         source = (Path(askalot_qml.__file__).parent / "core/flow_processor.py").read_text(
             encoding="utf-8"
         )
         recorded = set(re.findall(r'_warning\(\s*[^,()]+,\s*[^,()]+,\s*"([a-z_]+)"', source))
-        recorded |= {
-            f"external_prefill_{gate}"
-            for gate in re.findall(
-                r'_warn_prefill_declined\(\s*questionnaire_state,\s*item_id,\s*"([a-z_]+)"', source
-            )
-        }
+        recorded |= {f"external_prefill_{gate}" for gate in _PREFILL_DECLINED_MESSAGES}
         suffixes = set(re.findall(r'f"\{condition_type\}_([a-z_]+)"', source))
         recorded |= {
             f"{kind}_{suffix}" if suffix else kind
@@ -620,7 +618,6 @@ class TestEngineWordsAreTranslated:
             "the pattern found too few warning types: the source moved"
         )
         assert suffixes, "the pattern found no condition-type warnings: the source moved"
-        assert "external_prefill_domain" in recorded, "the prefill pattern found nothing"
         assert sorted(recorded - set(WARNING_TYPE_LABELS)) == []
 
     def test_every_warning_the_engine_records_has_a_catalog_msgid(self):

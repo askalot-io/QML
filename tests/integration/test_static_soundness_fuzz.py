@@ -133,35 +133,6 @@ _KNOWN_ROSTER_CHECK = re.compile(
     r"|[a-z]: reached, but the validator says the checks before it leave no way there \(dead code\))$"
 )
 
-#: #2789: an external item answered from outside though its gate reads an
-#: answer that does not exist yet, which the validator calls NEVER, or dead
-#: code when only the checks before it close the way.
-_KNOWN_PREFILL = re.compile(
-    r"^e: reached, but the validator says (it never is \(NEVER\)|the checks before it leave no way there \(dead code\))"
-    r" \(e answered from outside"
-)
-
-#: The check side of #2789: an external item answered from outside though its
-#: check reads an answer that does not exist yet, so the check is waived at
-#: survey start, and the validator calls it INFEASIBLE.
-_PREFILL_CHECK_VIOLATION = "e: an answer meets its postcondition, but the validator says none does (INFEASIBLE)"
-_KNOWN_PREFILL_CHECK = re.compile("^" + re.escape(f"{_PREFILL_CHECK_VIOLATION} (e answered from outside"))
-
-#: The check side of #2789 seen from a later item: past the waived check the
-#: walk reaches an item the checks before it close, which the validator
-#: rightly calls dead code.
-_PREFILL_DEAD_CODE_VIOLATION = "s: reached, but the validator says the checks before it leave no way there (dead code)"
-_KNOWN_PREFILL_DEAD_CODE = re.compile(
-    r"^[a-z]: reached, but the validator says the checks before it leave no way there \(dead code\)"
-    r" \(e answered from outside"
-)
-
-#: The check side of #2789 at the end of the walk: past the waived check a
-#: walk completes, though the validator rightly says the check no asked answer
-#: meets leaves no valid completion.
-_PREFILL_UNSAT_VIOLATION = "a walk completed, but the validator says the questionnaire has no valid completion"
-_KNOWN_PREFILL_UNSAT = re.compile("^" + re.escape(f"{_PREFILL_UNSAT_VIOLATION} (e answered from outside"))
-
 _LANE_DIGESTS = Path(__file__).resolve().parent.parent / "fixtures" / "soundness_known" / "lane_digests.json"
 
 
@@ -276,129 +247,78 @@ def test_the_verdicts_hold_on_the_remaining_controls_and_an_external_item(seed):
     """Every verdict on controls case ``seed`` holds on every walk, with the
     external item asked and with it answered from outside by each code, and
     a fold-gated item is reported skipped with no verdict."""
-    known = (_KNOWN_PREFILL, _KNOWN_PREFILL_CHECK, _KNOWN_PREFILL_DEAD_CODE, _KNOWN_PREFILL_UNSAT)
-    assert [found for found in check_controls(seed) if not any(k.search(found) for k in known)] == []
+    assert check_controls(seed) == []
 
 
-def test_a_prefill_answers_an_item_every_walk_skips():
-    """#2789: at seed 219 the external item's gate reads an answer that does
-    not exist yet at survey start, so the prefill answers an item the
-    validator rightly calls NEVER for every walk. Pinned here; once it stops
-    reproducing, this test and ``_KNOWN_PREFILL`` go."""
-    found = check_controls(219)
-    assert found and all(_KNOWN_PREFILL.search(violation) for violation in found), found
+@pytest.mark.parametrize("seed", [28, 219, 1090, 2924, 3675, 4624, 7765, 12318])
+def test_the_verdicts_hold_on_the_seeds_an_early_prefill_broke(seed):
+    """Held for one answer supplied from outside on each seed whose walks reach
+    ``e`` (the lane test below counts those). Answered at survey start, before the answers its gate and check read
+    exist, the external item of these seeds broke a verdict (#2789). A lane's
+    draw moves a seed; the hand-built shapes below do not move."""
+    assert check_controls(seed) == []
 
 
-def test_a_prefill_meets_a_check_no_asked_answer_meets():
-    """The check side of #2789, which controls seeds 2924 and 3675 draw: the
-    external item's check reads ``d``'s answer, which does not exist at survey
-    start, so the check is waived and the prefill is taken, though no walk
-    gets past ``d`` and the validator rightly calls the check INFEASIBLE.
-    Pinned on a hand-built questionnaire, since a lane's draw moves a seed;
-    once it stops reproducing, this test and ``_KNOWN_PREFILL_CHECK`` go."""
-    radio = {"control": "Radio", "labels": {1: "one", 2: "two"}}
-    item = {"blockId": "b1", "kind": "Question", "input": radio}
+_RADIO_ITEM = {"blockId": "b1", "kind": "Question", "input": {"control": "Radio", "labels": {1: "one", 2: "two"}}}
+
+#: Items around an external ``e`` whose gate or check reads ``d``, with the
+#: items a walk that is supplied ``e`` = 1 answers from outside, and whether
+#: such a walk completes.
+_PREFILL_SHAPES = {
+    "gate_the_answer_closes": (
+        [("d", {"postcondition": "d.outcome == 1"}), ("e", {"external": True, "precondition": "not (d.outcome == 1)"})],
+        set(),
+        True,
+    ),
+    "check_behind_an_item_no_answer_passes": (
+        [("d", {"postcondition": "w == 1"}), ("e", {"external": True, "postcondition": "d.outcome * 2 == w"})],
+        set(),
+        False,
+    ),
+    "check_that_closes_a_later_item": (
+        [
+            ("d", {}),
+            ("e", {"external": True, "postcondition": "d.outcome > 1"}),
+            ("s", {"precondition": "d.outcome < 2"}),
+        ],
+        {"e"},
+        True,
+    ),
+    "check_no_answer_meets": (
+        [("d", {}), ("e", {"external": True, "postcondition": "d.outcome > 0 and e.outcome == 0"})],
+        set(),
+        False,
+    ),
+}
+
+
+@pytest.mark.parametrize("shape", sorted(_PREFILL_SHAPES))
+def test_a_prefill_keeps_every_verdict_of_the_asked_walk(shape):
+    """#2789: the prefill is given when the walk reaches ``e``, so its gate and
+    its check read the answers before it, and the validator's verdicts hold
+    whether ``e`` is asked or answered from outside."""
+    items, supplied, completes = _PREFILL_SHAPES[shape]
     doc = {
-        "title": "a prefill past a check",
+        "title": shape,
         "codeInit": "w = 0",
         "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
         "items": [
-            {**item, "id": "d", "title": "d", "postcondition": [{"predicate": "w == 1", "hint": "h"}]},
             {
-                **item,
-                "id": "e",
-                "title": "e",
-                "external": True,
-                "postcondition": [{"predicate": "d.outcome * 2 == w", "hint": "h"}],
-            },
+                **_RADIO_ITEM,
+                "id": item_id,
+                "title": item_id,
+                **{k: v if k == "external" else [{"predicate": v, "hint": "h"}] for k, v in spec.items()},
+            }
+            for item_id, spec in items
         ],
     }
-    c = Case(-1, doc, {"d": [1, 2], "e": [1, 2]})
+    c = Case(-1, doc, {item_id: [1, 2] for item_id, _ in items})
 
     asked, prefilled = explore(c), explore(c, prefill={"e": 1})
 
-    assert violations(c, asked) == []
-    assert prefilled.prefilled == {"e"}
-    assert violations(c, prefilled) == [_PREFILL_CHECK_VIOLATION], (
-        "the check side of #2789 no longer reproduces: drop this test and _KNOWN_PREFILL_CHECK"
-    )
-
-
-def test_a_prefill_past_a_waived_check_reaches_dead_code():
-    """The check side of #2789 on a later item, which controls seeds 1090 and
-    4624 draw: the external item's check reads ``d``'s answer, which does not
-    exist at survey start, so the check is waived and the prefill is taken.
-    The walk then answers ``d`` with the code the check refuses and reaches
-    ``s``, which the validator rightly calls dead code: asked in its place,
-    ``e`` lets no walk past with that code. Pinned on a hand-built
-    questionnaire, since a lane's draw moves a seed; once it stops
-    reproducing, this test and ``_KNOWN_PREFILL_DEAD_CODE`` go."""
-    radio = {"control": "Radio", "labels": {1: "one", 2: "two"}}
-    item = {"blockId": "b1", "kind": "Question", "input": radio}
-    doc = {
-        "title": "a prefill past a check, on to dead code",
-        "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
-        "items": [
-            {**item, "id": "d", "title": "d"},
-            {
-                **item,
-                "id": "e",
-                "title": "e",
-                "external": True,
-                "postcondition": [{"predicate": "d.outcome > 1", "hint": "h"}],
-            },
-            {**item, "id": "s", "title": "s", "precondition": [{"predicate": "d.outcome < 2"}]},
-        ],
-    }
-    c = Case(-1, doc, {"d": [1, 2], "e": [1, 2], "s": [1, 2]})
-
-    asked, prefilled = explore(c), explore(c, prefill={"e": 1})
-    # A prefilled item is never presented, which is no skip.
-    prefilled.skipped -= prefilled.prefilled
-
-    assert violations(c, asked) == []
-    assert prefilled.prefilled == {"e"}
-    assert violations(c, prefilled) == [_PREFILL_DEAD_CODE_VIOLATION], (
-        "the check side of #2789 no longer reaches dead code: drop this test and _KNOWN_PREFILL_DEAD_CODE"
-    )
-
-
-def test_a_prefill_past_a_waived_check_completes_what_no_asked_walk_does():
-    """The check side of #2789 at the end of the walk, which controls seeds
-    7765 and 12318 draw: the external item's check reads ``d``'s answer, which
-    does not exist at survey start, and asks for a code ``e`` does not have.
-    Asked, ``e`` refuses every answer and no walk completes, so the validator
-    rightly says there is no valid completion; answered from outside, its
-    check is waived and every walk completes. Pinned on a hand-built
-    questionnaire, since a lane's draw moves a seed; once it stops
-    reproducing, this test and ``_KNOWN_PREFILL_UNSAT`` go."""
-    radio = {"control": "Radio", "labels": {1: "one", 2: "two"}}
-    item = {"blockId": "b1", "kind": "Question", "input": radio}
-    doc = {
-        "title": "a prefill past a check, on to the end",
-        "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
-        "items": [
-            {**item, "id": "d", "title": "d"},
-            {
-                **item,
-                "id": "e",
-                "title": "e",
-                "external": True,
-                "postcondition": [{"predicate": "d.outcome > 0 and e.outcome == 0", "hint": "h"}],
-            },
-        ],
-    }
-    c = Case(-1, doc, {"d": [1, 2], "e": [1, 2]})
-
-    asked, prefilled = explore(c), explore(c, prefill={"e": 1})
-    # A prefilled item is never presented, which is no skip.
-    prefilled.skipped -= prefilled.prefilled
-
-    assert violations(c, asked) == [] and not asked.completed
-    assert prefilled.prefilled == {"e"} and prefilled.completed
-    assert violations(c, prefilled) == [_PREFILL_CHECK_VIOLATION, _PREFILL_UNSAT_VIOLATION], (
-        "the check side of #2789 no longer completes a walk: drop this test and _KNOWN_PREFILL_UNSAT"
-    )
+    assert violations(c, asked) == violations(c, prefilled) == []
+    assert prefilled.prefilled == supplied
+    assert bool(prefilled.completed) is completes
 
 
 def test_the_controls_lane_draws_each_control_an_external_item_and_folds():

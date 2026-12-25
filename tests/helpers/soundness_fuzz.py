@@ -166,8 +166,8 @@ class Facts:
     truncated: bool = False
     # A walk ended in a runtime crash (#2763): the items after it are unknown.
     crashed: bool = False
-    # External items answered from outside before the walk (``explore``'s
-    # ``prefill``): never presented, which is no skip.
+    # External items a walk answered from outside when it reached them
+    # (``explore``'s ``prefill``): never presented, which is no skip.
     prefilled: set[str] = field(default_factory=set)
     # A walk was presented a place it had already answered and was ended
     # there: it is no completion.
@@ -1132,7 +1132,6 @@ def check_controls(seed: int) -> list[str]:
             prefills += [{"e": code} for code in c.answers["e"]]
         for prefill in prefills:
             facts = explore(c, prefill=prefill)
-            facts.skipped -= facts.prefilled
             found += [f"{violation} (e answered from outside: {prefill})" if prefill else violation
                       for violation in violations(c, facts, processor)]
             if facts.truncated:
@@ -1586,20 +1585,14 @@ def unsound(doc: dict[str, Any]) -> list[str]:
 
 
 def explore(c: Case, max_runs: int = 400, prefill: dict[str, Any] | None = None) -> Facts:
-    """Walk every combination of ``c``'s answers through the runtime, after
-    answering the external items of ``prefill`` from outside the interview
-    (``FlowProcessor.apply_external_inputs``) when it is given."""
+    """Walk every combination of ``c``'s answers through the runtime, with the
+    external items of ``prefill`` answered from outside the interview when
+    the walk reaches them (``FlowProcessor.apply_external_inputs``)."""
     facts = Facts()
     state = QMLState(copy.deepcopy(c.doc))
     processor = FlowProcessor(state)
     if prefill:
-        # An item the prefill answered was reached and accepted without being
-        # presented; one it declined is asked in the walk like any other.
-        applied = processor.apply_external_inputs(state, dict(prefill))["item_ids"]
-        facts.prefilled.update(applied)
-        facts.reached.update(applied)
-        facts.accepted.update(applied)
-        facts.accepted_value.update(applied)
+        processor.apply_external_inputs(state, dict(prefill))
     order = [item["id"] for item in c.doc["items"]]
 
     def walk(current: QMLState, presented: list[Any]) -> None:
@@ -1619,6 +1612,11 @@ def explore(c: Case, max_runs: int = 400, prefill: dict[str, Any] | None = None)
 
     def step(current: QMLState, presented: list[Any]) -> None:
         item = FlowProcessor.from_cached_state(current).get_current_item(current, backward=False)
+        # An item the prefill answered on the way was reached and accepted
+        # without being presented; one whose check refused it is asked.
+        supplied = {i for i in current.get_history() if current.is_externally_supplied(i)}
+        for reached in (facts.prefilled, facts.reached, facts.accepted, facts.accepted_value):
+            reached.update(supplied)
         # A place in a walk is an item in one iteration: a Roster presents its
         # items once per selected key. ``isLast`` is the end-of-walk recap of a
         # visited item (a codeBlock write marks one visited too), never a
@@ -1633,7 +1631,7 @@ def explore(c: Case, max_runs: int = 400, prefill: dict[str, Any] | None = None)
         if item is None or item.get("isLast"):
             facts.runs += 1
             facts.completed += 1
-            seen = {item_id for item_id, _ in presented}
+            seen = {item_id for item_id, _ in presented} | supplied
             facts.skipped.update(i for i in order if i not in seen)
             return
         item_id = item["id"]

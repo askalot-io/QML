@@ -192,6 +192,8 @@ _DISPLAY_TEXT_MESSAGE = N_(
     "An expression in the displayed text (%(field)s) failed with %(error_type)s, so "
     "its fallback, or nothing, is shown in its place."
 )
+#: What a forward step answers when it gave a held value and showed nothing.
+_ANSWERED_FROM_OUTSIDE = object()
 _PREFILL_DECLINED_MESSAGES = {
     "not_external": N_(
         "External prefill declined for %(item)s: item is not declared `external: true`."
@@ -199,10 +201,6 @@ _PREFILL_DECLINED_MESSAGES = {
     "block_kind": N_(
         "External prefill declined for %(item)s: the item belongs to a Roster or a "
         "count-capped Group, so a single prefilled value has no well-defined iteration."
-    ),
-    "precondition": N_(
-        "External prefill declined for %(item)s: "
-        "the item's precondition is false, so it is not asked at all."
     ),
     "domain": N_(
         "External prefill declined for %(item)s: "
@@ -1559,7 +1557,8 @@ class FlowProcessor:
         3. Evaluates preconditions dynamically via Python expressions (NOT Z3)
         4. Items with unsatisfied preconditions are skipped (not shown to user)
         5. Returns first item with satisfied preconditions
-        6. Tracks item in navigation history for backward navigation
+        6. Answers an item the platform holds a value for, and goes on to the next
+        7. Tracks item in navigation history for backward navigation
 
         Backward navigation strategy:
         1. Pops current item from navigation history
@@ -1579,11 +1578,20 @@ class FlowProcessor:
             )
             return None
 
-        all_items = questionnaire_state.get_all_items()
-
         # Handle backward navigation
         if backward:
-            return self._backward_navigate(questionnaire_state, all_items)
+            return self._backward_navigate(
+                questionnaire_state, questionnaire_state.get_all_items()
+            )
+
+        while (item := self._forward_step(questionnaire_state)) is _ANSWERED_FROM_OUTSIDE:
+            pass
+        return item
+
+    def _forward_step(self, questionnaire_state: QMLState) -> Any:
+        """The item to show next, or ``_ANSWERED_FROM_OUTSIDE`` when the walk
+        reached an item with a held value and answered it: the caller steps again."""
+        all_items = questionnaire_state.get_all_items()
 
         # Forward navigation - use stored navigation path.
         # For Roster items the path entry is visited once *per active iteration*;
@@ -1726,6 +1734,8 @@ class FlowProcessor:
                 presentable = True
             else:
                 presentable = self._check_preconditions(item, all_items)
+            if presentable and self._answer_from_outside(questionnaire_state, item_id):
+                return _ANSWERED_FROM_OUTSIDE
             if presentable:
                 # Track navigation in questionnaire state. Roster items legitimately
                 # appear multiple times in history (once per iteration), so the
@@ -1761,10 +1771,12 @@ class FlowProcessor:
         """The last item asked, marked ``isLast``, for a walk with nothing left to ask.
 
         Read off history: a finished Roster marks every item visited, the ones
-        its last iteration skipped included (#2863). A walk that asked nothing
-        (every answer prefilled) recaps the last visited item.
+        its last iteration skipped included (#2863). An item answered from
+        outside was never shown, so it is recapped only when nothing was asked.
         """
-        asked, iter_key = (questionnaire_state.get_history_with_iter() or [(None, None)])[-1]
+        history = questionnaire_state.get_history_with_iter()
+        shown = [e for e in history if not questionnaire_state.is_externally_supplied(e[0])]
+        asked, iter_key = (shown or history or [(None, None)])[-1]
         visited = [
             item_id
             for item_id in questionnaire_state.get_navigation_path()
@@ -2014,6 +2026,8 @@ class FlowProcessor:
         # item), and that value is still the prefilled one.
         if outcome != current_item.get("outcome"):
             questionnaire_state.clear_external_provenance(item_id)
+            if source != SOURCE_EXTERNAL_PREFILL:
+                questionnaire_state.drop_external_value(item_id)
 
         # A re-run replaces this entry's earlier run, so the outcomes that run
         # wrote on other items go back first — or a branch the new answer no
@@ -2266,8 +2280,8 @@ class FlowProcessor:
         """Record that a supplied external value was declined, naming the gate.
 
         The gate is the warning TYPE rather than prose inside the message, so a
-        campaign-level rollup can separate "the instrument refused this value"
-        from "the item was never going to be asked" without parsing text. The
+        campaign-level rollup can tell the instrument refusing
+        a value from an item that takes none without parsing text. The
         message carries the reason and never the value — an external value is
         respondent data (R17, and the same non-PII rule the provenance marker
         follows).
@@ -2288,171 +2302,116 @@ class FlowProcessor:
         injection_map: dict[str, Any],
         sources: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        """Auto-answer `external: true` items at survey init from an injection map.
+        """Take the values the platform holds for ``external: true`` items, at survey init.
 
-        QML External Inputs plan, U2 (R9/R10/R11/R12 write side). The service
-        layer (U5) resolves each external item's value from the respondent
-        record and passes ``{item_id: value}``; this method applies it through
-        the normal answer path so an injected value is indistinguishable from a
-        real answer downstream, apart from its provenance flag.
+        The service layer resolves each item's value from the respondent record
+        and passes ``{item_id: value}``; ``sources`` maps an item to its
+        non-PII source label (e.g. ``custom_attributes.rotate_out``; absent, the
+        item id stands in). The values are held in the state, and each is given
+        as the answer when the walk REACHES its item
+        (``_answer_from_outside``): only then do the answers its conditions and
+        codeBlock read exist, and an item the path skips takes none (#2789, #2841).
 
-        For each ``external`` item, in navigation order:
-          1. Skip if not eligible for prefill (not a plain Question, or it lives
-             in a Roster/capped-Group block — prefill of a repeated/drawn item
-             is undefined in v1; it is asked in the normal flow).
-          2. Evaluate its effective precondition; skip when False — a
-             precondition-false external must stay absent (running its codeBlock
-             at init would corrupt downstream branching). ``process_item``
-             refuses only a gate that decides False (#1768); this one also
-             skips an undecided gate, since nobody asked for a prefill.
-          3. Validate the injected value against the item's declared domain
-             (``process_item`` would refuse it, #1757; checked here first so the
-             decline is recorded as a prefill warning); skip if out-of-domain —
-             the item is asked in the normal flow (AE3/R11).
-          4. ``process_item(state, id, value)`` — validates the postcondition
-             and runs the codeBlock. An item the walk has not presented joins
-             history there (iter_key=None), so the history-keyed Bronze
-             extractor (U3) emits it and its variables reach later items.
-          5. On ``success=True``: set the externally-supplied provenance marker. On ``success=False`` (a
-             postcondition failure) leave it unresolved — no history entry, no
-             provenance — so it is asked in the flow (fail-safe, KTD5).
+        What does not depend on the walk is refused here, with a warning naming
+        the gate (R17), and the item is asked in the normal flow: an item that
+        is not ``external``; one in a Roster or a count-capped Group, where a
+        single value has no well-defined iteration; and a value outside the
+        item's declared domain.
 
-        Ordering: externals are processed in navigation order and each one's
-        history entry derives from the one before, so an external item's
-        codeBlock is seen by every external item after it.
-
-        Idempotent via the ``external_inputs_applied`` sentinel — both runtimes
-        re-construct the FlowProcessor on every call, so a re-entrant init must
-        not re-inject or re-run external codeBlocks.
-
-        ``sources`` (optional) maps each item id to its non-PII source label
-        (e.g. ``custom_attributes.rotate_out``) for the provenance marker U3
-        surfaces in Bronze extraction. Absent, or missing an entry, the item id
-        is recorded as the label (presence-only provenance). The source LABEL —
-        never the resolved value — is stored.
-
-        Returns a PII-free summary ``{applied, skipped, item_ids}`` for the
-        service layer to log (item ids + counts, never the resolved values).
+        Idempotent via the ``external_inputs_applied`` sentinel, set even when
+        nothing is held: both runtimes re-construct the FlowProcessor on every
+        call. Returns a PII-free summary ``{held, declined, item_ids}`` for the
+        service layer to log.
         """
-        summary = {"applied": 0, "skipped": 0, "item_ids": []}
-
+        summary: dict[str, Any] = {"held": 0, "declined": 0, "item_ids": []}
         if questionnaire_state.external_inputs_applied():
-            self.logger.debug("External inputs already applied; skipping re-injection")
+            self.logger.debug("External inputs already taken; skipping re-injection")
             return summary
-        # Mark applied up-front: even a pass that injects nothing (empty/all-
-        # invalid map) is "done", so a re-entrant init does not retry.
         questionnaire_state.mark_external_inputs_applied()
 
-        if not injection_map:
-            return summary
-
-        all_items = questionnaire_state.get_all_items()
-        navigation_path = questionnaire_state.get_navigation_path()
-
-        for item_id in navigation_path:
+        for item_id in questionnaire_state.get_navigation_path():
             item = questionnaire_state.get_item(item_id)
-            if not item:
+            if not item or item_id not in injection_map:
                 continue
-            # Nothing supplied for this item — there is no decline to record.
-            # Tested before the gates below so each of them fires only on a
-            # value the platform actually tried to apply.
-            if item_id not in injection_map:
-                continue
-
-            # Every gate below declines a supplied value, and each records which
-            # one declined it (R17). They are all `degraded`: a value the
-            # platform held about this respondent did not reach the dataset, so
-            # the item is either asked again or left absent.
-            #
-            # Guard (plan): only `external` items are injectable — a value for a
-            # non-external item is ignored.
-            if not item.get("external"):
-                self._warn_prefill_declined(
-                    questionnaire_state,
-                    item_id,
-                    "not_external",
-                )
-                continue
-            # v1 scope: only plain single-control Questions outside Roster/Group
-            # blocks are prefill-eligible. A repeated/drawn external item has no
-            # well-defined single value, so it is asked in the normal flow.
-            if item.get("_roster_block_id") or item.get("_group_block_id"):
-                self._warn_prefill_declined(
-                    questionnaire_state,
-                    item_id,
-                    "block_kind",
-                )
-                summary["skipped"] += 1
-                continue
-
             value = injection_map[item_id]
-
-            # (2) Precondition gate — a precondition-false external stays absent.
-            if not self._check_preconditions(item, all_items):
-                self._warn_prefill_declined(
-                    questionnaire_state,
-                    item_id,
-                    "precondition",
+            if not item.get("external"):
+                gate = "not_external"
+            elif item.get("_roster_block_id") or item.get("_group_block_id"):
+                gate = "block_kind"
+            elif not outcome_in_domain(item, value):
+                gate = "domain"
+            else:
+                questionnaire_state.hold_external_value(
+                    item_id, value, (sources or {}).get(item_id, item_id)
                 )
-                summary["skipped"] += 1
+                summary["held"] += 1
+                summary["item_ids"].append(item_id)
                 continue
-
-            # (3) Domain validation — out-of-domain value is not applied (AE3).
-            # The one decline that is a rejected ANSWER rather than a skipped
-            # item: the platform held a value for this respondent that the
-            # instrument's own domain refuses.
-            if not outcome_in_domain(item, value):
-                self.logger.info(
-                    "external input for %s rejected: value out of declared domain", item_id
-                )
-                self._warn_prefill_declined(
-                    questionnaire_state,
-                    item_id,
-                    "domain",
-                )
-                summary["skipped"] += 1
-                continue
-
-            # (4) Drive the normal answer path (postcondition + codeBlock).
-            # The timing event opens and closes inside this one call, so a
-            # prefilled item records zero elapsed time (R9). That is the honest
-            # measurement — nobody read the question — and it is exactly why the
-            # source tag matters: without it these zeros would drag a
-            # respondent-duration median toward the floor.
-            result = self.process_item(
-                questionnaire_state, item_id, value, source=SOURCE_EXTERNAL_PREFILL
-            )
-            if not result.get("success", False):
-                # Postcondition failed — leave unresolved (no history, no
-                # provenance). Asked in the flow. Do NOT mark visited (process_
-                # item already returned early before the visited flip on a
-                # postcondition failure).
-                self._warn_prefill_declined(
-                    questionnaire_state,
-                    item_id,
-                    "postcondition",
-                    hint=str(result.get("message")),
-                )
-                summary["skipped"] += 1
-                continue
-
-            # (5) Success — process_item put the item on history (it was not
-            # presented), so the history-walking Bronze extractor emits it.
-            # Flag provenance with the item's non-PII source label (falls back
-            # to the item id when no sources map is supplied — presence-only
-            # provenance).
-            source_label = (sources or {}).get(item_id, item_id)
-            questionnaire_state.set_external_provenance(item_id, source_label)
-            summary["applied"] += 1
-            summary["item_ids"].append(item_id)
-
-        self.logger.info(
-            "external inputs applied=%d skipped=%d for %d mapped item(s)",
-            summary["applied"],
-            summary["skipped"],
-            len(injection_map),
-        )
+            self._warn_prefill_declined(questionnaire_state, item_id, gate)
+            summary["declined"] += 1
         return summary
+
+    def give_supplied_answers(self, questionnaire_state: QMLState) -> None:
+        """Give the held values of the items the walk reaches before it shows one.
+
+        For a driver that writes the walk after an answer: the supplied answers
+        behind it are then stored with it, so no later read has to change the
+        state, and a walk whose last items are supplied is at its end at once.
+        A forward step writes pass state and history, so each runs on a copy of
+        the state as it is by then, and only the answer it found is given here.
+        """
+        while set(questionnaire_state.get("external_values", {})) - set(
+            questionnaire_state.get_history()
+        ):
+            probe = copy.deepcopy(questionnaire_state)
+            step = FlowProcessor.from_cached_state(probe)._forward_step(probe)
+            for item_id in list(questionnaire_state["external_values"]):
+                if probe.held_external_value(item_id) is None:
+                    self._answer_from_outside(questionnaire_state, item_id)  # refused there
+            if step is not _ANSWERED_FROM_OUTSIDE or not self._answer_from_outside(
+                questionnaire_state, probe.get_history()[-1]
+            ):
+                return
+
+    def _answer_from_outside(self, questionnaire_state: QMLState, item_id: str) -> bool:
+        """Answer the item the walk just reached with the value held for it.
+
+        Goes through ``process_item``, so the item's check and codeBlock run as
+        for any answer, and marks it externally supplied. Its timing event opens
+        and closes in this one call: nobody read the question, and the source tag
+        keeps the zero out of every duration. False when there is no such value,
+        when the item is on history already (the respondent came back to it),
+        when the path does not ask the item (the value stays held), or
+        when its check refuses the value: it is dropped with all it left on the
+        item, the answer it gave before a backward edit included, and the item
+        is asked as one nobody answered.
+        """
+        held = questionnaire_state.held_external_value(item_id)
+        if held is None or item_id in questionnaire_state.get_history():
+            return False
+        value, source_label = held
+        if questionnaire_state.has_open_timing_event(item_id, None):
+            # Left open by a jump onto the item: that visit answered nothing.
+            questionnaire_state.close_timing_event(item_id, None, committed=False)
+        result = self.process_item(
+            questionnaire_state, item_id, value, source=SOURCE_EXTERNAL_PREFILL
+        )
+        if result.get("reason"):  # the item was refused, not its value
+            return False
+        if not result.get("success", False):
+            questionnaire_state.drop_external_value(item_id)
+            questionnaire_state.discard_open_timing_event(item_id, None)
+            if questionnaire_state.is_externally_supplied(item_id):
+                questionnaire_state.clear_external_provenance(item_id)
+                item = questionnaire_state.get_item(item_id)
+                item["outcome"] = None
+                QMLState.unmark_asked(item, None)
+            self._warn_prefill_declined(
+                questionnaire_state, item_id, "postcondition", hint=str(result.get("message"))
+            )
+            return False
+        questionnaire_state.set_external_provenance(item_id, source_label)
+        return True
 
     def _backward_navigate(
         self,
@@ -2460,7 +2419,7 @@ class FlowProcessor:
         all_items: list[dict[str, Any]],
     ) -> dict[str, Any] | None:
         """
-        Pop one history entry and return the prior item (or None if at start).
+        Go back to the last item shown before this one (or None if at start).
 
         Roster-aware: history entries carry an `iter_key` (None for non-roster).
         - When the popped item is a roster item, its visited flag is reset and
@@ -2483,10 +2442,16 @@ class FlowProcessor:
         # anyway left the first item unvisited and off history in memory, which
         # a driver persisting only on success never wrote, so the stored walk
         # and the one the driver went on with disagreed (flow walker).
-        if len(questionnaire_state.get_history_with_iter()) < 2:
+        #
+        # An item answered from outside was never on screen, so Back steps over
+        # it, one answered after the last item shown included; the walk forward
+        # answers it again against the new path.
+        shown = self._shown_entries(questionnaire_state)
+        if len(shown) < 2:
             self.logger.debug("No previous item for backward navigation")
             return None
-        popped = questionnaire_state.pop_history()
+        popped = questionnaire_state.get_history_with_iter()[shown[-1]]
+        self._cut_history(questionnaire_state, shown[-2] + 1)
 
         current_id, _ = popped
         current_item = next((item for item in all_items if item["id"] == current_id), None)
@@ -2518,8 +2483,12 @@ class FlowProcessor:
         history once per iteration, and the pass state is cleared once the pass
         is done, so the iteration comes from the history entry, not from the item
         id (a jump by id lands on the first iteration and truncates the rest).
-        ``None`` when history is empty.
+        Items answered from outside after it were never shown and are cut; a
+        walk that showed nothing re-presents the last of them, as the recap
+        does. ``None`` when history is empty.
         """
+        if shown := self._shown_entries(questionnaire_state):
+            self._cut_history(questionnaire_state, shown[-1] + 1)
         return self._reenter_top_of_history(
             questionnaire_state, questionnaire_state.get_all_items()
         )
@@ -2545,6 +2514,27 @@ class FlowProcessor:
         # into still says which iteration it asks about.
         return self._decorate_with_roster_progress(prev_item)
 
+    @staticmethod
+    def _shown_entries(questionnaire_state: QMLState) -> list[int]:
+        """The history positions the respondent was shown: all but the items
+        answered from outside, and of those the one a jump by id put on screen
+        (the last entry, unvisited)."""
+        history = questionnaire_state.get_history()
+        return [
+            idx
+            for idx, item_id in enumerate(history)
+            if not questionnaire_state.is_externally_supplied(item_id)
+            or (idx == len(history) - 1 and not questionnaire_state.get_item(item_id)["visited"])
+        ]
+
+    @staticmethod
+    def _cut_history(questionnaire_state: QMLState, length: int) -> None:
+        """Keep the first ``length`` history entries and un-visit the items of the rest."""
+        for removed_id, _ in questionnaire_state.truncate_history(length):
+            removed = questionnaire_state.get_item(removed_id)
+            if removed is not None:
+                removed["visited"] = False
+
     def rewind_to_first_entry(self, questionnaire_state: QMLState, item_id: str) -> int | None:
         """Cut history after ``item_id``'s FIRST entry, un-visit every item it
         removes, and re-enter the entry as Back does (its Roster pass and
@@ -2558,10 +2548,7 @@ class FlowProcessor:
         caller makes sure ``item_id`` is in history.
         """
         idx = questionnaire_state.get_history().index(item_id)
-        for removed_id, _ in questionnaire_state.truncate_history(idx + 1):
-            removed = questionnaire_state.get_item(removed_id)
-            if removed is not None:
-                removed["visited"] = False
+        self._cut_history(questionnaire_state, idx + 1)
         self._reenter_top_of_history(questionnaire_state, questionnaire_state.get_all_items())
         return questionnaire_state.get_history_with_iter()[-1][1]
 
