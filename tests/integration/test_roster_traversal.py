@@ -1241,6 +1241,91 @@ class TestDisplayedTextNamesTheIterationsSubject(unittest.TestCase):
         self.assertEqual((recap["title"], recap["outcome"]), ("Job of Anna?", "clerk"))
         self.assertEqual(recap.get("iterationLabelText", "Anna"), "Anna")
 
+    def _jobs(self, walk):
+        cells = walk.qml_state["roster_outcomes"]
+        return [cells[block][key].get("q_job") for block in cells for key in (1, 2) if "q_job" in cells[block][key]]
+
+    def test_next_on_the_recap_answers_the_person_it_shows(self):
+        """#2995: a page reloaded at the end shows Ben's answer with a Next
+        button; sending it again keeps Anna's, and changing it changes Ben's."""
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        for job in ("clerk", "baker"):
+            self._present(walk)
+            self._answer(walk, "q_job", job)
+        path = walk.qml_state.get_history_with_iter()
+        for sent in ("baker", "cook"):
+            recap = self._present(walk)
+            self.assertEqual((recap["title"], recap["isLast"]), ("Job of Ben?", True))
+            self._answer(walk, "q_job", sent)
+            self.assertEqual(self._jobs(walk), ["clerk", sent])
+            self.assertEqual(walk.qml_state.get_history_with_iter(), path)
+
+    def test_previous_on_the_recap_goes_one_person_back(self):
+        """Prev first saves the answer on screen, a changed one here, for the
+        person it shows (#2995), then steps back."""
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        for job in ("clerk", "baker"):
+            self._present(walk)
+            self._answer(walk, "q_job", job)
+        self._present(walk)
+        flow_service.compute_evaluate_item(
+            walk, None, item_id="q_job", outcome="cook", skip_postcondition=True,
+            source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, pick_token=None, external_input_resolver=None,
+        )
+        step = flow_service.compute_previous_item(
+            walk, None, source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, external_input_resolver=None
+        )
+        self.assertEqual((step.item["title"], step.item["outcome"]), ("Job of Anna?", "clerk"))
+        self.assertEqual(self._jobs(walk), ["clerk", "cook"])
+
+    def _submit(self, walk, item_id, outcome, iteration_key, skip=False):
+        return flow_service.compute_evaluate_item(
+            walk, None, item_id=item_id, outcome=outcome, skip_postcondition=skip,
+            source=SOURCE_RESPONDENT, channel=CHANNEL_WEB, pick_token=None,
+            external_input_resolver=None, iteration_key=iteration_key,
+        )
+
+    def test_an_answer_reaches_the_person_its_page_showed(self):
+        """#2997: a tab left on Anna's question while another one finished both
+        people edits Anna's answer, and Ben is asked again with his kept."""
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        stale = self._present(walk)
+        self.assertEqual(stale["iterationKey"], 1)
+        self._answer(walk, "q_job", "clerk")
+        ben = self._present(walk)
+        self._answer(walk, "q_job", "baker")
+        recap = self._present(walk)
+        self.assertEqual((recap["iterationKey"], recap["iterationLabelText"]), (ben["iterationKey"], "Ben"))
+        self.assertNotIn("iterationPosition", recap)
+
+        # Its Prev first: a stale page's convenience save changes nothing.
+        path = walk.qml_state.get_history_with_iter()
+        self.assertIs(self._submit(walk, "q_job", "nurse", 1, skip=True).outcome, FlowOutcome.ACCEPTED)
+        self.assertEqual((self._jobs(walk), walk.qml_state.get_history_with_iter()), (["clerk", "baker"], path))
+
+        self.assertIs(self._submit(walk, "q_job", "nurse", 1).outcome, FlowOutcome.ACCEPTED)
+        self.assertEqual(self._jobs(walk), ["nurse", "baker"])
+        again = self._present(walk)
+        self.assertEqual((again["title"], again["outcome"]), ("Job of Ben?", "baker"))
+
+    def test_an_answer_for_a_person_not_reached_is_refused(self):
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        self._present(walk)
+        step = self._submit(walk, "q_job", "baker", 2)
+        self.assertIs(step.outcome, FlowOutcome.REJECTED)
+        self.assertFalse(step.persist)
+        self.assertEqual(self._present(walk)["title"], "Job of Anna?")
+
+    def test_an_answer_by_id_from_elsewhere_still_lands_on_the_first_person(self):
+        """The names were asked before the jobs now on screen, so a name sent
+        by its id is the edit a jump to it makes: the first person's (#1808)."""
+        walk = self._two_rosters(2, ("Anna", "Ben"))
+        self._present(walk)
+        self._answer(walk, "q_name", "Zoe")
+        self.assertEqual(
+            [k for i, k in walk.qml_state.get_history_with_iter() if i == "q_name"], [1]
+        )
+
     def test_a_refusal_in_a_later_roster_names_the_person_refused(self):
         walk = self._two_rosters(
             2,

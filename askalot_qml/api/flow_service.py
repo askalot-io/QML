@@ -565,11 +565,10 @@ def _with_roster_banner(walk, item: dict[str, Any]) -> dict[str, Any]:
     roster_block_id = item.get("_roster_block_id")
     if not roster_block_id:
         return item
-    iter_key = walk.qml_state.get_current_roster_iter(roster_block_id)
+    iter_key = item.get("_recap_iter", walk.qml_state.get_current_roster_iter(roster_block_id))
     active_keys = walk.qml_state.get_roster_active_keys(roster_block_id) or []
     labels = item.get("_roster_labels") or {}
     if iter_key is not None:
-        iter_key = item.get("_recap_iter", iter_key)
         item["iterationKey"] = iter_key
         # The respondent's own subject first, resolved here so a jump to another
         # iteration never shows the last one's. Label keys may arrive as
@@ -582,7 +581,7 @@ def _with_roster_banner(walk, item: dict[str, Any]) -> dict[str, Any]:
         )
         if iter_key in active_keys:
             item["iterationPosition"] = active_keys.index(iter_key) + 1
-        item["iterationTotal"] = len(active_keys)
+            item["iterationTotal"] = len(active_keys)
     return item
 
 
@@ -992,8 +991,16 @@ def compute_evaluate_item(
     channel: str,
     pick_token: str | None,
     external_input_resolver: ExternalInputResolver | None,
+    iteration_key: int | None = None,
 ) -> FlowStep:
     """Record an answer for ``item_id`` without moving the walk's position.
+
+    ``iteration_key`` is the Roster iteration the answerer's page showed
+    (``iterationKey`` of the presented item), so the answer reaches that person
+    whatever another tab did since (#2997): in an iteration the walk has moved
+    past it is the backward edit to its entry, and one naming no entry is
+    refused like an item not on screen. None (a caller with no page) leaves the
+    choice to ``process_item``.
 
     ``pick_token`` is the language pick the answerer was shown the item under
     (module docstring); another than the walk's is ``PICK_CHANGED``, with
@@ -1034,6 +1041,29 @@ def compute_evaluate_item(
             audit_actions=audit_actions,
             processor=processor,
         )
+
+    if iteration_key is not None and iteration_key != walk.qml_state.current_iter_key(item_id):
+        on_path = walk.qml_state.entry_index(item_id, iteration_key) is not None
+        if skip_postcondition and not processor.is_last_shown(
+            walk.qml_state, item_id, iteration_key
+        ):
+            # A stale tab's Back saves nothing, or it would undo later answers.
+            return FlowStep(
+                FlowOutcome.ACCEPTED,
+                persist=initialized,
+                audit_actions=audit_actions,
+                processor=processor,
+            )
+        if not on_path:
+            return FlowStep(
+                FlowOutcome.REJECTED,
+                message=_NOT_PRESENTED_MESSAGE,
+                written_message=_NOT_PRESENTED_MESSAGE,
+                persist=initialized,
+                audit_actions=audit_actions,
+                processor=processor,
+            )
+        processor.rewind_to_iteration(walk.qml_state, item_id, iteration_key)
 
     # After Back, the item on screen may lie behind supplied ones.
     if item_id not in walk.qml_state.get_history():
@@ -1474,6 +1504,7 @@ def evaluate_item(
     pick_token: str | None,
     audit_callback: AuditCallback | None,
     external_input_resolver: ExternalInputResolver | None,
+    iteration_key: int | None = None,
 ) -> FlowStep:
     """Record an answer; on acceptance without output, report ``has_next``."""
     _require_channel(channel)
@@ -1488,6 +1519,7 @@ def evaluate_item(
         channel=channel,
         pick_token=pick_token,
         external_input_resolver=external_input_resolver,
+        iteration_key=iteration_key,
     )
     persist_step(store, walk, step, audit_callback)
     if step.outcome is FlowOutcome.ACCEPTED and not step.output:

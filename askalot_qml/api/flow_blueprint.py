@@ -683,6 +683,7 @@ def create_flow_blueprint(
                 source=flow_service.timing_source(survey),
                 channel=CHANNEL_WEB,
                 pick_token=data.get("pick_token"),
+                iteration_key=data.get("iteration_key"),
                 audit_callback=audit_callback,
                 external_input_resolver=external_input_resolver,
             )

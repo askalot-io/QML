@@ -1888,13 +1888,20 @@ class FlowProcessor:
         # jump by id lands. History is cut after that entry before the pass is
         # re-entered, so `iterateOver` reads the state that entry was built on,
         # and the entry is then found below, so its gate is not judged again.
+        # Unless it is the last item shown: the recap at the end of a survey
+        # shows it with its LAST iteration's answer, so that is the entry its
+        # Next and Prev send, and nothing later was shown to undo (#2995).
         # A Roster item never on the path is left to the refusals (#1846).
         if (
             timing_iter_key is None
             and current_item.get("_roster_block_id")
             and item_id in questionnaire_state.get_history()
         ):
-            timing_iter_key = self.rewind_to_first_entry(questionnaire_state, item_id)
+            if self.is_last_shown(questionnaire_state, item_id):
+                self.reenter_top_of_history(questionnaire_state)
+                timing_iter_key = questionnaire_state.get_history_with_iter()[-1][1]
+            else:
+                timing_iter_key = self.rewind_to_first_entry(questionnaire_state, item_id)
 
         # An answer to an item whose gate is False is refused, also before it
         # touches the walk (#1768): the API takes any item id, and the walk
@@ -2527,6 +2534,17 @@ class FlowProcessor:
             or (idx == len(history) - 1 and not questionnaire_state.get_item(item_id)["visited"])
         ]
 
+    def is_last_shown(
+        self, questionnaire_state: QMLState, item_id: str, iter_key: int | None = None
+    ) -> bool:
+        """Whether ``item_id`` (in iteration ``iter_key``, when given) is the last
+        item the respondent was shown."""
+        shown = self._shown_entries(questionnaire_state)
+        if not shown:
+            return False
+        last_id, last_iter = questionnaire_state.get_history_with_iter()[shown[-1]]
+        return last_id == item_id and iter_key in (None, last_iter)
+
     @staticmethod
     def _cut_history(questionnaire_state: QMLState, length: int) -> None:
         """Keep the first ``length`` history entries and un-visit the items of the rest."""
@@ -2534,6 +2552,16 @@ class FlowProcessor:
             removed = questionnaire_state.get_item(removed_id)
             if removed is not None:
                 removed["visited"] = False
+
+    def rewind_to_iteration(
+        self, questionnaire_state: QMLState, item_id: str, iter_key: int
+    ) -> None:
+        """Re-enter ``item_id``'s entry in one Roster iteration, undoing what came
+        after it, as ``rewind_to_first_entry`` does for the first. The caller
+        makes sure the entry exists."""
+        idx = questionnaire_state.entry_index(item_id, iter_key)
+        self._cut_history(questionnaire_state, idx + 1)
+        self._reenter_top_of_history(questionnaire_state, questionnaire_state.get_all_items())
 
     def rewind_to_first_entry(self, questionnaire_state: QMLState, item_id: str) -> int | None:
         """Cut history after ``item_id``'s FIRST entry, un-visit every item it
