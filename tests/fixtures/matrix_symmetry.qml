@@ -1,10 +1,10 @@
 # Matrix Constraint Pattern 1 — Matrix Symmetry
-# Reference: askalot_ai/agents/designer/.claude/skills/qml-syntax/matrix-constraint-patterns.md
+# Reference: askalot_ai/askalot_ai/plugin/skills/qml-syntax/matrix-constraint-patterns.md
 #
 # A 4x4 factor-relationship matrix where S[j][k] == S[k][j] must hold for all
-# j < k. Runtime-enforced via postcondition using list comprehension + all().
-# Static Z3 validation silently drops this constraint — covered by xfail test
-# in test_matrix_static_gap.py.
+# j < k. The interview and the validator both unfold the all([...]) into one
+# comparison per pair of cells (#3004); test_matrix_static_gap.py holds that it
+# is proven, test_matrix_constraints.py that it is enforced.
 
 qmlVersion: "2.0"
 

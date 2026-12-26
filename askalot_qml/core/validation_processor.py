@@ -47,6 +47,7 @@ from askalot_qml.core.controls import label_keys
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.models.qml_state import Condition, QMLState, QuestionnaireItem
 from askalot_qml.predicate_ast import (
+    MAX_UNFOLDED_VALUES,
     name_reads,
     none_test_operands,
     none_tested_outcomes,
@@ -81,8 +82,11 @@ _VERIFIED_CONDITION_FORMS = (
     "a None test stand alone, outside a chain. Count the ticks of a Checkbox with "
     "arithmetic: '(q.outcome & 1) + (q.outcome & 2) // 2 + (q.outcome & 4) // 4 <= 2'. "
     "A Textarea answer is verified only in a None "
-    "test, a truth test or a comparison with a whole-number literal. Text "
-    "comparisons, calls, ternaries, comprehensions, True / False, a None test on "
+    "test, a truth test or a comparison with a whole-number literal. "
+    "'sum([...])', 'all([...])', 'any([...])' and 'len(set([...])) == N' over N values "
+    "are verified over listed values, or over a list comprehension on 'range()' whose "
+    f"bounds are known before the interview, up to {MAX_UNFOLDED_VALUES} values in one condition. Text "
+    "comparisons, other calls, ternaries, other comprehensions, True / False, a None test on "
     "a variable and an item named without '.outcome' are not verified."
 )
 _REWRITE_SUGGESTION = _VERIFIED_CONDITION_FORMS + (
@@ -286,19 +290,18 @@ def _free_reads(tree: ast.AST) -> set[str]:
     return name_reads(tree) - StaticBuilder._collect_bound_names(tree)
 
 
-def _none_unsafe_item_references(predicate: str) -> set[str]:
-    """Item ids whose ``.outcome`` this predicate uses where None would raise.
+def _none_unsafe_item_references(tree: ast.AST | None) -> set[str]:
+    """Item ids whose ``.outcome`` this condition uses where None would raise.
 
-    Ordering comparisons and binary arithmetic only. A chained comparison is
+    Ordering comparisons and binary arithmetic only, in the condition the
+    interview evaluates (``StaticBuilder.condition_tree``). A chained comparison is
     walked operator by operator, so ``a == b < c`` reports ``b`` and ``c`` and
     not ``a`` — the equality half is safe on its own.
 
     An unparseable predicate yields nothing: the syntax error is another lint's
     finding, and guessing at a broken AST would produce noise on top of it.
     """
-    try:
-        tree = ast.parse(predicate, mode="eval")
-    except SyntaxError:
+    if tree is None:
         return set()
 
     found: set[str] = set()
@@ -411,9 +414,9 @@ _FLIPPED_SYMBOLS = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}
 
 
 def _orderings_admitting_out_of_scale(
-    predicate: str, out_of_scale: dict[str, tuple[int, ...]]
+    tree: ast.AST | None, out_of_scale: dict[str, tuple[int, ...]]
 ) -> list[tuple[str, str, str]]:
-    """``(item id, answer read, operator)`` for each answer read ``predicate`` orders in a way an out-of-scale code can satisfy.
+    """``(item id, answer read, operator)`` for each answer read the condition ``tree`` orders in a way an out-of-scale code can satisfy.
 
     An ordered comparison (``<``, ``<=``, ``>``, ``>=``) of ``X.outcome`` (or
     ``X.outcome[i]``) is reported when some out-of-scale code of ``X``
@@ -430,9 +433,7 @@ def _orderings_admitting_out_of_scale(
     ``>=``). An unparseable predicate yields nothing: its syntax error is
     another lint's.
     """
-    try:
-        tree = ast.parse(predicate, mode="eval")
-    except SyntaxError:
+    if tree is None:
         return []
     found: dict[str, tuple[str, str]] = {}
 
@@ -642,8 +643,8 @@ def _eval_own_outcome(node: ast.AST, item_id: str, value: int) -> Any:
     raise _NotLocal
 
 
-def _admitted_outcomes(predicate: str, item_id: str, values: list[int]) -> set[int] | None:
-    """The subset of ``values`` for which a LOCAL predicate holds.
+def _admitted_outcomes(tree: ast.AST | None, item_id: str, values: list[int]) -> set[int] | None:
+    """The subset of ``values`` for which a LOCAL condition holds.
 
     ``None`` when the predicate is not local (reads another item, a variable,
     a call) or does not evaluate: the caller cannot reason about it, and an
@@ -652,9 +653,7 @@ def _admitted_outcomes(predicate: str, item_id: str, values: list[int]) -> set[i
     turns an exception into a blocking ``validation_error`` — an advisory lint
     must never be the thing that refuses a publish.
     """
-    try:
-        tree = ast.parse(predicate, mode="eval")
-    except SyntaxError:
+    if tree is None:
         return None
     if not _is_local(tree, item_id):
         return None
@@ -1964,7 +1963,7 @@ class ValidationProcessor:
                         continue
                     # Attribute a block-sourced condition to the block that declares it.
                     declared_by, scope = builder.condition_owner(owner_id, kind[:-1], idx)
-                    for referenced in sorted(_none_unsafe_item_references(predicate)):
+                    for referenced in sorted(_none_unsafe_item_references(builder.condition_tree(predicate))):
                         if referenced == owner_id or referenced in always_reachable:
                             continue
                         if referenced not in builder.item_details:
@@ -2893,8 +2892,9 @@ class ValidationProcessor:
         if not out_of_scale:
             return []
         issues: list[dict[str, Any]] = []
+        condition_tree = self.engine.static_builder.condition_tree
         for owner, kind, predicate in self._conditions():
-            for target, read, op in _orderings_admitting_out_of_scale(predicate, out_of_scale):
+            for target, read, op in _orderings_admitting_out_of_scale(condition_tree(predicate), out_of_scale):
                 codes = ", ".join(map(str, out_of_scale[target]))
                 issues.append(
                     {
@@ -2967,9 +2967,8 @@ class ValidationProcessor:
             )
         return issues
 
-    @staticmethod
     def _mandated_answer_issues(
-        item: QuestionnaireItem, postconditions: list[Condition]
+        self, item: QuestionnaireItem, postconditions: list[Condition]
     ) -> list[dict[str, Any]]:
         """Postconditions that together admit exactly one answer of a choice control (#559).
 
@@ -2990,9 +2989,10 @@ class ValidationProcessor:
         item_id = item.get("id")
         admitted = set(domain)
         narrowing: list[str] = []
+        condition_tree = self.engine.static_builder.condition_tree
         for condition in postconditions:
             predicate = condition.get("predicate") or ""
-            local = _admitted_outcomes(predicate, item_id, domain)
+            local = _admitted_outcomes(condition_tree(predicate), item_id, domain)
             if local is None or local >= admitted:
                 continue
             admitted &= local
@@ -3021,9 +3021,8 @@ class ValidationProcessor:
             ]
         return []
 
-    @staticmethod
     def _combinable_none_option_issues(
-        item: QuestionnaireItem, postconditions: list[Condition], language: str | None
+        self, item: QuestionnaireItem, postconditions: list[Condition], language: str | None
     ) -> list[dict[str, Any]]:
         """A Checkbox "none of the above" option that can be ticked beside others (#559).
 
@@ -3047,14 +3046,16 @@ class ValidationProcessor:
         item_id = item.get("id")
         # Every postcondition must admit the combination, so judge their
         # conjunction; no postcondition at all admits everything.
-        conjunction = " and ".join(f"({c.get('predicate') or 'True'})" for c in postconditions)
+        conjunction = self.engine.static_builder.condition_tree(
+            " and ".join(f"({c.get('predicate') or 'True'})" for c in postconditions) or "True"
+        )
         issues = []
         for bit in bits:
             label = str(raw_labels.get(bit, raw_labels.get(str(bit), "")))
             if not _denies_every_other_option(label, language):
                 continue
             combinations = [bit | other for other in bits if other != bit]
-            admitted = _admitted_outcomes(conjunction or "True", item_id, combinations)
+            admitted = _admitted_outcomes(conjunction, item_id, combinations)
             if not admitted:
                 continue
             issues.append(

@@ -13,7 +13,7 @@ code): a syntax error names its line, any other validation fault its class.
 import ast
 import functools
 import re
-from types import SimpleNamespace
+from types import CodeType, SimpleNamespace
 from typing import Any
 
 from askalot_common.i18n import N_, Sentence
@@ -760,11 +760,7 @@ class PythonRunner:
             CodeRefused: If the expression contains disallowed constructs (a ValueError)
         """
         with profile_block("qml_eval_expr"):
-            # Validate expression safety
-            error = self.validate_expr(expr)
-            if error:
-                raise CodeRefused("Unsafe expression", error)
-            self._refuse_impure(expr)
+            code = _checked_expression(expr)
 
             # Set up evaluation environment
             global_env = {"__builtins__": self._safe_builtins, **self._safe_modules}
@@ -780,7 +776,7 @@ class PythonRunner:
             # case that made this reachable. Re-raised as a RuntimeError so the
             # caller's existing handler sees something it is written to catch.
             try:
-                result = eval(expr, global_env, local_env)
+                result = eval(code, global_env, local_env)
             except KeyboardInterrupt:
                 raise
             except Exception:
@@ -807,17 +803,14 @@ class PythonRunner:
             survey warning and treats the roster pass as empty).
         """
         with profile_block("qml_eval_value"):
-            error = self.validate_expr(expr)
-            if error:
-                raise CodeRefused("Unsafe expression", error)
-            self._refuse_impure(expr)
+            code = _checked_expression(expr)
 
             global_env = {"__builtins__": self._safe_builtins, **self._safe_modules}
             local_env = {**kwargs}
             # Same boundary rule as `eval_expr`: the caller decides policy from
             # an `Exception`, so nothing may leave here as a BaseException.
             try:
-                value = eval(expr, global_env, local_env)
+                value = eval(code, global_env, local_env)
             except KeyboardInterrupt:
                 raise
             except Exception:
@@ -831,6 +824,20 @@ class PythonRunner:
                     f"fraction; {WHOLE_NUMBER_FIX}"
                 )
             return value
+
+
+@functools.lru_cache(maxsize=1024)
+def _checked_expression(expr: str) -> CodeType:
+    """``expr`` compiled, once it is judged safe and pure; ``CodeRefused``
+    otherwise. The judgement reads the text alone, and a condition runs on every
+    navigation step, where judging it cost more than evaluating it (a fold
+    over a grid is evaluated written out, so it is as long as the grid)."""
+    runner = PythonRunner()
+    error = runner.validate_expr(expr)
+    if error:
+        raise CodeRefused("Unsafe expression", error)
+    runner._refuse_impure(expr)
+    return compile(expr, "<string>", "eval")
 
 
 @functools.cache

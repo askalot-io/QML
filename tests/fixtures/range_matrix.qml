@@ -6,8 +6,8 @@
 #
 #   q_inverted  gates on low > high in one cell        -> NEVER
 #   q_low_high  gates on that cell's high end <= 3     -> CONDITIONAL
-#   q_fold      sums low ends across a row             -> coverage gap (a fold
-#               over Range cells is not modelled)
+#   q_fold      sums low ends across a row             -> CONDITIONAL (the sum is
+#               unfolded into one read per cell, #3004)
 #   q_bare      compares a whole cell as a number      -> coverage gap
 #   q_positional reads an end by index (m...[1][2][0])  -> coverage gap (#1755:
 #               the ends are named; there is no positional alias)

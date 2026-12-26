@@ -116,6 +116,8 @@ import copy
 import itertools
 import json
 import logging
+import re
+from pathlib import Path
 
 import pytest
 import yaml
@@ -162,6 +164,10 @@ UNVERIFIED: dict[str, tuple[str, str]] = {
     "tuple_unpacking": ("v, w = k, 0", "tuple unpacking"),
     "len": ("v = len([k, 1])", "len()"),
     "comprehension": ("v = sum([x for x in [k, 1]])", "a comprehension"),
+    "comprehension_over_too_many_values": (
+        "v = sum([k for i in range(400000)])",
+        "a comprehension over more than 1000 values",
+    ),
     "min": ("v = min(k, 3)", "min()"),
     "max": ("v = max(k, 3)", "max()"),
     "round": ("v = round(k)", "round()"),
@@ -1400,6 +1406,11 @@ PREDICATE_VERIFIED: dict[str, str] = {
     "checkbox_mask": "c1.outcome & 8 == 8",
     "and_between_two_checkbox_answers": "c1.outcome & c2.outcome != 0",
     "checkbox_tick_count": "(c1.outcome & 1) + (c1.outcome & 2) // 2 + (c1.outcome & 4) // 4 > 3",
+    "sum_of_listed_values": "sum([q_a.outcome, q_a.outcome]) > 10",
+    "sum_over_a_comprehension": "sum([m.outcome[0][k] for k in range(2)]) > 6",
+    "all_over_a_comprehension": "all([m.outcome[0][k] > 3 for k in range(len(m.columns))])",
+    "any_with_a_filter": "any([m.outcome[0][k] > 3 for k in range(2) if k != 5])",
+    "all_distinct_values": "len(set([q_a.outcome, 1, 1])) == 3",
 }
 
 #: Postconditions of ``q_b`` no answer can satisfy, in a form outside the
@@ -1408,7 +1419,15 @@ PREDICATE_VERIFIED: dict[str, str] = {
 PREDICATE_UNVERIFIED: dict[str, tuple[str, str]] = {
     "text_comparison": ('t.outcome == "yes" and q_a.outcome > 5', "a text comparison"),
     "string_literal_compared_with_a_number": ("q_a.outcome == 'x'", "a text comparison"),
-    "call": ("sum([q_a.outcome, q_a.outcome]) > 10", "a call (sum)"),
+    "call": ("max([q_a.outcome, q_a.outcome]) > 10", "a call (max)"),
+    "fold_over_a_generator": ("all(q_a.outcome > k for k in range(9))", "a call (all)"),
+    "fold_filtered_by_an_answer": ("sum([k for k in range(3) if k < q_a.outcome]) > 9", "a call (sum)"),
+    "some_distinct_values": ("len(set([q_a.outcome, 1, 2])) == 1", "a call (len)"),
+    "count_of_comparisons": ("sum([q_a.outcome == k for k in range(6)]) > 1", "a comparison used as a number"),
+    "fold_over_too_many_values": (
+        "sum([q_a.outcome for j in range(40) for k in range(40)]) > 9000",
+        "a fold over more than 1000 values",
+    ),
     "ternary": ("(q_a.outcome if q_a.outcome > 1 else 0) > 5", "a ternary"),
     "comprehension": ("[x for x in [q_a.outcome]] == [9]", "a comprehension"),
     "container_holding_a_variable": (
@@ -1519,6 +1538,89 @@ def test_verified_condition_form_finds_an_impossible_gate(predicate: str) -> Non
     assert not result.ok
     assert _issues(result, "unreachable_item"), result.issues
     assert not _issues(result, "skipped_condition"), result.issues
+
+
+def _theory_page() -> Path | None:
+    """The public page that lists the verified matrix rules, above this file in
+    the monorepo and absent from the public mirror."""
+    for parent in Path(__file__).resolve().parents:
+        page = parent / "docs/public/knowledge-base/theory/comprehensive-validation.md"
+        if page.is_file():
+            return page
+    return None
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+def test_the_matrix_rules_the_public_page_calls_verified_are() -> None:
+    """Every form the page lists validates with no ``skipped_condition``, on a
+    3 x 3 matrix, and is refused with cells no value can meet (#3001)."""
+    page = _theory_page()
+    if page is None:
+        pytest.skip("no public knowledge base above this file")
+    section = page.read_text(encoding="utf-8").split("## Matrix Postconditions")[1].split("\n## ")[0]
+    forms = re.findall(r"^- \*\*(.+?)\*\*: `(.+)`$", section, re.MULTILINE)
+    assert len(forms) == 3, forms
+
+    for name, form in forms:
+        predicate = re.sub(r"\bT\b", "100", re.sub(r"\b[NM]\b", "3", form))
+        for high in (50, 1):
+            matrix = {
+                "id": "m",
+                "kind": "MatrixQuestion",
+                "title": "M",
+                "rows": ["a", "b", "c"],
+                "columns": ["d", "e", "f"],
+                "input": {"control": "Editbox", "min": 0, "max": high},
+                "postcondition": [{"predicate": predicate, "hint": "h"}],
+            }
+            block = {"id": "b", "kind": "Group", "title": "B", "items": [matrix]}
+            document = {"qmlVersion": "2.0", "questionnaire": {"title": "T", "blocks": [block]}}
+            result = evaluate_publish_gate_content(yaml.safe_dump(document))
+
+            assert not _issues(result, "skipped_condition"), (name, result.issues)
+            # Two values cannot fill a row of three different ones, nor add up to 100.
+            assert result.ok == (high == 50 or name == "Symmetry"), (name, high, result.issues)
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("iterate_over", "asked"),
+    [("sum([1 for i in range(3) if i == 1])", ["n"]), ("1 if all([k.outcome == 9 for i in range(2)]) else 0", [])],
+)
+def test_a_rosters_fold_is_lowered_and_evaluated_alike(iterate_over: str, asked: list[str]) -> None:
+    """``iterateOver`` is unfolded on both sides too (#3004): its members are
+    CONDITIONAL, not ALWAYS as for an expression that does not lower (#2942),
+    and the walk enters the iterations its value names."""
+    radio = {"control": "Radio", "labels": {1: "a", 2: "b"}}
+    document = {
+        "qmlVersion": "2.0",
+        "questionnaire": {
+            "title": "Roster",
+            "blocks": [
+                {"id": "b1", "kind": "Group", "title": "B", "items": [{"id": "k", "kind": "Question", "title": "k", "input": radio}]},
+                {
+                    "id": "r",
+                    "kind": "Roster",
+                    "title": "R",
+                    "labels": {1: "one", 2: "two"},
+                    "iterateOver": iterate_over,
+                    "items": [{"id": "n", "kind": "Question", "title": "n", "input": radio}],
+                },
+            ],
+        },
+    }
+    state = QMLState(QMLLoader(schema_path=None).load_from_string(yaml.safe_dump(document)))
+    classes = ItemClassifier(QMLEngine(copy.deepcopy(state)).static_builder).classify_all_items()
+    assert classes["n"]["precondition"]["status"] == "CONDITIONAL"
+
+    processor = FlowProcessor(state)
+    shown = []
+    while (item := processor.get_current_item(state)) and not item.get("visited"):
+        shown.append(item["id"])
+        processor.process_item(state, item["id"], 1, source=SOURCE_RESPONDENT)
+    assert shown == ["k", *asked]
 
 
 @pytest.mark.integration

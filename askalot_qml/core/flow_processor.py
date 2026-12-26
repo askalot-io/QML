@@ -25,6 +25,7 @@ import ast
 import copy
 import functools
 import logging
+import unicodedata
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
@@ -32,7 +33,7 @@ from typing import Any
 from askalot_common.i18n import N_, Sentence
 
 from askalot_qml.core import display_text
-from askalot_qml.core.controls import stored_shape
+from askalot_qml.core.controls import filled_in, stored_shape
 from askalot_qml.core.domain_validator import answer_refusal, outcome_in_domain
 from askalot_qml.core.python_runner import CodeExecutionError, CodeRefused, PythonRunner
 from askalot_qml.core.qml_engine import QMLEngine
@@ -40,10 +41,12 @@ from askalot_qml.core.qml_topology import QMLTopology
 from askalot_qml.models.item_proxy import ItemProxy
 from askalot_qml.models.qml_state import SOURCE_EXTERNAL_PREFILL, AnswerPath, QMLState
 from askalot_qml.predicate_ast import (
+    declared_lengths,
     name_reads,
     none_tested_names,
     none_tested_outcomes,
     outcome_reads,
+    parse_condition,
 )
 
 # What the engine does with a condition it could not evaluate (#168, #658).
@@ -69,6 +72,11 @@ from askalot_qml.predicate_ast import (
 #                   instrument's own rules reject. That is ``critical``, the
 #                   string the dataset-eligibility probe matches on (the JSONB
 #                   probe in ``askalot_common.repository.mixins.dataset``).
+#                   One raise is not waived (#3005, owner decision 2026-12-25):
+#                   the answer being given is blank, or has an empty cell, where
+#                   the check reads it. The respondent can answer that, so the
+#                   answer is refused with the check's hint
+#                   (``_own_blank_raised``).
 #
 # #168 read the stranding argument as applying to both kinds and made both fail
 # open; it only ever applied to the postcondition, because only there does False
@@ -275,16 +283,31 @@ class _Junction:
     parts: tuple[_Leaf | _Junction, ...]
 
 
+class _LeafRaised(Exception):
+    """Evaluating ``leaf`` raised; the exception itself is the cause."""
+
+    def __init__(self, leaf: _Leaf):
+        super().__init__()
+        self.leaf = leaf
+
+
 @dataclass(frozen=True)
 class _ParsedCondition:
     root: _Leaf | _Junction
     operands: frozenset[str]  # every leaf's operands, for the no-unknowns fast path
     variables: frozenset[str]  # every leaf's variables, likewise
+    source: str  # what is evaluated when no operand is unknown: the folds unfolded
 
 
-@functools.lru_cache(maxsize=4096)
-def _parse_condition(expression: str) -> _ParsedCondition | None:
+@functools.lru_cache(maxsize=1024)
+def _parse_condition(
+    expression: str, lengths: tuple[tuple[tuple[str, str], int], ...] = ()
+) -> _ParsedCondition | None:
     """Split a condition into its and/or/not structure over leaves (#1023).
+
+    Its folds are unfolded first (``predicate_ast.parse_condition``, #3004), as
+    the validator unfolds them, so ``all([A, B])`` is decided like ``A and B``.
+    *lengths* are the declared lists a ``range(len(m.rows))`` in it may name.
 
     A leaf that reads an unanswered item is UNKNOWN, and the structure combines
     it the Kleene way, so the parts that were answered still decide the gate
@@ -301,7 +324,7 @@ def _parse_condition(expression: str) -> _ParsedCondition | None:
     an unparseable expression, which the evaluator then raises on and records.
     """
     try:
-        body = ast.parse(expression, mode="eval").body
+        body = parse_condition(expression, dict(lengths)).tree.body
     except SyntaxError:
         return None
 
@@ -321,7 +344,7 @@ def _parse_condition(expression: str) -> _ParsedCondition | None:
         return _Leaf(ast.unparse(node), leaf_operands, leaf_variables)
 
     root = split(body)
-    return _ParsedCondition(root, frozenset(operands), frozenset(variables))
+    return _ParsedCondition(root, frozenset(operands), frozenset(variables), ast.unparse(body))
 
 
 @functools.lru_cache(maxsize=1024)
@@ -570,6 +593,9 @@ class FlowProcessor:
               (unsupported AST constructs, missing variables, type errors) —
               False for a precondition, True for a postcondition — with a
               warning recorded on QMLState at the matching severity.
+            - False, with no warning, for a postcondition that cannot be
+              evaluated because the answer it checks is blank or has an empty
+              cell there (``_own_blank_raised``, #3005).
             - The same fail value when the answered parts of the condition
               cannot decide it and the rest read an item the respondent was
               shown and left unanswered — ``<kind>_unanswered_dependency`` at
@@ -584,7 +610,7 @@ class FlowProcessor:
         if not condition_expr:
             return True  # If no condition, it's always satisfied
 
-        parsed = _parse_condition(condition_expr)
+        parsed = _parse_condition(condition_expr, self._named_lengths(condition_expr))
         unanswered: frozenset[str] = frozenset()
         if parsed:
             # One history snapshot for both scans: a skipped item's gate is
@@ -596,9 +622,19 @@ class FlowProcessor:
             ) | self._unknown_variables(parsed.variables, unknown)
         try:
             if not unanswered:
-                return self.python_runner.eval_expr(condition_expr, **context_of())
+                source = parsed.source if parsed else condition_expr
+                return self.python_runner.eval_expr(source, **context_of())
             verdict = self._evaluate_three_valued(parsed.root, unanswered, context_of)
         except Exception as e:
+            if isinstance(e, _LeafRaised):
+                e = e.__cause__
+            if (
+                condition_type == "postcondition"
+                and parsed
+                and not isinstance(e, CodeRefused)
+                and self._own_blank_raised(parsed.root, unanswered, context_of, item_id)
+            ):
+                return False
             if isinstance(e, CodeRefused):
                 msgid = _REFUSED_CONDITION_MESSAGES[condition_type]
                 variables = {"expr": condition_expr, "reason": e.reason}
@@ -623,6 +659,24 @@ class FlowProcessor:
             variables={"expr": condition_expr, "items": ", ".join(sorted(unanswered))},
             severity=_UNANSWERED_OPERAND_SEVERITY,
         )
+
+    def _named_lengths(self, condition_expr: str) -> tuple[tuple[tuple[str, str], int], ...]:
+        """The declared lengths of the items *condition_expr* may name in a
+        ``range(len(m.rows))``; none for a condition that calls no ``len``."""
+        text = unicodedata.normalize("NFKC", condition_expr)  # as Python reads its names
+        if "len" not in text:
+            return ()
+        named = [item for item in self.state.get_all_items() if item.get("id") and item["id"] in text]
+        return tuple(sorted(declared_lengths(named).items()))
+
+    def _unfolded_value(self, expression: str) -> str:
+        """A Roster's ``iterateOver`` with its folds unfolded, as the validator
+        lowers it; one that does not parse is left for the runner to refuse."""
+        try:
+            lengths = dict(self._named_lengths(expression))
+            return ast.unparse(parse_condition(expression, lengths, truth=False).tree)
+        except SyntaxError:
+            return expression
 
     def _presented(self, item: dict[str, Any], on_path: AnswerPath) -> bool:
         """The flow presented *item* on the current path and it was processed.
@@ -773,10 +827,10 @@ class FlowProcessor:
                 return _UNKNOWN
             try:
                 return bool(self.python_runner.eval_expr(node.source, **context_of()))
-            except Exception:
+            except Exception as error:
                 if after_unknown:
                     return _UNKNOWN
-                raise
+                raise _LeafRaised(node) from error
         if node.op == "not":
             value = self._evaluate_three_valued(
                 node.parts[0], unanswered, context_of, after_unknown
@@ -793,6 +847,43 @@ class FlowProcessor:
             elif value is settles:
                 return settles
         return _UNKNOWN if unknown else not settles
+
+    def _own_blank_raised(
+        self,
+        root: _Leaf | _Junction,
+        unanswered: frozenset[str],
+        context_of: Callable[[], dict[str, Any]],
+        item_id: str,
+    ) -> bool:
+        """Whether a postcondition of *item_id* that raised did so for want of a
+        value in the answer being given: blank, or an empty cell. It did when
+        the part that raised evaluates once the missing values are filled in
+        (``controls.filled_in``), so the respondent can clear it. When it still
+        raises, the cause is another one (the author's code, another item's
+        missing answer) and the waiver stands, as it does for a Comment, which
+        takes no answer."""
+        item = self.state.get_item(item_id)
+        if item["kind"] == "Comment":
+            return False
+        context = dict(context_of())
+        try:
+            # Part by part, since the first evaluation may have been of the
+            # whole condition; a condition is pure, so it stops at the same one.
+            self._evaluate_three_valued(root, unanswered, lambda: context)
+        except _LeafRaised as raised:
+            leaf = raised.leaf
+        else:
+            return False
+        proxy = context[item_id]
+        for answer in filled_in(item, proxy.outcome):
+            context[item_id] = filled = copy.copy(proxy)
+            filled.outcome = answer
+            try:
+                self.python_runner.eval_expr(leaf.source, **context)
+            except Exception:
+                continue
+            return True
+        return False
 
     def _undecided(
         self,
@@ -1171,7 +1262,7 @@ class FlowProcessor:
         try:
             # Use eval_value (raw) — eval_expr applies bool() coercion which would
             # turn a perfectly good int-bitmask like 7 into True.
-            mask = self.python_runner.eval_value(iterate_over_expr, **eval_context)
+            mask = self.python_runner.eval_value(self._unfolded_value(iterate_over_expr), **eval_context)
         except Exception as e:
             if isinstance(e, CodeRefused):
                 msgid, facts = _ITERATE_OVER_REFUSED_MESSAGE, {"reason": e.reason}

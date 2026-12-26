@@ -29,9 +29,12 @@ walk that never finished would call a sound verdict wrong, or a wrong one
 tight.
 """
 
+import copy
 import logging
 
 import pytest
+from askalot_qml.core.validation_processor import ValidationProcessor
+from askalot_qml.models.qml_state import QMLState
 
 from tests.helpers.soundness_fuzz import (
     DEEP_ITEMS,
@@ -89,14 +92,48 @@ def test_no_walk_completes_when_the_first_item_refuses_every_answer():
     assert facts.rejected == {"a"} and not facts.accepted
 
 
-def test_a_blank_a_postcondition_waives_is_recorded_apart_from_a_value():
-    doc = _doc({"id": "a", "postcondition": [{"predicate": "a.outcome < 2", "hint": "h"}]}, {"id": "b"})
+def test_a_blank_a_postcondition_lets_by_is_recorded_apart_from_a_value():
+    doc = _doc({"id": "a", "postcondition": [{"predicate": "a.outcome != 2", "hint": "h"}]}, {"id": "b"})
 
     facts = explore(Case(-1, doc, {"a": [None, 2], "b": [1]}))
 
     assert "a" in facts.accepted_blank and "a" not in facts.accepted_value
     assert "a" in facts.rejected
     assert facts.accepted_value == {"b"}
+
+
+@pytest.mark.parametrize(
+    ("predicate", "answer", "blank"),
+    [
+        ("g.outcome[0] != 9 and g.outcome[1] != 9", [None, 1], True),
+        ("g.outcome[0] is None or g.outcome[1] == 9", [None, 1], False),
+        ("g.outcome[0] is None or g.outcome[1] != 9", [None, None], True),
+        ("g.outcome is None or g.outcome[0] == 9", None, False),
+        ("g.outcome[-1] is None", [1, None], False),
+        ("g.outcome[1] != 9", [1], True),
+    ],
+)
+def test_an_empty_cell_counts_as_an_answer_only_where_the_check_tests_it(predicate, answer, blank):
+    """What the check itself says about an empty cell is its author's answer to
+    it, so INFEASIBLE is refuted by it; any other accepted empty cell is a blank."""
+    group = {"id": "g", "kind": "QuestionGroup", "questions": ["x", "y"], "postcondition": [{"predicate": predicate, "hint": "h"}]}
+
+    facts = explore(Case(-1, _doc(group, {"id": "b"}), {"g": [answer], "b": [1]}))
+
+    assert ("g" in facts.accepted_blank, "g" in facts.accepted_value) == (blank, not blank)
+
+
+def test_an_answer_with_an_empty_cell_does_not_refute_infeasible():
+    """Two different codes out of one: only a blank passes, and the verdict is
+    judged on whole answers (#3002)."""
+    rule = "g.outcome[0] != g.outcome[1] and g.outcome[0] != 2 and g.outcome[1] != 2"
+    group = {"id": "g", "kind": "QuestionGroup", "questions": ["x", "y"], "postcondition": [{"predicate": rule, "hint": "h"}]}
+    c = Case(-1, _doc(group, {"id": "b"}), {"g": [[1, None], [1, 1], [1, 2]], "b": [1]})
+    facts = explore(c)
+
+    assert "g" in facts.accepted
+    assert ValidationProcessor(QMLState(copy.deepcopy(c.doc))).get_item_classifications()["g"]["postcondition"]["invariant"] == "INFEASIBLE"
+    assert violations(c, facts) == []
 
 
 def test_the_census_names_what_a_document_holds():

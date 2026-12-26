@@ -1,10 +1,10 @@
 # Matrix Constraint Pattern 2 — Fixed-Sum Allocation
-# Reference: askalot_ai/agents/designer/.claude/skills/qml-syntax/matrix-constraint-patterns.md
+# Reference: askalot_ai/askalot_ai/plugin/skills/qml-syntax/matrix-constraint-patterns.md
 #
 # A 4x4 quarterly budget matrix where each row must sum to exactly 100.
-# Runtime-enforced via postcondition using sum() + list comprehension + all().
-# Static Z3 validation silently drops this constraint — covered by xfail test
-# in test_matrix_static_gap.py.
+# The interview and the validator both unfold the all([sum([...]) == 100 ...])
+# into one sum of cells per row (#3004); test_matrix_static_gap.py holds that it
+# is proven, test_matrix_constraints.py that it is enforced.
 
 qmlVersion: "2.0"
 

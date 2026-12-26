@@ -8,10 +8,8 @@
 #
 # The check must refuse a blank matrix and an empty cell too, or the runtime
 # waives it (#1780, #1784): ``is not None`` refuses the blank matrix and
-# ``None == 999`` is False. A row sum would raise on an empty cell, and a
-# raise waives a postcondition, so a sum check is never infeasible. Each cell
-# is compared on its own: a call or comprehension is outside the verified
-# condition grammar.
+# ``None == 999`` is False. An impossible sum over a row needs an ``is not
+# None`` per cell for the same verdict (test_matrix_static_gap.py).
 #
 # Lives only in tests/fixtures/ — never as a Designer pattern, since
 # "deliberately infeasible" is not something Designer should ever emit.

@@ -30,6 +30,13 @@ A chain of comparisons holds only ``==``, ``!=`` and orderings, so every
 clause of it lowers and a read that raises on ``None`` in it raises at a
 clause the lowering can place (``StaticBuilder._place_raises``).
 
+A fold is judged as what it stands for: ``sum([...])``, ``all([...])``,
+``any([...])`` and ``len(set([...])) == N`` over N values are unfolded before the
+condition is judged (``predicate_ast.parse_condition``, #3004), so this grammar
+meets their ``+``, ``and``, ``or`` and ``!=``. A fold that cannot be unfolded is
+still a call here, and one over more than ``MAX_UNFOLDED_VALUES`` values is
+named as such (``FOLD_TOO_LONG``).
+
 Anything else (a string literal or any comparison of text, a number that is not
 whole, a call, a ternary, a comprehension, another container, a boolean
 literal, a chain holding ``in`` or a None test, a None test on a variable, a
@@ -113,6 +120,7 @@ import ast
 from collections.abc import Collection, Mapping
 
 from askalot_qml.predicate_ast import (
+    MAX_UNFOLDED_VALUES,
     NONE_TEST_OPS,
     is_none_literal,
     name_reads,
@@ -120,7 +128,13 @@ from askalot_qml.predicate_ast import (
     none_test_of,
     outcome_reads,
     outcome_ref_name,
+    range_steps,
 )
+
+#: How a fold, and a codeBlock's comprehension, longer than the validator
+#: writes out is named to an author.
+FOLD_TOO_LONG = f"a fold over more than {MAX_UNFOLDED_VALUES} values"
+COMPREHENSION_TOO_LONG = f"a comprehension over more than {MAX_UNFOLDED_VALUES} values"
 
 #: The operators a chain of more than one comparison may hold.
 _CHAINABLE = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
@@ -474,6 +488,8 @@ class _CodeJudge(_Judge):
         self.rebound = rebound
         # The variables of the comprehensions around the node being judged.
         self._locals: tuple[str, ...] = ()
+        # How many times those comprehensions repeat it.
+        self._repeats = 1
 
     def statements(self, nodes: list[ast.stmt]) -> str | None:
         for node in nodes:
@@ -651,8 +667,11 @@ class _CodeJudge(_Judge):
         item's id, none the sandbox binds) over ``range()`` of a whole-number
         literal stop that is not negative, or of a literal start and stop, with
         no step and no ``if``: the forms ``StaticBuilder._resolve_range_call``
-        resolves."""
+        resolves. All ``for`` parts together, times those of the comprehensions
+        around it, take at most ``MAX_UNFOLDED_VALUES`` steps (#2765): each is one
+        Z3 term, built before any solver bound applies."""
         names: list[str] = []
+        repeats = self._repeats
         for generator in node.generators:
             target, source = generator.target, generator.iter
             if (
@@ -674,11 +693,17 @@ class _CodeJudge(_Judge):
             ):
                 return "a comprehension"
             names.append(target.id)
-        outer, self._locals = self._locals, (*self._locals, *names)
+            steps = range_steps([_int_literal(argument) for argument in source.args])
+            # A part with no step still leaves the others to be walked.
+            if max(steps, 1) * repeats > MAX_UNFOLDED_VALUES:
+                return COMPREHENSION_TOO_LONG
+            repeats *= max(steps, 1)
+        outer = self._locals, self._repeats
+        self._locals, self._repeats = (*self._locals, *names), repeats
         try:
             return self._number(node.elt)
         finally:
-            self._locals = outer
+            self._locals, self._repeats = outer
 
 
 def _is_condition(node: ast.AST) -> bool:

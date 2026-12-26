@@ -34,11 +34,14 @@ codeBlocks write variables and answers in verified and unverified forms:
 - a compound-read lane: a Range's ends and a QuestionGroup's members (one
   maybe unanswered) read by gates and checks, inside the grammar, no verdict
   a walk refutes
+- a fold lane: ``sum``, ``all``, ``any`` and ``len(set([...])) == N`` over a 2 x 3
+  matrix whose cells may be empty, every condition verified, no verdict a walk
+  refutes, and impossible and unreachable ones found
 - a blocks lane: two or three Group blocks, later ones gated and checked by
   block-level conditions, items reading answers of a block a walk skipped
 - a controls lane: Dropdown, Switch and Slider answers, an external item
   asked and answered from outside the interview, and items gated by a fold
-  (``any`` / ``all`` / ``len``), which is outside the grammar and claims nothing
+  no rewrite unfolds, which is outside the grammar and claims nothing
 - a repeated-block lane: a Roster walked once per ticked key and a Group
   that asks at most ``count`` of its members, read by a later gate
 - accumulated dead code (on questionnaires of at most ``DEEP_ITEMS`` items)
@@ -98,6 +101,7 @@ from tests.helpers.soundness_fuzz import (
     compound_case,
     controls_case,
     explore,
+    fold_case,
     known_blank,
     lane_digest,
     outside_case,
@@ -183,6 +187,29 @@ def test_the_verdicts_hold_on_range_ends_and_group_members(seed):
     gate or a check reading a Range end or a QuestionGroup member, one of
     which may be unanswered, claims nothing an answer refutes."""
     assert check_lane(compound_case, seed, max_runs=2000) == []
+
+
+@pytest.mark.parametrize("seed", range(_LANE_CASES))
+def test_the_verdicts_hold_on_folds_over_a_grid(seed):
+    """Every verdict on fold case ``seed`` holds on every walk: a fold over
+    cells, an empty one among them, claims nothing an answer refutes."""
+    assert check_lane(fold_case, seed, max_runs=2000) == []
+
+
+def test_the_validator_verifies_what_the_fold_lane_draws():
+    """No condition of the lane is skipped or read inexactly, and the CI seeds
+    draw a gate no grid opens, one every grid opens, and an impossible check."""
+    left = {}
+    verdicts: Counter[str] = Counter()
+    for seed in range(200):
+        c = fold_case(seed)
+        if found := unverified_conditions(c):
+            left[seed] = found
+        for entry in ValidationProcessor(QMLState(copy.deepcopy(c.doc))).get_item_classifications().values():
+            verdicts[(entry.get("precondition") or {}).get("status")] += 1
+            verdicts[(entry.get("postcondition") or {}).get("invariant")] += 1
+    assert left == {}
+    assert min(verdicts[name] for name in ("NEVER", "CONDITIONAL", "INFEASIBLE", "CONSTRAINING")) >= 5, verdicts
 
 
 @pytest.mark.parametrize("seed", range(_LANE_CASES))
@@ -337,7 +364,7 @@ def test_the_controls_lane_draws_each_control_an_external_item_and_folds():
         if "external" in c.drawn:
             prefilled += "e" in explore(c, prefill={"e": 1}).prefilled
     assert left == {}
-    assert drawn >= {"control:Dropdown", "control:Switch", "control:Slider", "external", "any", "all", "len"}
+    assert drawn >= {"control:Dropdown", "control:Switch", "control:Slider", "external", "any", "min", "max", "len"}
     assert prefilled >= 20
     for fold in _FOLDS:
         judged = outside_grammar(
@@ -488,6 +515,7 @@ _PRECISION_LANES = {
     "code_value_case": (code_value_case, 400),
     "checkbox_case": (checkbox_case, 400),
     "compound_case": (compound_case, 2000),
+    "fold_case": (fold_case, 2000),
     "block_case": (block_case, 2000),
     "controls_case": (controls_case, 400),
     "roster_case": (roster_case, 4000),
@@ -639,7 +667,7 @@ def test_the_compound_lane_draws_ends_and_members_inside_the_grammar():
 
 @pytest.mark.parametrize(
     "lane",
-    [case, outside_case, code_value_case, checkbox_case, compound_case, block_case, controls_case, roster_case, blank_case],
+    [case, outside_case, code_value_case, checkbox_case, compound_case, fold_case, block_case, controls_case, roster_case, blank_case],
     ids=lambda lane: lane.__name__,
 )
 def test_a_lane_draws_the_questionnaires_its_digest_records(lane):

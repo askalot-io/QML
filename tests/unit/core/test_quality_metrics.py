@@ -422,7 +422,7 @@ questionnaire:
           title: Second factor
           input: {control: Editbox, min: 2, max: 3000000}
           postcondition:
-            - predicate: q_a.outcome * q_b.outcome != 1000036000099
+            - predicate: q_a.outcome is None or q_b.outcome is None or q_a.outcome * q_b.outcome != 1000036000099
               hint: Not that product
         - id: r
           kind: Question

@@ -14,7 +14,7 @@ import functools
 import itertools
 import logging
 from collections.abc import Callable, Collection, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 from askalot_common.profiling import profile_block
@@ -25,7 +25,6 @@ from z3 import (
     BoolRef,
     BoolVal,
     Context,
-    Distinct,
     ExprRef,
     If,
     Implies,
@@ -38,7 +37,6 @@ from z3 import (
     is_const,
     is_false,
     is_true,
-    simplify,
     substitute,
     unknown,
     unsat,
@@ -47,6 +45,8 @@ from z3 import (
 from askalot_qml.models.qml_state import QMLState
 from askalot_qml.predicate_ast import (
     NONE_TEST_OPS,
+    Condition,
+    declared_lengths,
     is_none_literal,
     name_reads,
     none_guarded_outcomes,
@@ -56,8 +56,10 @@ from askalot_qml.predicate_ast import (
     none_tested_outcomes,
     outcome_reads,
     outcome_ref_name,
+    parse_condition,
 )
 from askalot_qml.z3.grammar import (
+    FOLD_TOO_LONG,
     NONE_VALUE,
     TUPLE_UNPACKING,
     WALRUS,
@@ -178,12 +180,6 @@ def _scoped_name(item_id: str, *scope: object) -> str:
     ``item_q@iter{K}`` (Roster iteration) and ``item_q@group0`` (capped Group).
     """
     return "@".join(["item_" + item_id, *(str(part) for part in scope)])
-
-
-# The declared list an item attribute names, and the ``item_details`` key
-# holding its length: what ``len(m.rows)`` is at build time. ItemProxy exposes
-# the same three lists at runtime (#1782), only on the kind that declares them.
-_DECLARED_LIST_LENGTHS = {"rows": "rows_len", "columns": "cols_len", "questions": "questions_len"}
 
 
 #: One condition's gap from a lowering (``_lower_conditions``): its index,
@@ -1620,11 +1616,19 @@ def _safe_eval_names() -> frozenset[str]:
 _RANGE_ENDS = ("low", "high")
 
 # A condition's kind decides how a raise on a skipped item's None counts:
-# False for a precondition, waived for a postcondition (#1775).
+# False for a precondition, waived for a postcondition (#1775), where a raise on
+# the item's own missing answer refuses instead (``_Outcome.admitted``, #3005).
 ConditionKind = Literal["precondition", "postcondition"]
 
 
 _ORDERING_OPS = (ast.Lt, ast.LtE, ast.Gt, ast.GtE)
+
+
+#: One read that raises, on the condition leaf it stops (``_place_raises``): the
+#: operand of the comparison that holds it (None for a truth-tested leaf),
+#: whether evaluating that operand raises, the choice under which it is
+#: ``None``, and whether it reads the answer of the condition's own item.
+_PlacedRaise = tuple[int | None, bool, BoolRef, bool]
 
 
 @dataclass(frozen=True)
@@ -1642,13 +1646,25 @@ class _Outcome:
     pair (a leaf, or nothing below can raise).
 
     The kind applies once, at the root: a precondition holds on ``true``
-    (unknown and a raise fail it), a postcondition on ``accepted`` (both waive it).
+    (unknown and a raise fail it), a postcondition on ``admitted`` (both waive
+    it, but a raise on the item's own missing answer, ``refuses``, which the
+    runtime refuses with the hint, #3005).
     """
 
     true: BoolRef
     accepted: BoolRef
     raises: BoolRef | None = None
     lenient: tuple[BoolRef, BoolRef] | None = None
+    refuses: BoolRef | None = None
+    #: Never unknown, and raising only where it ``refuses``: either True or
+    #: turned down, so ``admitted`` is ``true`` itself.
+    settled: bool = False
+
+    @property
+    def admitted(self) -> BoolRef:
+        if self.settled:
+            return self.true
+        return self.accepted if self.refuses is None else And(self.accepted, Not(self.refuses))
 
     @property
     def lenient_true(self) -> BoolRef:
@@ -1664,7 +1680,7 @@ def _outcome_not(operand: _Outcome) -> _Outcome:
     lenient = None
     if operand.lenient is not None:
         lenient = (Not(operand.lenient_accepted), Not(operand.lenient_true))
-    return _Outcome(Not(operand.accepted), Not(operand.true), operand.raises, lenient)
+    return _Outcome(Not(operand.accepted), Not(operand.true), operand.raises, lenient, operand.refuses, operand.settled)
 
 
 def _outcome_junction(is_and: bool, parts: list[_Outcome]) -> _Outcome:
@@ -1675,10 +1691,18 @@ def _outcome_junction(is_and: bool, parts: list[_Outcome]) -> _Outcome:
     unknown part as well (Kleene)."""
     if all(part.raises is None and part.lenient is None for part in parts):
         join = And if is_and else Or
-        return _Outcome(join(*[p.true for p in parts]), join(*[p.accepted for p in parts]))
+        return _Outcome(
+            join(*[p.true for p in parts]),
+            join(*[p.accepted for p in parts]),
+            settled=all(part.settled for part in parts),
+        )
     acc = parts[0]
     for part in parts[1:]:
         acc = _outcome_pair(is_and, acc, part)
+    if is_and:
+        # The same formula without the nesting: a rule over every cell of a
+        # large grid is undecided in time when each cell sits one level deeper.
+        acc = replace(acc, true=And(*[part.true for part in parts]))
     return acc
 
 
@@ -1702,9 +1726,19 @@ def _outcome_pair(is_and: bool, a: _Outcome, b: _Outcome) -> _Outcome:
         accepted = Or(a.accepted, b.accepted)
         continued = Not(a.accepted)
         lenient = (Or(a.lenient_true, b.lenient_true), Or(a.lenient_accepted, b.lenient_accepted))
-    raised = [r for r in (a.raises, None if b.raises is None else And(continued, b.raises)) if r is not None]
-    raises = None if not raised else raised[0] if len(raised) == 1 else Or(*raised)
-    return _Outcome(true, accepted, raises, lenient)
+
+    def reached(first: BoolRef | None, second: BoolRef | None) -> BoolRef | None:
+        parts = [p for p in (first, None if second is None else And(continued, second)) if p is not None]
+        return None if not parts else parts[0] if len(parts) == 1 else Or(*parts)
+
+    return _Outcome(
+        true,
+        accepted,
+        reached(a.raises, b.raises),
+        lenient,
+        reached(a.refuses, b.refuses),
+        a.settled and b.settled,
+    )
 
 
 def _require_condition_kind(kind: str) -> None:
@@ -1752,6 +1786,9 @@ class StaticBuilder:
         # Author code parsed once (``_parsed``): it depends on the
         # questionnaire alone, so it outlives a rebuild (``_reset_build_state``).
         self._parse_cache: dict[tuple[str, str], ast.AST | None] = {}
+        # Each condition with its folds unfolded (``condition_tree``), by its text.
+        self._conditions: dict[str, Condition | None] = {}
+        self._fold_lengths: dict[tuple[str, str], int] | None = None
         # Each condition's judgement against the verified grammar
         # (``_outside_grammar``), by its text, and the item ids (all, then the
         # Textarea, Checkbox and Range ones) the judgement needs, and each Checkbox's declared bits
@@ -3288,8 +3325,11 @@ class StaticBuilder:
             # runtime eval already surface the author-facing error; emitting
             # nothing here just falls back to the canonical single-pass
             # model, never a crash).
-            expr_tree = self._parsed(iterate_over, "eval")
-            if expr_tree is None:
+            try:
+                expr_tree = parse_condition(iterate_over, self.fold_lengths, truth=False).tree
+            except SyntaxError:
+                continue
+            if any(isinstance(node, ast.ListComp) for node in ast.walk(expr_tree)):
                 continue
             iter_z3 = self._ast_to_z3(expr_tree.body, item_id)
             if iter_z3 is None:
@@ -3860,7 +3900,7 @@ class StaticBuilder:
             for details in self.item_details.values():
                 for condition in [*details["preconditions"], *details["postconditions"]]:
                     predicate = condition.get("predicate") if isinstance(condition, dict) else None
-                    tree = self._parsed(predicate, "eval") if isinstance(predicate, str) else None
+                    tree = self.condition_tree(predicate) if isinstance(predicate, str) else None
                     if tree is None or any(
                         (isinstance(node, ast.Attribute) and (node.attr != "outcome" or not isinstance(node.ctx, ast.Load)))
                         or (isinstance(node, ast.Name) and node.id in comments)
@@ -5530,8 +5570,8 @@ class StaticBuilder:
         condition the grammar admits is ever left out silently. A condition
         outside the grammar, or one ``unsafe_code`` reports, is reported
         there instead."""
-        tree = self._parsed(predicate, "eval")
-        if tree is None or self._outside_grammar(predicate, tree) is not None or self._reported_unsafe(predicate):
+        tree = self.condition_tree(predicate)
+        if tree is None or self._outside_grammar(predicate) is not None or self._reported_unsafe(predicate):
             return
         unsupported = self._unsupported_node_kinds(tree.body)
         range_items = self._unlowered_range_reads(tree.body)
@@ -6005,7 +6045,7 @@ class StaticBuilder:
         none_tested = {id(operand) for operand in none_test_operands(tree)}
         # A condition outside the verified grammar (a text comparison among
         # them) is reported once, as a skipped condition naming the construct.
-        outside = self._outside_grammar(predicate, tree) is not None
+        outside = self._outside_grammar(predicate) is not None
         for node in ast.walk(tree):
             # A Textarea outcome reference has no verified Z3 model — flag it
             # (WARNING) regardless of the Name-Load census/undefined-name path.
@@ -6434,19 +6474,20 @@ class StaticBuilder:
             # A condition outside the verified grammar is left out whole, with
             # the construct named; it never reaches the lowering. One the
             # sandbox refuses never runs: ``unsafe_code`` alone reports it.
-            construct = self._outside_grammar(predicate, tree)
+            construct = self._outside_grammar(predicate)
             if construct is not None:
                 if not self._reported_unsafe(predicate):
                     self._record_coverage_gap(item_id, kind, condition_idx, [construct], outside_grammar=construct)
                 return None, item_deps
 
-            constraint = self._lower_predicate(tree.body, item_id, kind)
+            unfolded = self.condition_tree(predicate).body
+            constraint = self._lower_predicate(unfolded, item_id, kind)
 
             # A condition left out for an unverified read is reported where its
             # exactness is decided, on the versions the walk gives it
             # (``_compile_conditions``).
             if constraint is None and not self._unverified_condition_reads(
-                tree.body, item_id, own_submitted=kind == "postcondition"
+                unfolded, item_id, own_submitted=kind == "postcondition"
             ):
                 self._record_unlowered(item_id, kind, condition_idx, predicate)
 
@@ -6501,21 +6542,10 @@ class StaticBuilder:
                 return None
             return -inner if isinstance(node.op, ast.USub) else inner
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "len":
-            # len(<matrix>.rows) / len(<matrix>.columns) / len(<group>.questions)
-            # only: the declared lists ItemProxy exposes at runtime (#1782).
-            if len(node.args) != 1:
-                return None
-            arg = node.args[0]
-            if (
-                isinstance(arg, ast.Attribute)
-                and isinstance(arg.value, ast.Name)
-                and arg.attr in _DECLARED_LIST_LENGTHS
-            ):
-                item_id = arg.value.id
-                if item_id in self.item_details:
-                    val = self.item_details[item_id].get(_DECLARED_LIST_LENGTHS[arg.attr])
-                    if isinstance(val, int):
-                        return val
+            # The declared lists ItemProxy exposes at runtime (#1782) only.
+            argument = node.args[0] if len(node.args) == 1 else None
+            if isinstance(argument, ast.Attribute) and isinstance(argument.value, ast.Name):
+                return self.fold_lengths.get((argument.value.id, argument.attr))
         return None
 
     def _resolve_range_call(
@@ -6523,7 +6553,6 @@ class StaticBuilder:
     ) -> range | None:
         """Resolve a ``range(...)`` call to a Python ``range`` object at build time.
 
-        Bounds policy: no upper cap, ``len(<item>.rows|columns)`` accepted.
 
         Returns ``None`` if the call shape is unsupported (e.g., 3-arg range
         with non-trivial step, non-resolvable bounds, BinOp on the start arg).
@@ -6776,100 +6805,18 @@ class StaticBuilder:
             top, depth = parents[top], depth + 1
         return top, depth
 
-    def _try_distinct_pattern(
-        self, node: ast.Compare, context: str, local_bindings: dict[str, int]
-    ) -> BoolRef | None:
-        """Pattern: ``len(set(<list-like>)) == <int>`` → ``Distinct(*xs)``.
-
-        Recognized shapes (LHS first, then comparator op + Constant):
-            len(set([...])) == k
-            len({...}) == k                       (set literal — unimplemented)
-
-        Only the equality form is recognized; ``!=``, ``>=``, etc., fall
-        through. The integer ``k`` must equal ``len(xs)`` after unrolling
-        (Distinct only has Python-set semantics for the "all distinct" case).
-        """
-        if len(node.ops) != 1 or not isinstance(node.ops[0], ast.Eq):
-            return None
-        if len(node.comparators) != 1:
-            return None
-        lhs = node.left
-        rhs = node.comparators[0]
-
-        # LHS must be: len(set(<arg>))  with one positional arg
-        if not (
-            isinstance(lhs, ast.Call)
-            and isinstance(lhs.func, ast.Name)
-            and lhs.func.id == "len"
-            and len(lhs.args) == 1
-        ):
-            return None
-        inner = lhs.args[0]
-        if not (
-            isinstance(inner, ast.Call)
-            and isinstance(inner.func, ast.Name)
-            and inner.func.id == "set"
-            and len(inner.args) == 1
-        ):
-            return None
-        list_arg = inner.args[0]
-        if any(
-            (found := self._answer_read(n)) is not None
-            and (
-                self._is_question_group(found[0])
-                or (found[0] in self.matrices and self._cell_may_be_unanswered(found[0], found[1]))
-            )
-            for n in ast.walk(list_arg)
-        ):
-            # An unanswered slot or empty cell is a ``None`` member of the set,
-            # not a raise, and ``Distinct`` over the answers cannot hold it
-            # (#184, #1780); the gap names the item (``_unlowered_group_reads``,
-            # ``_unlowered_matrix_reads``).
-            return None
-        # RHS must be a constant int we can resolve at build time.
-        k = self._resolve_int_const(rhs, local_bindings)
-        if k is None:
-            return None
-
-        xs = self._unroll_list_arg(list_arg, context, local_bindings, bool_elements=False)
-        if xs is None:
-            return None
-        if len(xs) != k:
-            # ``len(set([a, b, c])) == 2`` is satisfiable but is not "all
-            # distinct" — Z3's Distinct doesn't model "exactly N distinct
-            # values out of M". Refuse the translation; caller logs WARNING.
-            return None
-        skippable = list(
-            dict.fromkeys(
-                read
-                for n in ast.walk(list_arg)
-                if (read := outcome_ref_name(n)) is not None and self._may_be_skipped(read, context)
-            )
-        )
-        if skippable:
-            # A skipped Question is a ``None`` member of the set too (#1785):
-            # ``[None, 1, 2, 3]`` has four distinct members over three labels.
-            return None
-        if len(xs) <= 1:
-            return BoolVal(True, self.ctx)
-        return Distinct(*xs)
-
     def _lower_call_value(
         self, node: ast.Call, context: str, local_bindings: dict[str, int]
     ) -> ExprRef | None:
-        """Value-context calls: ``sum(xs)``, ``int(x)``, ``bool(x)``, ``abs(x)``.
-
-        ``len(...)`` is intentionally NOT lowered here — its only meaningful
-        shape inside a Z3 expression is part of the ``len(set(...)) == k``
-        Distinct pattern, which is matched at the Compare-node level. Text has
-        no Int, so a call over a string literal does not lower.
-        """
+        """The calls codeBlock code may hold as a number: ``sum(xs)``,
+        ``int(x)``, ``abs(x)``. Text has no Int, so a call over a string
+        literal does not lower."""
         if not isinstance(node.func, ast.Name):
             return None
         fname = node.func.id
 
         if fname == "sum" and len(node.args) == 1:
-            xs = self._unroll_list_arg(node.args[0], context, local_bindings, bool_elements=False)
+            xs = self._unroll_list_arg(node.args[0], context, local_bindings)
             if xs is None:
                 return None
             if not xs:
@@ -6900,138 +6847,49 @@ class StaticBuilder:
         # outside that it has no Z3 meaning.
         return None
 
-    def _lower_call_bool(
-        self, node: ast.Call, context: str, local_bindings: dict[str, int]
-    ) -> BoolRef | None:
-        """Bool-context calls: ``all(xs)`` / ``any(xs)`` / ``bool(x)``."""
-        if not isinstance(node.func, ast.Name):
-            return None
-        fname = node.func.id
-
-        if fname in ("all", "any") and len(node.args) == 1:
-            xs = self._unroll_list_arg(node.args[0], context, local_bindings, bool_elements=True)
-            if xs is None:
-                return None
-            if not xs:
-                # all([]) == True ; any([]) == False — Python semantics.
-                return BoolVal(fname == "all", self.ctx)
-            if len(xs) == 1:
-                return xs[0]  # type: ignore[return-value]
-            return And(*xs) if fname == "all" else Or(*xs)
-
-        if fname == "bool" and len(node.args) == 1:
-            arg = self._ast_to_z3(node.args[0], context, local_bindings)
-            if arg is None:
-                return None
-            if isinstance(arg, BoolRef):
-                return arg
-            # ``bool(None)`` is False (#1769).
-            skipped = self._skipped_operand(node.args[0], local_bindings)
-            return arg != 0 if skipped is None else And(Not(skipped), arg != 0)
-
-        return None
-
     def _unroll_list_arg(
-        self,
-        node: ast.AST,
-        context: str,
-        local_bindings: dict[str, int],
-        bool_elements: bool = False,
+        self, node: ast.AST, context: str, local_bindings: dict[str, int]
     ) -> list[ExprRef] | None:
-        """Unroll a list-shaped argument to a Python list of Z3 exprs.
-
-        Accepts ``ast.ListComp``, ``ast.GeneratorExp``, or an explicit
-        ``ast.List`` / ``ast.Tuple`` literal. ``bool_elements=True`` lowers
-        each element via ``_ast_to_z3_bool``; otherwise via ``_ast_to_z3``.
-        Returns ``None`` if any element fails to lower or the shape is
-        unsupported.
-        """
-        if isinstance(node, (ast.ListComp, ast.GeneratorExp)):
-            return self._unroll_comprehension(
-                node, context, local_bindings, bool_elements=bool_elements
-            )
-        if isinstance(node, (ast.List, ast.Tuple)):
-            results: list[ExprRef] = []
-            for elt in node.elts:
-                lowered = (
-                    self._ast_to_z3_bool(elt, context, local_bindings)
-                    if bool_elements
-                    else self._ast_to_z3(elt, context, local_bindings)
-                )
-                if lowered is None:
-                    return None
-                results.append(lowered)  # type: ignore[arg-type]
-            return results
-        return None
+        """The Z3 expressions of the values a codeBlock's ``sum()`` adds: a list
+        or tuple literal's, or those a list comprehension unrolls to. ``None``
+        when one does not lower. A condition's folds never reach this: they
+        are unfolded before it is judged (``condition_tree``)."""
+        if isinstance(node, ast.ListComp):
+            return self._unroll_comprehension(node, context, local_bindings)
+        if not isinstance(node, (ast.List, ast.Tuple)):
+            return None
+        results: list[ExprRef] = []
+        for element in node.elts:
+            lowered = self._ast_to_z3(element, context, local_bindings)
+            if lowered is None:
+                return None
+            results.append(lowered)
+        return results
 
     def _unroll_comprehension(
-        self, node, context: str, local_bindings: dict[str, int], bool_elements: bool = False
+        self, node: ast.ListComp, context: str, local_bindings: dict[str, int]
     ) -> list[ExprRef] | None:
-        """Statically unroll a ``ListComp`` / ``GeneratorExp`` into a Python list of Z3 exprs.
-
-        Each generator's ``iter`` must be a ``range(...)`` call resolvable at
-        build time (integer literals OR ``len(<item>.rows|columns)`` via
-        ``_resolve_range_call``). Multiple generators compose via
-        ``itertools.product``. ``if`` filters are evaluated per-combination
-        with ``_ast_to_z3_bool``; resolvable ``False`` skips the combo,
-        unresolvable (None) propagates upward as None.
-        """
-        # Resolve every generator's iterable into a concrete range.
-        ranges: list[tuple[str, range, list[ast.expr]]] = []
-        for gen in node.generators:
-            if not isinstance(gen.target, ast.Name):
-                # ``for j, k in …`` — tuple targets unsupported.
+        """One Z3 expression per step of a list comprehension whose every
+        ``for`` binds a name over a ``range()`` known at build time
+        (``_resolve_range_call``), with no ``if``: the form the code grammar
+        admits (``_CodeJudge._comprehension``), which bounds the steps too. A
+        comprehension left in a Roster's ``iterateOver`` is one that could not be
+        unfolded, and is not lowered."""
+        names: list[str] = []
+        ranges: list[range] = []
+        for generator in node.generators:
+            values = self._resolve_range_call(generator.iter, local_bindings)
+            if values is None or generator.ifs or not isinstance(generator.target, ast.Name):
                 return None
-            r = self._resolve_range_call(gen.iter, local_bindings)
-            if r is None:
-                return None
-            ranges.append((gen.target.id, r, gen.ifs))
-
+            names.append(generator.target.id)
+            ranges.append(values)
         results: list[ExprRef] = []
-        # Cartesian product over the resolved ranges.
-        target_names = [t for t, _, _ in ranges]
-        value_lists = [list(vals) for _, vals, _ in ranges]
-        guard_lists = [ifs for _, _, ifs in ranges]
-
-        for combo in itertools.product(*value_lists):
-            # Build a fresh local binding scope including the outer one and
-            # this combo's loop-variable values.
-            scope = dict(local_bindings)
-            scope.update(dict(zip(target_names, combo, strict=False)))
-
-            # Evaluate guards in scope. Each guard must reduce to a build-time
-            # constant after simplification — loop variables are bound to int
-            # literals, so any guard like ``k > j`` with both names in scope
-            # simplifies to ``True`` / ``False``. Non-constant guards (e.g.,
-            # references to a runtime item outcome) are unsupported for the
-            # pattern set this unroller targets and propagate None.
-            keep = True
-            for ifs in guard_lists:
-                for guard_expr in ifs:
-                    guard_val = self._ast_to_z3_bool(guard_expr, context, scope)
-                    if guard_val is None:
-                        return None
-                    simplified = simplify(guard_val)
-                    if is_true(simplified):
-                        continue
-                    if is_false(simplified):
-                        keep = False
-                        break
-                    # Non-constant guard — unsupported for this pattern set.
-                    return None
-                if not keep:
-                    break
-            if not keep:
-                continue
-
-            elt = (
-                self._ast_to_z3_bool(node.elt, context, scope)
-                if bool_elements
-                else self._ast_to_z3(node.elt, context, scope)
-            )
-            if elt is None:
+        for combination in itertools.product(*ranges):
+            scope = {**local_bindings, **dict(zip(names, combination, strict=True))}
+            lowered = self._ast_to_z3(node.elt, context, scope)
+            if lowered is None:
                 return None
-            results.append(elt)  # type: ignore[arg-type]
+            results.append(lowered)
         return results
 
     def _ast_to_z3(
@@ -7130,13 +6988,6 @@ class StaticBuilder:
         elif isinstance(node, ast.Call):
             return self._lower_call_value(node, context, local_bindings)
 
-        elif isinstance(node, (ast.ListComp, ast.GeneratorExp)):
-            # In a value (non-bool) context, a comprehension only makes sense
-            # when wrapped by a fold (sum/all/any/len(set(...))). The fold
-            # lowering invokes _unroll_list_arg directly; bare comprehension
-            # here is unsupported.
-            return None
-
         return None
 
     def _lower_bit_and(self, node: ast.BinOp, left: ExprRef, right: ExprRef) -> ExprRef | None:
@@ -7197,12 +7048,6 @@ class StaticBuilder:
         if local_bindings is None:
             local_bindings = {}
         if isinstance(node, ast.Compare):
-            # Pattern-match the ranking-distinctness shape BEFORE general
-            # comparison handling, so the LHS ``len(set([…]))`` doesn't fall
-            # through into bare scalar lowering.
-            distinct = self._try_distinct_pattern(node, context, local_bindings)
-            if distinct is not None:
-                return distinct
             none_test = self._lower_none_test(node)
             if none_test is None:
                 none_test = self._lower_slot_none_test(node, local_bindings)
@@ -7275,10 +7120,6 @@ class StaticBuilder:
             if isinstance(node.value, bool):
                 return BoolVal(node.value, self.ctx)
 
-        elif isinstance(node, ast.Call):
-            # all(xs) / any(xs) lower to z3.And / z3.Or over an unrolled list.
-            return self._lower_call_bool(node, context, local_bindings)
-
         # Try to interpret as expression and check truthiness
         expr = self._ast_to_z3(node, context, local_bindings)
         if expr is not None:
@@ -7303,17 +7144,44 @@ class StaticBuilder:
                 self._parse_cache[key] = None
         return self._parse_cache[key]
 
-    def _outside_grammar(self, predicate: str, tree: ast.AST) -> str | None:
-        """The first construct of ``predicate`` (parsed as ``tree``) outside
+    @property
+    def fold_lengths(self) -> dict[tuple[str, str], int]:
+        """The declared list lengths a condition's ``range(len(m.rows))`` may name."""
+        if self._fold_lengths is None:
+            self._fold_lengths = declared_lengths(self.state.get_all_items())
+        return self._fold_lengths
+
+    def condition_tree(self, predicate: str) -> ast.AST | None:
+        """``predicate`` as it is judged and lowered: with its folds unfolded
+        (``predicate_ast.parse_condition``), the tree the interview evaluates.
+        Parsed once per builder, like ``_parsed``, which gives the condition as
+        written: enough for what it reads, and what a scan of its names needs."""
+        if predicate not in self._conditions:
+            try:
+                self._conditions[predicate] = parse_condition(predicate, self.fold_lengths)
+            except SyntaxError:
+                self._conditions[predicate] = None
+        condition = self._conditions[predicate]
+        return None if condition is None else condition.tree
+
+    def _outside_grammar(self, predicate: str) -> str | None:
+        """The first construct of ``predicate``, its folds unfolded, outside
         the verified condition grammar (``grammar.outside_grammar``), or
         ``None``. A condition outside it is never lowered: it is left out of
         every formula whole and reported as a skipped condition naming the
         construct (``_build_condition_constraint``)."""
         if predicate not in self._grammar_verdicts:
+            tree = self.condition_tree(predicate)
             items, textareas, checkboxes, ranges, _ = self._grammar_item_kinds()
-            self._grammar_verdicts[predicate] = outside_grammar(
-                tree, items=items, textareas=textareas, checkboxes=checkboxes, ranges=ranges
-            )
+            if tree is None:
+                verdict = None
+            elif self._conditions[predicate].too_long:
+                verdict = FOLD_TOO_LONG
+            else:
+                verdict = outside_grammar(
+                    tree, items=items, textareas=textareas, checkboxes=checkboxes, ranges=ranges
+                )
+            self._grammar_verdicts[predicate] = verdict
         return self._grammar_verdicts[predicate]
 
     def _grammar_item_kinds(
@@ -7806,7 +7674,8 @@ class StaticBuilder:
         slot_reads: list[ast.AST],
         choices: dict[str, BoolRef],
         parents: dict[ast.AST, ast.AST],
-    ) -> tuple[dict[int, list[tuple[int | None, bool, BoolRef]]], set[int], list[tuple[str | None, ast.AST]]]:
+        context: str,
+    ) -> tuple[dict[int, list[_PlacedRaise]], set[int], list[tuple[str | None, ast.AST]]]:
         """``(the raise each condition leaf certainly makes, the ids of the
         slot reads placed, the reads whose raise cannot be placed)``, #1775 / #1779.
 
@@ -7814,8 +7683,7 @@ class StaticBuilder:
         (``_raise_site``), with the operand of the comparison that holds it and
         whether evaluating that operand raises (arithmetic, a subscript of a
         skipped QuestionGroup or matrix, a Range end) or only an ordering on it does (a bare
-        ``None``): ``(operand index or None for a truth-tested leaf, evaluated,
-        choice)``, which ``_leaf_raise`` turns into the leaf's raise, so the
+        ``None``): a ``_PlacedRaise``, which ``_leaf_raise`` turns into the leaf's raise, so the
         two-sided lowering (``_Outcome``) is exact wherever the leaf sits. A
         chained comparison holding ``in`` / ``is`` is not placed (it evaluates
         its clauses the way ``_ast_to_z3_bool`` does not split), nor is a slot
@@ -7849,14 +7717,17 @@ class StaticBuilder:
                 continue
             leaf, operand, evaluated = site
             by_leaf.setdefault(id(leaf), (leaf, []))[1].append((key, node, operand, evaluated or whole_list, choice))
-        placed: dict[int, list[tuple[int | None, bool, BoolRef]]] = {}
+        placed: dict[int, list[_PlacedRaise]] = {}
         placed_slots: set[int] = set()
         allowed = (ast.Eq, ast.NotEq, *_ORDERING_OPS)
         for leaf_id, (leaf, entries) in by_leaf.items():
             if isinstance(leaf, ast.Compare) and len(leaf.ops) > 1 and not all(isinstance(op, allowed) for op in leaf.ops):
                 unplaced.extend((key, node) for key, node, *_ in entries)
                 continue
-            placed[leaf_id] = [(operand, evaluated, choice) for _, _, operand, evaluated, choice in entries]
+            placed[leaf_id] = [
+                (operand, evaluated, choice, (key or self._answer_read(node)[0]) == context)
+                for key, node, operand, evaluated, choice in entries
+            ]
             placed_slots |= {id(node) for key, node, *_ in entries if key is None}
         return placed, placed_slots, unplaced
 
@@ -7909,7 +7780,7 @@ class StaticBuilder:
         return leaf, operand, child is not node or operand is None
 
     def _leaf_raise(
-        self, leaf: ast.AST, reads: list[tuple[int | None, bool, BoolRef]], context: str
+        self, leaf: ast.AST, reads: list[_PlacedRaise], context: str
     ) -> BoolRef | None:
         """When ``leaf`` raises, Python's way (``_place_raises``); ``None``
         when a clause of its chain does not lower.
@@ -7921,11 +7792,11 @@ class StaticBuilder:
         (arithmetic, a skipped list's subscript), or a bare ``None`` meeting
         an ordering clause (``1 == None < 5`` stops at ``1 == None``)."""
         if not isinstance(leaf, ast.Compare):
-            return self._disjoin([choice for _, _, choice in reads])
+            return self._disjoin([choice for _, _, choice, _ in reads])
         operands = [leaf.left, *leaf.comparators]
         on_evaluation: list[list[BoolRef]] = [[] for _ in operands]
         on_ordering: list[list[BoolRef]] = [[] for _ in operands]
-        for operand, evaluated, choice in reads:
+        for operand, evaluated, choice, _ in reads:
             (on_evaluation if evaluated else on_ordering)[operand].append(choice)
         steps: list[BoolRef] = []
         reached: list[BoolRef] = []
@@ -8501,13 +8372,12 @@ class StaticBuilder:
         The runtime evaluates an item's own postcondition with its own outcome
         excluded from the unknowns (``FlowProcessor._unanswered``), so a blank
         answer reads Python's ``None``: each postcondition is lowered as an
-        acceptance (a raise waives, another item's blank waives its leaf) with
-        the item's own reads skipped for certain (``_own_none``). ``q.outcome
-        in [1, 2]`` refuses a blank, ``q.outcome > 1`` raises and admits it.
-        A QuestionGroup's or matrix's own answer reads raise on its ``None``
-        and waive (``_answer_list_reads``), so only a None test can refuse its
-        blank. A Range
-        or Textarea Question has no scalar the skip lowering can stand on, so
+        acceptance (another item's blank or skip waives its leaf) with the
+        item's own reads skipped for certain (``_own_none``), and a raise on one
+        of those refuses (#3005). ``q.outcome in [1, 2]`` and ``q.outcome > 1``
+        refuse a blank, and so does any read of a cell of a QuestionGroup or
+        matrix; ``q.outcome != 1`` and ``q.outcome is None or …`` admit it. A
+        Textarea Question has no scalar the skip lowering can stand on, so
         it admits a blank everywhere, and a postcondition that does not lower
         is no refusal: it is left out of the conjunction, while the ones that
         lower keep theirs (the runtime refuses a blank any one of them
@@ -8522,7 +8392,12 @@ class StaticBuilder:
             return self._blank_acceptances[item_id]
         self._blank_acceptances[item_id] = None
         parts: list[BoolRef] = []
-        if item_id in self.item_vars or self._is_question_group(item_id) or item_id in self.matrices:
+        if (
+            item_id in self.item_vars
+            or item_id in self.item_pairs
+            or self._is_question_group(item_id)
+            or item_id in self.matrices
+        ):
             outer = self._own_none
             self._own_none = item_id
             # Read as the item's own postconditions are (#2260, ``_lower_conditions``).
@@ -8549,6 +8424,28 @@ class StaticBuilder:
         accept = self._conjoin(parts)
         self._blank_acceptances[item_id] = accept
         return accept
+
+    def answered_whole(self, item_id: str) -> BoolRef:
+        """Where no cell of ``item_id``'s answer is empty, but for a cell its own
+        postconditions test against ``None``, which say what an empty one means.
+
+        INFEASIBLE is judged here (owner decisions on #1839 and #3002): an
+        impossible check stays impossible although an empty cell would pass it,
+        as ``None != 2`` lets a ranking with too few ranks through. Every other
+        formula keeps the empty cells, since the interview accepts them."""
+        tested: set[tuple[str | int, ...]] = set()
+        for condition in self.item_details[item_id]["postconditions"]:
+            tree = self.condition_tree(condition.get("predicate", ""))
+            for read in none_test_operands(tree) if tree is not None else ():
+                if (found := self._answer_read(read)) is not None and found[0] == item_id:
+                    index = [self._resolve_int_const(node, {}) for node in found[1]]
+                    if any(i is None or i < 0 for i in index):
+                        # Which cell it tests is not known here: none is assumed answered.
+                        return BoolVal(True, self.ctx)
+                    tested.add((item_id, *index))
+        return self._conjoin(
+            [Not(choice) for key, choice in self._slot_choices.items() if key[0] == item_id and key not in tested]
+        )
 
     def _emit_blank_admissibility(self) -> None:
         """``Implies(blank@{id}, acceptance)`` for every blank-candidate item
@@ -8795,8 +8692,8 @@ class StaticBuilder:
         """Whether an answer-list read is the item's own, in its own condition
         as the classifier judges it: on real answers only, so the read does not
         raise on a ``None`` list (owner decision on #1839, 2026-10-24). A blank
-        is waived at runtime with a ``critical`` warning that drops the survey
-        from datasets, so a check that refuses every real answer is INFEASIBLE
+        the check needs is refused at runtime (#3005), so it is no answer that
+        meets the check, and a check that refuses every real answer is INFEASIBLE
         for a QuestionGroup or MatrixQuestion as for a scalar Question
         (``_may_be_skipped``). Admitting a blank (``_blank_acceptance``) and a
         codeBlock ``if`` guard still read the Python ``None``; a None test on
@@ -9604,8 +9501,7 @@ class StaticBuilder:
             # A condition outside the verified grammar is recorded here too, so
             # a Textarea owner's (the build pass skips it) is never silent.
             for idx, predicate in enumerate(predicates):
-                tree = self._parsed(predicate, "eval") if predicate else None
-                construct = None if tree is None else self._outside_grammar(predicate, tree)
+                construct = self._outside_grammar(predicate) if predicate else None
                 if construct is not None and not self._reported_unsafe(predicate):
                     self._record_coverage_gap(item_id, kind, idx, [construct], outside_grammar=construct)
             for idx, failed, unverified in gaps:
@@ -9831,7 +9727,8 @@ class StaticBuilder:
         skipped item's None (#1775) is exact wherever it sits, and the kind
         applies once at the root: a precondition lowers to the condition being
         True (a blank leaf, like a raise, fails it); a postcondition to its
-        acceptance, not False (a blank leaf, like a raise, waives it), #1784.
+        acceptance, not False (a blank leaf, like a raise, waives it), #1784,
+        unless the raise is on the item's own missing answer (#3005).
 
         Every raise of a predicate that lowers sits on a condition leaf
         (``_place_raises``). One that cannot be placed occurs only in a
@@ -9888,7 +9785,7 @@ class StaticBuilder:
             # An unbound variable raises at any read, as evaluating it does (#2258).
             unbound_reads = self._unbound_reads(tree, context, parents, choices)
             placed, placed_slots, unplaced = self._place_raises(
-                raising, list_raising + unbound_reads, slot_raising, choices, parents
+                raising, list_raising + unbound_reads, slot_raising, choices, parents, context
             )
             self._predicate_slot_safe = self._predicate_slot_safe | placed_slots
             lowered = self._lower_kleene(tree, context, placed)
@@ -9898,7 +9795,7 @@ class StaticBuilder:
                 if blank:
                     raise _UnplacedRaise(context, kind)
                 return None
-            return lowered.true if kind == "precondition" else lowered.accepted
+            return lowered.true if kind == "precondition" else lowered.admitted
         finally:
             (
                 self._none_guarded,
@@ -9927,7 +9824,7 @@ class StaticBuilder:
         self,
         node: ast.AST,
         context: str,
-        placed: dict[int, list[tuple[int | None, bool, BoolRef]]],
+        placed: dict[int, list[_PlacedRaise]],
     ) -> _Outcome | None:
         """Lower ``node`` to its runtime outcome (``_Outcome``) with Kleene
         semantics for blank answers (#1784) and Python's for raises (#1779).
@@ -9959,11 +9856,21 @@ class StaticBuilder:
             leaf = self._ast_to_z3_bool(node, context)
         if leaf is None:
             return None
-        raises = None
+        raises = refuses = None
+        own_only = False
         if id(node) in placed:
             raises = self._leaf_raise(node, placed[id(node)], context)
             if raises is None:
                 return None
+            own = [read for read in placed[id(node)] if read[3]]
+            others = [read[2] for read in placed[id(node)] if not read[3]]
+            own_only = not others
+            if own_only:
+                refuses = raises
+            elif own:
+                # Another item's None in the leaf keeps the waiver: filling
+                # this answer in may not let the check run.
+                refuses = And(self._leaf_raise(node, own, context), Not(self._disjoin(others)))
         blanks = [self._blank_choice(item_id) for item_id in sorted(self._blank_operands(node, context))]
         if self._model_blank:
             # A variable the runtime marked unknown makes the leaf unknown as a
@@ -9975,10 +9882,12 @@ class StaticBuilder:
         any_blank = self._disjoin(blanks) if blanks else None
         fails = [f for f in (any_blank, raises) if f is not None]
         if not fails:
-            return _Outcome(leaf, leaf)
+            return _Outcome(leaf, leaf, settled=True)
         if raises is not None and any_blank is not None:
             raises = And(Not(any_blank), raises)
-        return _Outcome(And(*[Not(f) for f in fails], leaf), Or(*fails, leaf), raises)
+            refuses = None if refuses is None else And(Not(any_blank), refuses)
+        own_only = own_only and any_blank is None
+        return _Outcome(And(*[Not(f) for f in fails], leaf), Or(*fails, leaf), raises, refuses=refuses, settled=own_only)
 
     def _text_leaf(self, leaf: ast.AST) -> BoolRef | None:
         """The truth of a condition leaf that compares a Textarea's answer with
@@ -10067,11 +9976,12 @@ class StaticBuilder:
         outer_unverified, self._unverified_reads = self._unverified_reads, []
         self._compile_failed = False
         try:
-            tree = self._parsed(predicate, "eval")
+            # Without blanks this is a codeBlock's test, read as it was written.
+            tree = self.condition_tree(predicate) if blank else self._parsed(predicate, "eval")
             if tree is None:
                 # ``unsafe_code`` reports a predicate that does not parse.
                 return None
-            if blank and self._outside_grammar(predicate, tree) is not None:
+            if blank and self._outside_grammar(predicate) is not None:
                 # The build reported it (``_build_condition_constraint``). A
                 # compile without blanks is a codeBlock ``if`` test
                 # (``compile_conditions(code_guard=True)``): the codeBlock

@@ -264,6 +264,11 @@ FIXTURE_SUITE = [
 ]
 
 
+def _tree(predicate: str) -> ast.AST | None:
+    """``predicate`` as the lints are given it, folds unfolded; None when it does not parse."""
+    return StaticBuilder(QMLState({"title": "t", "blocks": [], "items": []})).condition_tree(predicate)
+
+
 def _processor(filename: str) -> ValidationProcessor:
     """Load a QML fixture and build a ValidationProcessor for it."""
     loader = QMLLoader(schema_path=None)
@@ -482,26 +487,29 @@ class TestNoneUnsafeReferenceLint:
         leaves the ordering comparison in the AST — so the lint has to read the
         None test as the author's acknowledgement rather than count operators.
         """
-        assert _none_unsafe_item_references(
-            "q_dx_age.outcome is None or q_age.outcome >= q_dx_age.outcome"
-        ) == {"q_age"}
+        assert _none_unsafe_item_references(_tree("q_dx_age.outcome is None or q_age.outcome >= q_dx_age.outcome")) == {"q_age"}
 
     def test_chained_comparison_reports_only_the_ordering_half(self):
         """``a == b < c`` raises on b and c, never on a."""
-        assert _none_unsafe_item_references("q_a.outcome == q_b.outcome < q_c.outcome") == {
+        assert _none_unsafe_item_references(_tree("q_a.outcome == q_b.outcome < q_c.outcome")) == {
             "q_b",
             "q_c",
         }
 
     def test_arithmetic_operands_count_as_unsafe(self):
         """``None + 1`` raises exactly as ``None > 1`` does."""
-        assert _none_unsafe_item_references("q_a.outcome + q_b.outcome > 3") == {"q_a", "q_b"}
+        assert _none_unsafe_item_references(_tree("q_a.outcome + q_b.outcome > 3")) == {"q_a", "q_b"}
+
+    def test_a_fold_is_read_as_the_rule_it_stands_for(self):
+        """``sum([a, b])`` adds, and ``any([...])`` compares, as the interview does."""
+        assert _none_unsafe_item_references(_tree("sum([q_a.outcome, q_b.outcome]) > 3")) == {"q_a", "q_b"}
+        assert _admitted_outcomes(_tree("any([q.outcome == i for i in range(2)])"), "q", [1, 2]) == {1}
 
     def test_an_unparseable_predicate_yields_nothing(self):
         """The syntax error is another lint's finding; guessing at a broken AST
         would stack noise on top of it. Matches ``_scan_predicate``'s stance in
         ``static_builder``."""
-        assert _none_unsafe_item_references("q_a.outcome >=") == set()
+        assert _none_unsafe_item_references(_tree("q_a.outcome >=")) == set()
 
     def test_the_guard_points_the_way_the_runtime_fails(self):
         """A precondition guard must EXCLUDE the unasked case; a postcondition
@@ -1750,18 +1758,18 @@ class TestDemoInstrumentAuthoringLints:
             for v in values
             if eval(predicate, {"__builtins__": {}}, {"q": SimpleNamespace(outcome=v)})
         }
-        assert _admitted_outcomes(predicate, "q", values) == expected
+        assert _admitted_outcomes(_tree(predicate), "q", values) == expected
 
     def test_a_reference_hidden_behind_a_short_circuit_is_still_relational(self):
         """Locality is structural: 'or (False and other.outcome == 1)' never
         evaluates the foreign read, but the rule still names another item."""
         predicate = "q.outcome == 1 or (False and other.outcome == 1)"
-        assert _admitted_outcomes(predicate, "q", [1, 2]) is None
+        assert _admitted_outcomes(_tree(predicate), "q", [1, 2]) is None
 
     def test_an_evaluation_error_is_silence_not_an_exception(self):
         """to_issues feeds the publish gate, which turns an exception into a
         blocking validation_error — an advisory lint must never refuse a publish."""
-        assert _admitted_outcomes('("%" % q.outcome) == "x"', "q", [1, 2]) is None
+        assert _admitted_outcomes(_tree('("%" % q.outcome) == "x"'), "q", [1, 2]) is None
 
     def test_none_of_the_three_flips_is_valid(self):
         """Each describes an instrument that runs, so each is a warning: an

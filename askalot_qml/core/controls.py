@@ -41,6 +41,7 @@ Radio/Dropdown/Switch enumeration, which does not skip bool keys.
 
 import math
 import re
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -207,6 +208,30 @@ def answer_shape(item: dict[str, Any]) -> tuple[int, ...] | None:
         if isinstance(rows, list) and isinstance(columns, list):
             return (len(rows), len(columns))
     return None
+
+
+def filled_in(item: dict[str, Any], answer: Any) -> Iterator[Any]:
+    """``answer``, as conditions read it, with every missing value replaced by
+    a value the item's control takes: one version per sample value (the codes of
+    a choice control, the ends of a numeric one, two texts for free text)."""
+    spec = item.get("input") or {}
+    low, high = spec.get("min", 0), spec.get("max", 1)
+    if spec.get("control") == "Range":
+        samples: list[Any] = [RangeValue(low, high)]
+    elif spec.get("control") == "Textarea":
+        samples = ["", "1"]
+    else:
+        samples = label_keys(spec) or [low, high]
+    shape = answer_shape(item) or ()
+
+    def fill(value: Any, sizes: tuple[int, ...], sample: Any) -> Any:
+        if sizes:
+            cells = [None] * sizes[0] if value is None else value
+            return [fill(cell, sizes[1:], sample) for cell in cells]
+        return sample if value is None else value
+
+    for sample in samples:
+        yield fill(answer, shape, sample)
 
 
 def label_keys(input_spec: dict[str, Any]) -> list[int]:

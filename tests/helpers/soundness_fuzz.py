@@ -62,6 +62,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import itertools
 import logging
 import random
 from dataclasses import dataclass, field
@@ -72,6 +73,12 @@ from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.python_runner import sandbox_names
 from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.models.qml_state import SOURCE_RESPONDENT, QMLState
+from askalot_qml.predicate_ast import (
+    declared_lengths,
+    none_test_operands,
+    outcome_ref_name,
+    parse_condition,
+)
 from askalot_qml.z3.grammar import outside_code_grammar, outside_grammar
 
 _NUMBERS = ["0", "1", "2"]
@@ -155,7 +162,8 @@ class Facts:
     rejected: set[str] = field(default_factory=set)
     runs: int = 0
     # How ``accepted`` came about: an item is in ``accepted_blank`` when a
-    # walk took a blank answer (``None``) of it, which waives a postcondition,
+    # walk took an answer of it that is blank, or has an empty cell, where its
+    # check does not ask for one (``leaves_blank``),
     # and in ``accepted_value`` when a walk took a value (which may still
     # have passed a check waived for another item's blank).
     accepted_blank: set[str] = field(default_factory=set)
@@ -986,6 +994,97 @@ def compound_case(seed: int) -> Case:
     return Case(seed, doc, answers)
 
 
+#: The fold lane's matrix: two rows of three cells coded 1 or 2, so a fixed sum
+#: may or may not be reachable and three different ranks in a row never are.
+_GRID = {"control": "Radio", "labels": {1: "one", 2: "two"}}
+
+
+def _grid_answers() -> list[list[list[int | None]]]:
+    """Every filled-in grid, and grids with one empty cell: the rest of one code,
+    or of codes that differ along a row, so three cells may all be different."""
+    grids: list[list[list[int | None]]] = [
+        [list(cells[:3]), list(cells[3:])] for cells in itertools.product((1, 2), repeat=6)
+    ]
+    for empty, codes in itertools.product(range(6), ((1, 1), (2, 2), (1, 2), (2, 1))):
+        filled = iter(codes * 3)
+        cells = [None if index == empty else next(filled) for index in range(6)]
+        grids.append([cells[:3], cells[3:]])
+    return grids
+
+
+def _fold_condition(draw: _Draw, scalars: list[str], *, checked: bool) -> str:
+    """A fold over the cells of ``m``: a fixed sum, a comparison of every or
+    some cell, a ranking of a row or a column, a symmetry with a filter; maybe
+    behind a check that no cell is empty (a postcondition's, ``checked``), and
+    maybe joined with a comparison of a scalar of ``scalars``."""
+    compare = draw.pick(["==", "!=", "<", "<=", ">", ">="])
+    code = draw.pick(["1", "2"])
+    row = draw.pick(["0", "1"])
+    drawn = draw.pick(
+        [
+            f"all([sum([m.outcome[j][k] for k in range(3)]) == {draw.pick(['4', '5', '7'])} for j in range(2)])",
+            f"sum([m.outcome[j][k] for j in range(2) for k in range(3)]) {compare} {draw.pick(['6', '9', '12'])}",
+            f"all([m.outcome[{row}][k] {compare} {code} for k in range(len(m.columns))])",
+            f"any([m.outcome[j][k] {compare} {code} for j in range(len(m.rows)) for k in range(3) if k != j])",
+            f"len(set([m.outcome[{row}][k] for k in range(3)])) == 3",
+            "all([len(set([m.outcome[j][k] for j in range(2)])) == 2 for k in range(3)])",
+            "all([m.outcome[j][k] == m.outcome[k][j] for j in range(2) for k in range(j + 1, 2)])",
+            f"not all([m.outcome[{row}][0], m.outcome[{row}][1] - 1])",
+            f"sum((m.outcome[0][0], m.outcome[1][2], 1)) {compare} 4",
+        ]
+    )
+    if checked and draw.rng.random() < 0.6:
+        drawn = f"all([m.outcome[j][k] is not None for j in range(2) for k in range(3)]) and {drawn}"
+    if scalars and draw.rng.random() < 0.3:
+        scalar = f"{draw.pick(scalars)}.outcome {draw.pick(['==', '!='])} {draw.pick(_NUMBERS)}"
+        drawn = draw.pick([f"{drawn} and {scalar}", f"{scalar} or {drawn}", f"not ({drawn}) and {scalar}"])
+    return drawn
+
+
+def fold_case(seed: int) -> Case:
+    """The fold questionnaire of ``seed`` (#3004): a 2 x 3 matrix ``m``, maybe
+    checked by a fold over its own cells (``_fold_condition``), then one or two
+    Radio / Editbox items, each maybe gated and maybe checked by a fold over
+    the matrix and an answer before it. It has no code."""
+    rng = random.Random(f"fold:{seed}")
+    scalars = ["a", "b"][: rng.randint(1, 2)]
+    kinds = {item: rng.choice(["radio", "radio", "editbox"]) for item in scalars}
+    draw = _Draw(rng, {"m": "radio", **kinds})
+    matrix: dict[str, Any] = {
+        "id": "m",
+        "blockId": "b1",
+        "kind": "MatrixQuestion",
+        "title": "m",
+        "rows": ["r1", "r2"],
+        "columns": ["c1", "c2", "c3"],
+        "input": copy.deepcopy(_GRID),
+    }
+    if rng.random() < 0.5:
+        matrix["postcondition"] = [{"predicate": _fold_condition(draw, [], checked=True), "hint": "h"}]
+    doc: dict[str, Any] = {
+        "title": f"fold fuzz {seed}",
+        "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
+        "items": [matrix],
+    }
+    answers: dict[str, list[Any]] = {"m": _grid_answers()}
+    for i, item in enumerate(scalars):
+        control, domain = _CONTROLS[kinds[item]]
+        entry: dict[str, Any] = {
+            "id": item,
+            "blockId": "b1",
+            "kind": "Question",
+            "title": item,
+            "input": copy.deepcopy(control),
+        }
+        if rng.random() < 0.8:
+            entry["precondition"] = [{"predicate": _fold_condition(draw, scalars[:i], checked=False)}]
+        if rng.random() < 0.3:
+            entry["postcondition"] = [{"predicate": _fold_condition(draw, scalars[: i + 1], checked=False), "hint": "h"}]
+        doc["items"].append(entry)
+        answers[item] = list(domain)
+    return Case(seed, doc, answers)
+
+
 def block_case(seed: int) -> Case:
     """The block questionnaire of ``seed``: two or three Group blocks of one
     or two Radio / Editbox items each. Every block after the first is maybe
@@ -1057,8 +1156,8 @@ _CONTROL_ITEMS: dict[str, tuple[dict[str, Any], list[Any]]] = {
 }
 #: Folds over answers: calls, so outside the condition grammar.
 _FOLDS = [
-    "any([{a} == 1, {b} == 2])",
-    "all([{a} >= 1, {b} >= 1])",
+    "min([{a}, {b}]) == 1",
+    "max([{a}, {b}]) >= 1",
     "len([{a}, {b}]) == 2",
     "any(x == 1 for x in [{a}, {b}])",
 ]
@@ -1069,8 +1168,8 @@ def controls_case(seed: int) -> Case:
     ``d``, a Switch ``s``, a Slider ``l`` and an external Radio ``e`` in a
     drawn order, each later one maybe gated and maybe checked by a condition
     of the main lane's grammar over the answers before it, and maybe a last
-    Radio ``z`` gated by a fold (``any`` / ``all`` / ``len``), which is
-    outside the grammar. codeInit binds both variables; there is no
+    Radio ``z`` gated by a fold no rewrite unfolds (``min`` / ``max`` /
+    ``len`` / a generator), which is outside the grammar. codeInit binds both variables; there is no
     codeBlock. ``Case.drawn`` holds ``external`` when ``e`` is among the items."""
     rng = random.Random(f"controls:{seed}")
     ids = rng.sample(sorted(_CONTROL_ITEMS), rng.randint(3, 4))
@@ -1643,13 +1742,43 @@ def explore(c: Case, max_runs: int = 400, prefill: dict[str, Any] | None = None)
             )
             if result.get("success"):
                 facts.accepted.add(item_id)
-                (facts.accepted_blank if answer is None else facts.accepted_value).add(item_id)
+                (facts.accepted_blank if leaves_blank(c.doc, item_id, answer) else facts.accepted_value).add(item_id)
                 walk(branch, [*presented, place])
             else:
                 facts.rejected.add(item_id)
 
     walk(state, [])
     return facts
+
+
+def leaves_blank(doc: dict[str, Any], item_id: str, answer: Any) -> bool:
+    """Whether ``answer`` is blank, or has an empty cell, where no check the
+    item answers to tests it against ``None``: such an answer may pass a check
+    no filled-in one meets, and the check is INFEASIBLE all the same."""
+    entry = next(item for item in doc["items"] if item["id"] == item_id)
+    if isinstance(answer, list) and entry.get("questions"):
+        answer = [*answer, *[None] * (len(entry["questions"]) - len(answer))]
+    empty = {()} if answer is None else {
+        path
+        for i, cell in enumerate(answer if isinstance(answer, list) else [])
+        for path in ([(i,)] if cell is None else [(i, j) for j, c in enumerate(cell) if c is None] if isinstance(cell, list) else [])
+    }
+    if not empty:
+        return False
+    block = next((b for b in doc.get("blocks") or [] if b["id"] == entry.get("blockId")), {})
+    tested = set()
+    for condition in [*(block.get("postcondition") or []), *(entry.get("postcondition") or [])]:
+        lengths = declared_lengths(doc["items"])
+        for read in none_test_operands(parse_condition(condition["predicate"], lengths).tree):
+            path = []
+            while isinstance(read, ast.Subscript):
+                path.append(read.slice.value if isinstance(read.slice, ast.Constant) else None)
+                read = read.value
+            if outcome_ref_name(read) == item_id:
+                if None in path:
+                    return False  # Which cell it tests is not known: any may be meant.
+                tested.add(tuple(reversed(path)))
+    return not empty <= tested
 
 
 #: Level 4 (accumulated dead code) is quadratic in items: the oracle asks for
@@ -1679,7 +1808,8 @@ def violations(
             found.append(f"{item}: reached, but the validator says it never is ({pre})")
         # An item answers to its block's check as to its own.
         checked = entry.get("postcondition") or entry.get("blockId") in block_checks
-        if checked and item in facts.accepted and (
+        # Judged on whole answers (owner decisions on #1839 and #3002).
+        if checked and item in facts.accepted_value and (
             post == "INFEASIBLE" or types & {"infeasible_postcondition", "globally_false_postcondition"}
         ):
             found.append(f"{item}: an answer meets its postcondition, but the validator says none does ({post})")
@@ -1749,13 +1879,17 @@ def precision(lane: Any, seeds: Any, max_runs: int = 400, processor_of: Any = No
     return tight, total
 
 
+#: The folds the census names.
+_CENSUS_CALLS = ("any", "all", "sum", "len", "min", "max")
+
+
 def census(doc: dict[str, Any]) -> set[str]:
     """What the finished questionnaire ``doc`` holds, by name: its controls
     (``control:Radio``), item kinds other than Question, block shapes
     (``second_block``, ``block_condition``, ``roster``, ``capped_group``),
     ``external``, ``codeInit`` / ``codeBlock``, and the constructs of its
     conditions and code (``is None``, ``is not None``, ``%``, ``//``, ``&``,
-    ``subscript``, ``range_end``, ``any`` / ``all`` / ``len``). Read off the document after
+    ``subscript``, ``range_end``, a called fold: ``any``, ``all``, ``min``, …). Read off the document after
     ``_keep_to_the_walk``, so it names what the validator sees, not what a
     draw tried."""
     drawn: set[str] = set()
@@ -1803,7 +1937,7 @@ def census(doc: dict[str, Any]) -> set[str]:
                 drawn.add("subscript")
             elif isinstance(node, ast.Attribute) and node.attr in ("low", "high"):
                 drawn.add("range_end")
-            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("any", "all", "len"):
+            elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _CENSUS_CALLS:
                 drawn.add(node.func.id)
     return drawn
 

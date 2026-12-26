@@ -66,6 +66,7 @@ from tests.helpers.soundness_fuzz import (
     code_value_case,
     compound_case,
     controls_case,
+    fold_case,
     outside_case,
     roster_case,
 )
@@ -75,7 +76,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.z3]
 _FIXTURES = Path(__file__).resolve().parent.parent / "fixtures"
 
 #: The fuzz lanes, each drawn over the CI seeds.
-_LANES = (case, outside_case, code_value_case, checkbox_case, compound_case, block_case, controls_case, roster_case, blank_case)
+_LANES = (case, outside_case, code_value_case, checkbox_case, compound_case, fold_case, block_case, controls_case, roster_case, blank_case)
 _SEEDS = range(200)
 
 #: Why the census may hold an edge the builder does not.

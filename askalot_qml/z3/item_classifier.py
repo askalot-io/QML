@@ -82,8 +82,11 @@ class ItemClassifier:
                 Q_form, Q_exact = self.builder.compile_conditions_exactly(
                     item_id, details["postconditions"], kind="postcondition"
                 )
+                # Read after Q is compiled, which mints the empty-cell choices.
+                answered_whole = self.builder.answered_whole(item_id) if has_postconditions else None
                 # Q_form is the postconditions' ACCEPTANCE: a leaf reading a
-                # blank answer, or a raise, waives them. TAUTOLOGICAL and
+                # blank answer, or a raise, waives them, but for a raise on the
+                # item's own missing answer, which refuses (#3005). TAUTOLOGICAL and
                 # globally-true need them to hold, so they read the TRUTH
                 # formula instead (#1784): a check true only by waiver is not
                 # one every answer satisfies. Its exactness is Q_exact, and
@@ -150,7 +153,7 @@ class ItemClassifier:
             # Postcondition invariants (relative to P)
             # Only items with postconditions can have TAUTOLOGICAL/INFEASIBLE/CONSTRAINING classifications
             # TAUTOLOGICAL: UNSAT(base ∧ P ∧ ¬T(Q))  i.e., B ∧ P ⊨ Q holds, not merely accepted
-            # INFEASIBLE:   UNSAT(base ∧ P ∧ Q)
+            # INFEASIBLE:   UNSAT(base ∧ P ∧ Q ∧ W), W: no cell of the answer left empty (``answered_whole``)
             # CONSTRAINING: otherwise (both SAT for P∧Q and P∧¬Q)
             # ------------------------------
             vacuous = pre_status == "NEVER"
@@ -183,7 +186,7 @@ class ItemClassifier:
                         full_solver.pop()
 
                     full_solver.push()
-                    full_solver.add(P_form, Q_form)
+                    full_solver.add(P_form, Q_form, answered_whole)
                     infeasible_under_P = check(full_solver, "postcondition") == unsat
                     full_solver.pop()
 
@@ -199,14 +202,14 @@ class ItemClassifier:
 
             # ------------------------------
             # Global Q flags (only meaningful for items with postconditions)
-            # q_globally_false: UNSAT(full_base ∧ Q)
+            # q_globally_false: UNSAT(full_base ∧ Q ∧ W)
             # q_globally_true:  UNSAT(full_base ∧ ¬T(Q)), the truth formula as for TAUTOLOGICAL
             # Use full_base to include behavioral constraints from codeBlocks
             # ------------------------------
             if has_postconditions:
                 with profile_block("z3_global_flags_check", {"item_id": item_id}):
                     full_solver.push()
-                    full_solver.add(Q_form)
+                    full_solver.add(Q_form, answered_whole)
                     q_globally_false = check(full_solver, "postcondition") == unsat
                     full_solver.pop()
 

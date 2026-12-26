@@ -4073,7 +4073,9 @@ class TestQuestionGroupAnswers(unittest.TestCase):
         self.assertEqual(_status(builder), "CONDITIONAL")
         self.assertTrue(_exact(builder, "qg.outcome[0] > 0 and q_a.outcome == 1"))
 
-    def test_a_postcondition_a_none_slot_waives_is_not_infeasible(self):
+    def test_a_postcondition_only_a_none_slot_would_escape_is_infeasible(self):
+        """The interview refuses an empty answer the check orders (#3005), and
+        the verdict is judged on whole answers (#3002)."""
         builder = _group_gated(
             "qg.outcome[0] > 400",
             group_input={"control": "Editbox", "min": 0, "max": 366},
@@ -4081,7 +4083,7 @@ class TestQuestionGroupAnswers(unittest.TestCase):
             owner="qg",
         )
 
-        self.assertNotEqual(_invariant(builder, "qg"), "INFEASIBLE")
+        self.assertEqual(_invariant(builder, "qg"), "INFEASIBLE")
         self.assertTrue(_exact(builder, "qg.outcome[0] > 400", owner="qg", kind="postcondition"))
 
     def test_an_unanswered_slot_alone_waives_a_guarded_postcondition(self):
@@ -4412,9 +4414,8 @@ class TestGatedMatrixSkip(unittest.TestCase):
 class TestOwnPostconditionJudgedOnAnswers(unittest.TestCase):
     """#1839 (owner decision 2026-10-24): an item's own postcondition that no
     real answer satisfies is INFEASIBLE for a Question, a QuestionGroup and a
-    MatrixQuestion alike. A blank still reaches the runtime's waiver (its own
-    read raises on ``None``), so the blank stays admissible; the verdict just
-    does not count it as an answer."""
+    MatrixQuestion alike. So is one only an empty cell would pass (#3002,
+    2026-12-25), and a blank the check cannot be evaluated on is refused (#3005)."""
 
     def test_an_unsatisfiable_own_postcondition_is_infeasible_for_every_kind(self):
         question = StaticBuilder(
@@ -4444,8 +4445,64 @@ class TestOwnPostconditionJudgedOnAnswers(unittest.TestCase):
         ):
             with self.subTest(kind=name):
                 self.assertEqual(_invariant(builder, item_id), "INFEASIBLE")
-        # The blank is still waived at runtime, so it stays admissible.
-        self.assertTrue(_sat(group.get_reachability_base(), group.blank_choice("qg")))
+        # The interview refuses the blank, so no later condition can read one.
+        self.assertFalse(_sat(group.get_reachability_base(), group.blank_choice("qg")))
+
+    def test_an_empty_cell_does_not_rescue_an_impossible_check(self):
+        """``None != 1`` holds, so three different ranks out of two pass with one
+        cell empty, and a sum over an empty cell is refused at runtime."""
+        ranking = " and ".join(["m.outcome[0][0] != m.outcome[0][1]", *(f"m.outcome[0][{k}] != {n}" for k in (0, 1) for n in (1, 2))])
+        for predicate in ("m.outcome[0][0] + m.outcome[0][1] == 100", "m.outcome[0][0] > 50", ranking):
+            with self.subTest(predicate=predicate):
+                builder = _matrix_gated(predicate, kind="postcondition", owner="m", cols=2)
+                self.assertEqual(_invariant(builder, "m"), "INFEASIBLE")
+                self.assertTrue(ItemClassifier(builder).classify_item("m")["postcondition"]["global"]["q_globally_false"])
+        for predicate in ("m.outcome[0][0] is None or m.outcome[0][0] > 50", "m.outcome is None or m.outcome[0][0] > 50"):
+            with self.subTest(predicate=predicate):
+                builder = _matrix_gated(predicate, kind="postcondition", owner="m")
+                self.assertEqual(_invariant(builder, "m"), "CONSTRAINING")
+
+    def test_a_cell_tested_by_an_index_not_known_here_is_not_assumed_answered(self):
+        """``[1, None]`` meets both checks; the first names its cell from the end."""
+        checks = ["qg.outcome[-1] is None", "qg.outcome[1] != 1 and qg.outcome[1] != 2"]
+        group = {
+            "id": "qg",
+            "kind": "QuestionGroup",
+            "questions": ["a", "b"],
+            "input": {"control": "Radio", "labels": {1: "one", 2: "two"}},
+            "postcondition": [{"predicate": check} for check in checks],
+        }
+
+        self.assertEqual(_invariant(StaticBuilder(create_questionnaire([group])), "qg"), "CONSTRAINING")
+
+    def test_a_chain_stopped_by_another_items_empty_cell_admits_the_blank(self):
+        """``None < 9`` raises before ``x`` is read, so the check is waived and
+        ``x`` may be blank; with a number before it, or its own part read
+        first, ``x`` may not."""
+        items = {
+            # Never blank as a whole, which would waive the check by itself.
+            "group": {
+                "id": "g",
+                "kind": "QuestionGroup",
+                "questions": ["a", "b"],
+                "input": _RADIO_1_3,
+                "postcondition": [{"predicate": "g.outcome is not None"}],
+            },
+            "literal": {"id": "g", "input": _RADIO_1_3},
+        }
+        for name, check, status in (
+            ("group", "g.outcome[0] < 9 < x.outcome", "CONDITIONAL"),
+            ("literal", "1 < 9 < x.outcome", "ALWAYS"),
+            ("literal", "x.outcome > 9 and g.outcome != 99", "ALWAYS"),
+        ):
+            with self.subTest(check=check):
+                x = {
+                    "id": "x",
+                    "input": {"control": "Editbox", "min": 0, "max": 20},
+                    "postcondition": [{"predicate": check}],
+                }
+                gated = {"id": "y", "input": _RADIO_1_3, "precondition": [{"predicate": "x.outcome != 99"}]}
+                self.assertEqual(_status(StaticBuilder(create_questionnaire([items[name], x, gated])), "y"), status)
 
     def test_a_satisfiable_own_postcondition_stays_constraining(self):
         """Precision: a check some answer passes keeps its verdict, and one
@@ -4881,11 +4938,16 @@ class TestBlankAnswer(unittest.TestCase):
         self.assertEqual(_status(builder, "r"), "ALWAYS")
         self.assertFalse(_sat(builder.get_reachability_base(), builder.blank_choice("q")))
 
-    def test_a_postcondition_that_raises_on_none_admits_a_blank(self):
-        """A raise waives the item's own postcondition, so it admits a blank."""
-        builder = _blank_gated("q.outcome != 9", q_post="q.outcome > 1")
-
-        self.assertEqual(_status(builder, "r"), "CONDITIONAL")
+    def test_a_postcondition_that_raises_on_none_refuses_a_blank(self):
+        """The interview refuses a blank its check cannot be evaluated on
+        (#3005); one the check accepts, by a None test or ``!=``, may be left."""
+        for q_post, status in (
+            ("q.outcome > 1", "ALWAYS"),
+            ("q.outcome is None or q.outcome > 1", "CONDITIONAL"),
+            ("q.outcome != 7", "CONDITIONAL"),
+        ):
+            with self.subTest(q_post=q_post):
+                self.assertEqual(_status(_blank_gated("q.outcome != 9", q_post=q_post), "r"), status)
 
     def test_a_gate_on_constants_and_variables_keeps_its_verdict(self):
         """AE9: a gate that reads no item has no blank to model."""

@@ -1,12 +1,12 @@
 # Matrix Constraint Pattern 3 — Ranking (Distinct-Value) Constraint
-# Reference: askalot_ai/agents/designer/.claude/skills/qml-syntax/matrix-constraint-patterns.md
+# Reference: askalot_ai/askalot_ai/plugin/skills/qml-syntax/matrix-constraint-patterns.md
 #
 # A 3x4 ranking matrix where each row must be a permutation of [1..4]:
 # every rank used exactly once per row (no ties).
-# Runtime-enforced via postcondition using set() + len() + list comprehension.
-# A cell may be unanswered, and an empty cell is a None member of the set, so
-# static Z3 validation skips this check and says so (skipped_condition, #2449);
-# test_matrix_static_gap.py holds that and the verified pairwise rewrite.
+# The interview and the validator both unfold each len(set([...])) == 4 into a
+# "!=" between every two cells of the row (#3004), where an empty cell counts as
+# a value, as it does in the set. test_matrix_static_gap.py holds that it is
+# proven, test_matrix_constraints.py that it is enforced.
 
 qmlVersion: "2.0"
 

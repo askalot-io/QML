@@ -2,9 +2,10 @@
 """Integration tests proving static Z3 validation classifies matrix postconditions.
 
 Tests which matrix reads the static validator verifies:
-- the fold patterns (symmetry, fixed sum, ranking as a set) call a function,
-  outside the verified condition grammar: each is a gap naming the call
+- the documented patterns (symmetry, fixed sum, ranking), as a fold and cell by
+  cell: none is left out, and the impossible form of each is INFEASIBLE
 - a postcondition comparing each cell on its own finds a contradiction
+- a fold the validator does not unfold (``min``) is a gap, with a warning
 - Range matrix ends, whole-answer and row reads, code-written cells
 
 These integration tests run real fixtures through the builder and the
@@ -15,8 +16,8 @@ covered by ``test_matrix_constraints.py``.
 A Range matrix cell is a ``[low, high]`` pair (#1474,
 ``fixtures/range_matrix.qml``): each cell holds two bounded variables,
 ``m.outcome[j][k].low|high`` with literal indices is proven over them (#1755),
-and a fold over Range cells, a bare cell compared as a number or a positional
-end (``m.outcome[j][k][0]``) is a coverage gap naming the matrix.
+so is a ``sum()`` of named ends, and a bare cell compared as a number or a
+positional end (``m.outcome[j][k][0]``) is a coverage gap naming the matrix.
 
 Static-builder language support relied on:
 - ``ast.Subscript`` two-level reads (``X.outcome[j][k]``)
@@ -32,7 +33,7 @@ skip and is unknown on its blank (#2256), so a gate reading it is
 CONDITIONAL, as every walk of the runtime agrees.
 
 Reference:
-- ``shared/modules/askalot_ai/askalot_ai/agents/designer/.claude/skills/qml-syntax/matrix-constraint-patterns.md``
+- ``shared/modules/askalot_ai/askalot_ai/plugin/skills/qml-syntax/matrix-constraint-patterns.md``
 - ``shared/modules/askalot_qml/askalot_qml/z3/static_builder.py``
 - ``docs/plans/2026-05-05-002-feat-z3-listcomp-matrix-plan.md``
 """
@@ -40,6 +41,8 @@ Reference:
 from pathlib import Path
 
 import pytest
+import yaml
+from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.models.qml_state import QMLState
@@ -54,15 +57,98 @@ def create_engine(filename: str) -> QMLEngine:
     return QMLEngine(QMLState(data))
 
 
+def _grid(predicate: str, *, rows: int, columns: int, high: int = 20, low: int = 0) -> str:
+    """A questionnaire of one Editbox matrix ``m`` checked by ``predicate``."""
+    return yaml.safe_dump(
+        {
+            "qmlVersion": "2.0",
+            "questionnaire": {
+                "title": "Grid",
+                "blocks": [
+                    {
+                        "id": "b1",
+                        "kind": "Group",
+                        "title": "B",
+                        "items": [
+                            {
+                                "id": "m",
+                                "kind": "MatrixQuestion",
+                                "title": "M",
+                                "rows": [f"r{i}" for i in range(rows)],
+                                "columns": [f"c{i}" for i in range(columns)],
+                                "input": {"control": "Editbox", "min": low, "max": high},
+                                "postcondition": [{"predicate": predicate, "hint": "h"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        }
+    )
+
+
+def _types(content: str) -> set[str]:
+    return {issue["type"] for issue in evaluate_publish_gate_content(content).issues}
+
+
+#: No cell is left empty: an empty one would waive an impossible check (#3002).
+_FILLED = "all([m.outcome[j][k] is not None for j in range({rows}) for k in range({columns})]) and "
+
+#: Each documented pattern as a fold and cell by cell: the grid, the rule some
+#: answer meets, and the same shape no complete answer meets.
+_PATTERNS = {
+    "fixed_sum_fold": (
+        {"rows": 2, "columns": 4},
+        "all([sum([m.outcome[j][k] for k in range(4)]) == 80 for j in range(2)])",
+        "all([sum([m.outcome[j][k] for k in range(4)]) == 100 for j in range(2)])",
+    ),
+    "fixed_sum_cells": (
+        {"rows": 1, "columns": 4},
+        "m.outcome[0][0] + m.outcome[0][1] + m.outcome[0][2] + m.outcome[0][3] == 80",
+        "m.outcome[0][0] + m.outcome[0][1] + m.outcome[0][2] + m.outcome[0][3] == 100",
+    ),
+    "ranking_fold": (
+        {"rows": 2, "columns": 3, "low": 1, "high": 3},
+        "all([len(set([m.outcome[j][k] for k in range(len(m.columns))])) == 3 for j in range(len(m.rows))])",
+        "all([len(set([m.outcome[j][k] for k in range(3)])) == 3 for j in range(2)]) and m.outcome[0][0] > 3",
+    ),
+    "ranking_cells": (
+        {"rows": 1, "columns": 3, "low": 1, "high": 3},
+        "m.outcome[0][0] != m.outcome[0][1] and m.outcome[0][0] != m.outcome[0][2]"
+        " and m.outcome[0][1] != m.outcome[0][2]",
+        "m.outcome[0][0] != m.outcome[0][1] and m.outcome[0][0] != m.outcome[0][2]"
+        " and m.outcome[0][1] != m.outcome[0][2] and m.outcome[0][0] + m.outcome[0][1] + m.outcome[0][2] == 7",
+    ),
+    "symmetry_fold": (
+        {"rows": 3, "columns": 3},
+        "all([m.outcome[j][k] == m.outcome[k][j] for j in range(3) for k in range(3) if k > j])",
+        "all([m.outcome[j][k] == m.outcome[k][j] for j in range(3) for k in range(j + 1, 3)])"
+        " and m.outcome[0][2] > m.outcome[2][0]",
+    ),
+    "symmetry_cells": (
+        {"rows": 2, "columns": 2},
+        "m.outcome[0][1] == m.outcome[1][0]",
+        "m.outcome[0][1] == m.outcome[1][0] and m.outcome[0][1] > m.outcome[1][0]",
+    ),
+}
+
+
 @pytest.mark.integration
 @pytest.mark.z3
-class TestMatrixFoldPatternsAreSkipped:
-    """The matrix fold patterns (symmetry and fixed sum over a comprehension,
-    ranking as ``len(set([...cells...])) == k``) call a function, which is
-    outside the verified condition grammar: each is left out whole and
-    reported, never silently dropped. A skipped postcondition falls back to
-    ``CONSTRAINING`` too, so the classification alone cannot tell lowered
-    from skipped: the gap does (#2449)."""
+class TestMatrixPatternsAreVerified:
+    """The documented matrix patterns are proven, written cell by cell and as a
+    fold (#3003, #3004): neither form is left out of the model, and a rule no
+    complete answer meets is INFEASIBLE."""
+
+    @pytest.mark.parametrize("name", sorted(_PATTERNS))
+    def test_the_pattern_is_verified_and_its_impossible_form_is_found(self, name):
+        shape, possible, impossible = _PATTERNS[name]
+        filled = _FILLED.format(**shape)
+
+        assert not _types(_grid(possible, **shape)) & {"skipped_condition", "infeasible_postcondition"}
+        assert not _types(_grid(filled + possible, **shape)) & {"skipped_condition", "infeasible_postcondition"}
+        found = _types(_grid(filled + impossible, **shape))
+        assert "infeasible_postcondition" in found and "skipped_condition" not in found, found
 
     @pytest.mark.parametrize(
         ("filename", "item_id"),
@@ -72,14 +158,17 @@ class TestMatrixFoldPatternsAreSkipped:
             ("matrix_ranking.qml", "product_attribute_ranks"),
         ],
     )
-    def test_a_fold_pattern_is_a_gap_naming_its_call(self, filename, item_id):
+    def test_a_fold_fixture_leaves_no_gap(self, filename, item_id):
         engine = create_engine(filename)
         classifications = ItemClassifier(engine.static_builder).classify_all_items()
 
-        gaps = engine.static_builder.coverage_gaps.get(item_id, [])
-        assert [g["kind"] for g in gaps] == ["postcondition"], gaps
-        assert gaps[0]["outside_grammar"].startswith("a call ("), gaps
+        assert not engine.static_builder.coverage_gaps.get(item_id)
         assert classifications[item_id]["postcondition"]["invariant"] == "CONSTRAINING"
+
+    def test_the_rule_of_a_published_example_validates(self):
+        """The rule a public article shows, folded over two lines."""
+        predicate = "all([sum([m.outcome[j][k] for k in range(4)]) == 100\nfor j in range(3)])\n"
+        assert "skipped_condition" not in _types(_grid(predicate, rows=3, columns=4, high=100))
 
 
 @pytest.mark.integration
@@ -156,8 +245,8 @@ class TestLoudWarningOnSilentDrop:
 class TestRangeMatrixEnds:
     """A Range matrix cell is a ``[low, high]`` pair (#1474) with named ends
     (#1755): two variables per cell, ``m.outcome[j][k].low|high`` proven over
-    them, and every other read of a Range cell (a positional end included) a
-    coverage gap rather than a dropped condition."""
+    them, a fold's too, and every other read of a Range cell (a positional end
+    included) a coverage gap rather than a dropped condition."""
 
     def _classify(self):
         engine = create_engine("range_matrix.qml")
@@ -184,16 +273,19 @@ class TestRangeMatrixEnds:
         assert "q_inverted" not in builder.coverage_gaps
         assert "q_low_high" not in builder.coverage_gaps
 
-    def test_a_fold_a_bare_cell_and_a_positional_end_are_coverage_gaps(self):
+    def test_a_sum_of_ends_is_proven(self):
+        builder, classifications = self._classify()
+
+        assert "q_fold" not in builder.coverage_gaps
+        assert classifications["q_fold"]["precondition"]["status"] == "CONDITIONAL"
+
+    def test_a_bare_cell_and_a_positional_end_are_coverage_gaps(self):
         builder, classifications = self._classify()
 
         for item_id in ("q_bare", "q_positional"):
             gaps = builder.coverage_gaps.get(item_id, [])
             assert [g["range_items"] for g in gaps] == [["m"]], (item_id, gaps)
             assert classifications[item_id]["precondition"]["status"] != "NEVER"
-        # A fold calls a function, outside the verified condition grammar.
-        assert [g.get("outside_grammar", "")[:7] for g in builder.coverage_gaps["q_fold"]] == ["a call "]
-        assert classifications["q_fold"]["precondition"]["status"] != "NEVER"
 
 
 def _engine_with_readers(predicates: dict[str, str]) -> QMLEngine:

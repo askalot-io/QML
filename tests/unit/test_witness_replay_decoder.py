@@ -161,7 +161,7 @@ def test_a_gate_resting_on_a_skip_no_gate_states_is_left_out():
     reads_a = {"id": "k", "blockId": "b9", "precondition": [{"predicate": "a.outcome == 2"}]}
     behind_an_inexact_gate = _doc(
         {"id": "a"},
-        {"id": "y", "precondition": [{"predicate": "sum([a.outcome]) == 3"}]},
+        {"id": "y", "precondition": [{"predicate": "max([a.outcome]) == 3"}]},
         reads_y,
         reads_a,
         blocks=(_FIRST, _LAST),
