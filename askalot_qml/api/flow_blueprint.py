@@ -56,6 +56,7 @@ from askalot_common.campaign_admission import (
 from askalot_common.i18n import (
     UnsupportedQuestionnaireLanguage,
     gettext,
+    in_locale,
     respondent_locale,
 )
 from askalot_common.i18n.language_names import questionnaire_native_name
@@ -698,7 +699,7 @@ def create_flow_blueprint(
                     {"error": "translation_changed", **_language_picker(survey, fresh)}
                 ), 409
             if step.outcome is FlowOutcome.REJECTED:
-                return jsonify({"message": step.message}), 400
+                return jsonify({"message": in_locale(step.message, _locale())}), 400
 
             # If there was code output, return it for display in the modal
             if step.output:

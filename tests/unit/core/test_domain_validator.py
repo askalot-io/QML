@@ -241,9 +241,9 @@ class TestAnswerRefusal:
     def test_a_group_answer_has_at_most_one_cell_per_question(self):
         item = _group("Radio", labels={1: "A", 2: "B"})
         assert answer_refusal(item, [1, 2]) is None  # the third is unanswered
-        assert "3" in answer_refusal(item, [1, 2, 1, 2])
+        assert answer_refusal(item, [1, 2, 1, 2]) == "The answer must list at most one value per question (3)."
         assert answer_refusal(item, 1) is not None
-        assert "question 2" in answer_refusal(item, [1, 9, 1])
+        assert answer_refusal(item, [1, 9, 1]).endswith("uestion 2): The answer is not one of the allowed values.")
 
     def test_a_matrix_answer_is_rows_by_columns(self):
         item = _matrix("Slider", rows=2, columns=3, min=0, max=5)
@@ -253,13 +253,39 @@ class TestAnswerRefusal:
         range_matrix = _matrix("Range", min=0, max=4)
         assert answer_refusal(range_matrix, [[[0, 1], None], [[2, 5], [0, 0]]]) is not None
 
+    def test_a_cell_is_named_by_its_labels_in_every_language(self):
+        """#3023: the respondent sees labels, not numbers; a caller that sees no screen keeps the position."""
+        grid = {**_matrix("Editbox", min=0, max=24), "rows": ["Weekday", "Weekend"], "columns": ["Work", "Sleep"]}
+        refusal = answer_refusal(grid, [[1, 2], [40, 3]])
+        assert refusal == "Weekend / Work (row 2, column 1): Enter a whole number between 0 and 24."
+        assert refusal.in_locale("hu") == "Weekend / Work (2. sor, 1. oszlop): Egész számot adjon meg 0 és 24 között."
+        group = {**_group("Editbox", min=0), "questions": ["Cars", "Bikes", "Boats"]}
+        refusal = answer_refusal(group, [1, -1, 2])
+        assert refusal == "Bikes (question 2): Enter a whole number of at least 0."
+        assert refusal.in_locale("de") == (
+            "Bikes (Frage 2): Geben Sie eine ganze Zahl ein, die mindestens 0 beträgt."
+        )
+        assert refusal.in_locale("es").startswith("Bikes (pregunta 2): Introduzca")
+        assert refusal.in_locale("fr").startswith("Bikes (question 2) : Saisissez")
+        assert refusal.in_locale("hu").startswith("Bikes (2. kérdés): Olyan")
+
+    @pytest.mark.parametrize("label", ["", None, "<img src=x onerror=alert(1)>", "R&amp;D", "{{q_name.outcome}}"])
+    def test_a_label_that_would_read_differently_in_a_message_is_left_out(self, label):
+        """The survey shows the message as HTML and fills no expression in it."""
+        grid = {**_matrix("Editbox", min=0, max=24), "rows": ["Weekday", label], "columns": ["Work", "Sleep"]}
+        assert answer_refusal(grid, [[1, 2], [3, 40]]) == (
+            "Row 2, column 2: Enter a whole number between 0 and 24."
+        )
+        group = {**_group("Editbox", max=5), "questions": ["Cars", label, "Boats"]}
+        assert answer_refusal(group, [1, 9, 2]) == "Question 2: Enter a whole number of at most 5."
+
     @pytest.mark.parametrize("text", ["abc", "1_0", "\uff11\uff12", "inf", "nan", "0x1A", "1e400", "9" * 309])
     def test_text_the_editbox_marks_invalid_is_refused_with_the_message(self, text):
         """#1824: the survey's Editbox sends what it marks invalid as text; the
         server reads the same ASCII decimal notation, so each is refused with
         the whole-number message, never coerced (``1_0``, ``１２``) and never a
         500 (an int too large for a float)."""
-        assert answer_refusal(_q("Editbox", min=0, max=99), text) == "enter a whole number between 0 and 99"
+        assert answer_refusal(_q("Editbox", min=0, max=99), text) == "Enter a whole number between 0 and 99."
 
     @pytest.mark.parametrize("end", ["9" * 400, 10**400])
     def test_a_range_end_too_large_for_a_float_is_refused_not_raised(self, end):
@@ -299,9 +325,9 @@ class TestAnswerRefusal:
         assert answer_refusal(_q("Editbox", min=number + 1, max=99), text) is not None
 
     def test_a_number_refusal_names_the_declared_bounds(self):
-        assert answer_refusal(_q("Slider", min=0, max=10), 99) == "enter a whole number between 0 and 10"
-        assert answer_refusal(_q("Editbox", min=18), 3) == "enter a whole number of at least 18"
-        assert answer_refusal(_q("Editbox", max=5), 9) == "enter a whole number of at most 5"
+        assert answer_refusal(_q("Slider", min=0, max=10), 99) == "Enter a whole number between 0 and 10."
+        assert answer_refusal(_q("Editbox", min=18), 3) == "Enter a whole number of at least 18."
+        assert answer_refusal(_q("Editbox", max=5), 9) == "Enter a whole number of at most 5."
 
     def test_a_fraction_is_out_of_every_numeric_domain(self):
         """D90: Z3 models Editbox / Slider as Int, and the schema allows no

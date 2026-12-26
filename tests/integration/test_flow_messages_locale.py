@@ -5,6 +5,7 @@ Tests the respondent-facing messages of ``create_flow_blueprint``:
 - "Survey completed" is Hungarian for a survey whose questionnaire is ``hu``
 - the same message is English for an ``en`` questionnaire, whatever the browser asks for
 - "Cannot navigate to this item" is Hungarian for a ``hu`` survey and English for an ``en`` one
+- an answer outside the item's allowed values is refused in the walk's language (#3023)
 - the browser's language never overrides a known walk's questionnaire language
 - a walk in an "other" language (``it``) speaks the browser's supported
   language, the respondent's preferred language before it, and English on an
@@ -229,6 +230,22 @@ class TestSurveyCompleted:
         resp = _complete("en", accept_language="hu")
 
         assert resp.get_json()["message"] == "Survey completed"
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestAnAnswerOutsideTheItemsDomain:
+    """The engine's own refusal of an answer, in the walk's language (#3023)."""
+
+    @pytest.mark.parametrize(
+        ("language", "message"),
+        [("hu", "A válasz nincs a megengedett értékek között."), ("en", "The answer is not one of the allowed values.")],
+    )
+    def test_the_refusal_is_in_the_walks_language(self, language, message):
+        client = _client(language)
+        client.get(f"/api/flow/current-item?survey_id={SURVEY_ID}")
+        refused = client.post("/api/flow/evaluate-item", json={"survey_id": SURVEY_ID, "item_id": "q1", "outcome": 7})
+        assert (refused.status_code, refused.get_json()) == (400, {"message": message})
 
 
 @pytest.mark.integration

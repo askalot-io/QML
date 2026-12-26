@@ -17,7 +17,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #, python-format
 msgid "%(issue)s (%(item)s)"
@@ -32,6 +32,18 @@ msgid "%(num)d more is not listed."
 msgid_plural "%(num)d more are not listed."
 msgstr[0] "%(num)d weiterer Fehler ist nicht aufgeführt."
 msgstr[1] "%(num)d weitere Fehler sind nicht aufgeführt."
+
+#, python-format
+msgid "%(question)s (question %(number)d): %(problem)s"
+msgstr "%(question)s (Frage %(number)d): %(problem)s"
+
+#, python-format
+msgid ""
+"%(row)s / %(column)s (row %(row_number)d, column %(column_number)d): "
+"%(problem)s"
+msgstr ""
+"%(row)s / %(column)s (Zeile %(row_number)d, Spalte %(column_number)d): "
+"%(problem)s"
 
 msgid "'pow' passed on as a function"
 msgstr "das als Funktion übergebene 'pow'"
@@ -203,6 +215,21 @@ msgid "Displayed text could not be filled in"
 msgstr "Fehler bei der Ersetzung von Platzhaltern im angezeigten Text"
 
 #, python-format
+msgid "Enter a whole number between %(low)s and %(high)s."
+msgstr "Geben Sie eine ganze Zahl zwischen %(low)s und %(high)s ein."
+
+#, python-format
+msgid "Enter a whole number of at least %(low)s."
+msgstr "Geben Sie eine ganze Zahl ein, die mindestens %(low)s beträgt."
+
+#, python-format
+msgid "Enter a whole number of at most %(high)s."
+msgstr "Geben Sie eine ganze Zahl ein, die höchstens %(high)s beträgt."
+
+msgid "Enter a whole number."
+msgstr "Geben Sie eine ganze Zahl ein."
+
+#, python-format
 msgid ""
 "External prefill declined for %(item)s: item is not declared `external: "
 "true`."
@@ -367,6 +394,10 @@ msgstr ""
 "ergeben; verwenden Sie '//' (ganzzahlige Division) oder skalieren Sie "
 "zuerst hoch, zum Beispiel 100 * a // b"
 
+#, python-format
+msgid "Question %(number)d: %(problem)s"
+msgstr "Frage %(number)d: %(problem)s"
+
 msgid "Questionnaire-level condition that nothing reads"
 msgstr "Bedingung auf Fragebogenebene, die nie ausgewertet wird"
 
@@ -381,6 +412,10 @@ msgstr "Liste der wiederholten Frage nennt nicht deklarierte Optionen"
 
 msgid "Repeated-question subject that cannot be answered"
 msgstr "Gegenstand einer wiederholten Frage, der nicht beantwortet werden kann"
+
+#, python-format
+msgid "Row %(row_number)d, column %(column_number)d: %(problem)s"
+msgstr "Zeile %(row_number)d, Spalte %(column_number)d: %(problem)s"
 
 msgid "Rows changed since the inventory described them"
 msgstr "Zeilen geändert, seit das Inventar sie beschrieben hat"
@@ -423,6 +458,19 @@ msgstr "Umfrage erfolgreich fortgesetzt"
 #, python-format
 msgid "Syntax error on line %(line)s"
 msgstr "Syntaxfehler in Zeile %(line)s"
+
+msgid "The answer is not one of the allowed values."
+msgstr "Die Antwort gehört nicht zu den zulässigen Werten."
+
+#, python-format
+msgid "The answer must be %(rows)d rows of %(columns)d values."
+msgstr ""
+"Die Antwort hat nicht die erwartete Form (Zeilen: %(rows)d, Werte je "
+"Zeile: %(columns)d)."
+
+#, python-format
+msgid "The answer must list at most one value per question (%(size)d)."
+msgstr "Geben Sie höchstens einen Wert je Frage an (Anzahl der Fragen: %(size)d)."
 
 #, python-format
 msgid ""
@@ -512,6 +560,9 @@ msgstr "Der Fragebogen konnte nicht geladen werden"
 
 msgid "The questionnaire has no item inventory"
 msgstr "Der Fragebogen hat kein Item-Inventar"
+
+msgid "This item takes no answer."
+msgstr "Hier ist keine Antwort vorgesehen."
 
 msgid "This survey changed in another window. Reload to continue."
 msgstr ""

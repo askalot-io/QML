@@ -12,7 +12,7 @@ msgstr ""
 "MIME-Version: 1.0\n"
 "Content-Type: text/plain; charset=utf-8\n"
 "Content-Transfer-Encoding: 8bit\n"
-"Generated-By: Babel 2.18.0\n"
+"Generated-By: Babel 2.19.0\n"
 
 #, python-format
 msgid "%(issue)s (%(item)s)"
@@ -27,6 +27,18 @@ msgid "%(num)d more is not listed."
 msgid_plural "%(num)d more are not listed."
 msgstr[0] "További %(num)d nincs felsorolva."
 msgstr[1] "További %(num)d nincs felsorolva."
+
+#, python-format
+msgid "%(question)s (question %(number)d): %(problem)s"
+msgstr "%(question)s (%(number)d. kérdés): %(problem)s"
+
+#, python-format
+msgid ""
+"%(row)s / %(column)s (row %(row_number)d, column %(column_number)d): "
+"%(problem)s"
+msgstr ""
+"%(row)s / %(column)s (%(row_number)d. sor, %(column_number)d. oszlop): "
+"%(problem)s"
 
 msgid "'pow' passed on as a function"
 msgstr "a függvényként továbbadott 'pow'"
@@ -200,6 +212,21 @@ msgid "Displayed text could not be filled in"
 msgstr "Sikertelen behelyettesítés a kérdés szövegében"
 
 #, python-format
+msgid "Enter a whole number between %(low)s and %(high)s."
+msgstr "Egész számot adjon meg %(low)s és %(high)s között."
+
+#, python-format
+msgid "Enter a whole number of at least %(low)s."
+msgstr "Olyan egész számot adjon meg, amely legalább %(low)s."
+
+#, python-format
+msgid "Enter a whole number of at most %(high)s."
+msgstr "Olyan egész számot adjon meg, amely legfeljebb %(high)s."
+
+msgid "Enter a whole number."
+msgstr "Egész számot adjon meg."
+
+#, python-format
 msgid ""
 "External prefill declined for %(item)s: item is not declared `external: "
 "true`."
@@ -357,6 +384,10 @@ msgstr ""
 " használja a '//' (egészosztás) műveletet, vagy előbb szorozzon fel, "
 "például 100 * a // b"
 
+#, python-format
+msgid "Question %(number)d: %(problem)s"
+msgstr "%(number)d. kérdés: %(problem)s"
+
 msgid "Questionnaire-level condition that nothing reads"
 msgstr "Magára a kérdőívre vonatkozó feltétel, amelyet semmi sem olvas"
 
@@ -371,6 +402,10 @@ msgstr "Az ismétlődő kérdéslista nem deklarált lehetőségekre hivatkozik"
 
 msgid "Repeated-question subject that cannot be answered"
 msgstr "Az ismétlődő blokk megnevezését adó kérdés nem válaszolható meg"
+
+#, python-format
+msgid "Row %(row_number)d, column %(column_number)d: %(problem)s"
+msgstr "%(row_number)d. sor, %(column_number)d. oszlop: %(problem)s"
 
 msgid "Rows changed since the inventory described them"
 msgstr "A sorok megváltoztak, mióta a leltár leírta őket"
@@ -411,6 +446,19 @@ msgstr "A kérdőív kitöltése folytatható"
 #, python-format
 msgid "Syntax error on line %(line)s"
 msgstr "Szintaktikai hiba a(z) %(line)s. sorban"
+
+msgid "The answer is not one of the allowed values."
+msgstr "A válasz nincs a megengedett értékek között."
+
+#, python-format
+msgid "The answer must be %(rows)d rows of %(columns)d values."
+msgstr ""
+"A válasz nem a várt formájú (sorok: %(rows)d, értékek soronként: "
+"%(columns)d)."
+
+#, python-format
+msgid "The answer must list at most one value per question (%(size)d)."
+msgstr "Kérdésenként legfeljebb egy értéket adhat meg (kérdések száma: %(size)d)."
 
 #, python-format
 msgid ""
@@ -498,6 +546,9 @@ msgstr "A kérdőív nem tölthető be"
 
 msgid "The questionnaire has no item inventory"
 msgstr "A kérdőívnek nincs kérdésleltára"
+
+msgid "This item takes no answer."
+msgstr "Itt nem adhat meg választ."
 
 msgid "This survey changed in another window. Reload to continue."
 msgstr ""

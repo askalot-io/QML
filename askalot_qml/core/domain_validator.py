@@ -58,9 +58,14 @@ differs from an injection:
 - The caller decides what a refusal means: `process_item` refuses a forward
   answer, and ignores one sent as the backward convenience save (whose flag the
   client sets), leaving the item as it was.
-- A number's refusal names the declared bounds ("enter a whole number between
-  0 and 100"), which a respondent can act on; the bounds are the author's, not data.
-The reason it returns never quotes the value, which is respondent data.
+- A number's refusal names the declared bounds ("Enter a whole number between 0
+  and 100."), which a respondent can act on; the bounds are the author's, not data.
+- A cell's refusal names the cell by the labels on screen, with its position
+  behind them for a caller that sees none ("Weekday / Work (row 1, column 1):
+  Enter …", #3023). A label that is markup or displayed text with ``{{…}}`` is
+  left out, because the survey shows the message as HTML, unfilled.
+The reason it returns is a ``Sentence``, which the respondent's doors translate,
+and never quotes the value, which is respondent data.
 
 `default_refusal(input_spec)` applies the same rule to a control's `default`
 (#1823): the loader refuses a resting hint no answer could match, and the
@@ -69,6 +74,8 @@ phrase it returns names the domain the default lies outside.
 
 import math
 from typing import Any
+
+from askalot_common.i18n import Sentence
 
 from askalot_qml.core.controls import (
     MAX_SAFE_INTEGER,
@@ -108,10 +115,9 @@ def _within_bounds(number: int | float, input_spec: dict[str, Any]) -> bool:
 _JUDGED_CONTROLS = (
     _NUMERIC_CONTROLS | _SINGLE_CHOICE_CONTROLS | {"Switch", "Checkbox", "Range", "Textarea"}
 )
-_OUT_OF_DOMAIN = "the answer is not one of this item's allowed values"
 
 
-def answer_refusal(item: dict[str, Any], value: Any) -> str | None:
+def answer_refusal(item: dict[str, Any], value: Any) -> Sentence | None:
     """Why ``value`` is no valid answer for ``item``, or None when it is (#1757).
 
     See the module docstring for how this differs from ``outcome_in_domain``.
@@ -120,7 +126,7 @@ def answer_refusal(item: dict[str, Any], value: Any) -> str | None:
         return None
     kind = item.get("kind")
     if kind == "Comment":
-        return "a Comment takes no answer"
+        return Sentence("This item takes no answer.")
     input_spec = item.get("input")
     if not isinstance(input_spec, dict) or input_spec.get("control") not in _JUDGED_CONTROLS:
         return None
@@ -132,8 +138,7 @@ def answer_refusal(item: dict[str, Any], value: Any) -> str | None:
         # only more cells than questions is a wrong shape.
         size = shape[0] if shape else 0
         if not isinstance(value, list) or len(value) > size:
-            return f"a QuestionGroup answer lists at most one value per question ({size})"
-        where = "question {}"
+            return Sentence("The answer must list at most one value per question (%(size)d).", size=size)
         cells = (((i,), cell) for i, cell in enumerate(value))
     elif kind == "MatrixQuestion":
         rows, columns = shape if shape else (0, 0)
@@ -142,24 +147,70 @@ def answer_refusal(item: dict[str, Any], value: Any) -> str | None:
             and len(value) == rows
             and all(isinstance(row, list) and len(row) == columns for row in value)
         ):
-            return f"a MatrixQuestion answer is {rows} rows of {columns} values"
-        where = "row {}, column {}"
+            return Sentence(
+                "The answer must be %(rows)d rows of %(columns)d values.", rows=rows, columns=columns
+            )
         cells = (((r, c), cell) for r, row in enumerate(value) for c, cell in enumerate(row))
     else:
         return None
-    # The cell's position is formatted only for the refusal, not for every cell.
+    # The cell is named only for the refusal, not for every cell.
     for index, cell in cells:
         if cell is not None and not _in_control_domain(input_spec, cell):
-            return f"{_out_of_domain(input_spec)} ({where.format(*(n + 1 for n in index))})"
+            return _in_cell(item, index, _out_of_domain(input_spec))
     return None
 
 
-def _out_of_domain(input_spec: dict[str, Any]) -> str:
+def _in_cell(item: dict[str, Any], index: tuple[int, ...], problem: Sentence) -> Sentence:
+    """``problem`` said of one cell of a group or matrix answer."""
+    if len(index) == 1:
+        number = index[0] + 1
+        question = _shown_label(item["questions"], index[0])
+        if question is None:
+            return Sentence("Question %(number)d: %(problem)s", number=number, problem=problem)
+        return Sentence(
+            "%(question)s (question %(number)d): %(problem)s", question=question, number=number, problem=problem
+        )
+    row_number, column_number = (position + 1 for position in index)
+    row, column = _shown_label(item["rows"], index[0]), _shown_label(item["columns"], index[1])
+    if row is None or column is None:
+        return Sentence(
+            "Row %(row_number)d, column %(column_number)d: %(problem)s",
+            row_number=row_number,
+            column_number=column_number,
+            problem=problem,
+        )
+    return Sentence(
+        "%(row)s / %(column)s (row %(row_number)d, column %(column_number)d): %(problem)s",
+        row=row,
+        column=column,
+        row_number=row_number,
+        column_number=column_number,
+        problem=problem,
+    )
+
+
+def _shown_label(labels: list[Any], index: int) -> str | None:
+    """The label at ``index`` when it reads the same in a message as on screen, else None."""
+    label = str(labels[index] or "").strip()
+    return label if label and not any(mark in label for mark in ("<", "&", "{{")) else None
+
+
+def _out_of_domain(input_spec: dict[str, Any]) -> Sentence:
     """The refusal a respondent reads: the declared bounds for a number (an
     author's range, never the answer), the generic wording otherwise."""
     if input_spec.get("control") not in _NUMERIC_CONTROLS:
-        return _OUT_OF_DOMAIN
-    return f"enter {_whole_number_phrase(input_spec)}"
+        return Sentence("The answer is not one of the allowed values.")
+    low, high = (
+        bound if isinstance(bound, (int, float)) else None
+        for bound in (input_spec.get("min"), input_spec.get("max"))
+    )
+    if low is not None and high is not None:
+        return Sentence("Enter a whole number between %(low)s and %(high)s.", low=low, high=high)
+    if low is not None:
+        return Sentence("Enter a whole number of at least %(low)s.", low=low)
+    if high is not None:
+        return Sentence("Enter a whole number of at most %(high)s.", high=high)
+    return Sentence("Enter a whole number.")
 
 
 def _whole_number_phrase(input_spec: dict[str, Any]) -> str:
