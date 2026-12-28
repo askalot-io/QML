@@ -30,7 +30,8 @@ when a codeBlock computes ``v`` with each construct:
   item it may answer, and leaves an item a comprehension's variable is named
   after alone; codeInit stopped by one keeps what it bound before, and so
   does any unit a statement stops that is outside the grammar (a store into a
-  Range answer, a generator expression, a call of a built-in's name some code
+  Range answer, a value an answer cannot hold (#2763), a generator expression, a
+  call of a built-in's name some code
   binds) or inside it over a value no number stands for (a text variable, a
   name bound only on a branch not taken); such a statement bounds no raise,
   and reaches every item its text names in any form (a ``match`` capture, a
@@ -2544,6 +2545,80 @@ def test_a_statement_outside_the_code_grammar_bounds_no_raise() -> None:
     solver = Solver(ctx=builder.ctx)
     solver.add(builder.get_full_base(), builder._visited_sentinel("c"), builder.skip_choice("q"), written == 1)
     assert solver.check() == sat
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    "store", ["c.outcome = [1, 2]", "c.outcome = v", "c.outcome = v * 0", "g.outcome = 5", "m.outcome = 5"]
+)
+def test_a_value_the_item_cannot_hold_stops_the_block_for_both(store: str) -> None:
+    """#2763: the runtime refuses the store, so ``w = 5`` after it never runs:
+    ``z`` is asked on no walk and every answer to ``y`` passes its check. The
+    validator cannot tell where the block stops, so it leaves both open: a
+    model that ran the statement would call ``y``'s check impossible."""
+    code = f"{store}\nw = 5"
+    items = [
+        _radio_item("g") | {"kind": "QuestionGroup", "questions": ["A", "B"]},
+        _radio_item("m") | {"kind": "MatrixQuestion", "rows": ["R1"], "columns": ["C1"]},
+        _radio_item("a", codeBlock=code),
+        _radio_item("c"),
+        _radio_item("z", precondition=[{"predicate": "w == 5"}]),
+        _radio_item("y", postcondition=[{"predicate": "w == 0", "hint": "h"}]),
+    ]
+    answers = {"g": [[1, 2]], "m": [[[1]]], **{item: [1, 2] for item in "aczy"}}
+    facts, found = _walk_items(items, answers, "v = [1, 2]\nw = 0")
+
+    assert facts.exhaustive and facts.completed == facts.runs
+    assert facts.reached == facts.accepted == {"g", "m", "a", "c", "y"}
+    assert not found, found
+    document = _items_document(
+        _GROUP
+        + _MATRIX
+        + _radio("a", _code(code))
+        + _radio("c")
+        + _radio("z", _pre("w == 5"))
+        + _radio("y", _post("w == 0")),
+        "v = [1, 2]\nw = 0",
+    )
+    classes = ItemClassifier(_engine(document).static_builder).classify_all_items()
+    assert classes["z"]["precondition"]["status"] == "CONDITIONAL"
+    assert classes["y"]["postcondition"]["invariant"] == "CONSTRAINING"
+    assert evaluate_publish_gate_content(document).ok
+
+
+@pytest.mark.integration
+@pytest.mark.z3
+@pytest.mark.parametrize("store", ["m.outcome[0] = 5", "m.outcome[0][0] = 2\nm.outcome[0] = 5", "m = 5"])
+def test_a_row_the_matrix_cannot_hold_gives_its_answer_back_for_both(store: str) -> None:
+    """#3099: the block runs on and ``m`` gets the answer from before it back,
+    so ``w = 5`` holds, ``z`` is asked and ``y`` is not. The validator holds no
+    value for ``m``: it claims nothing false and reports both gates."""
+    code = f"{store}\nw = 5"
+    items = [
+        _radio_item("m") | {"kind": "MatrixQuestion", "rows": ["R1"], "columns": ["C1"]},
+        _radio_item("a", codeBlock=code),
+        _radio_item("z", precondition=[{"predicate": "m.outcome[0][0] == 1"}]),
+        _radio_item("y", precondition=[{"predicate": "m.outcome[0][0] == 2"}]),
+        _radio_item("x", precondition=[{"predicate": "w == 5"}]),
+    ]
+    facts, found = _walk_items(items, {"m": [[[1]]], **{item: [1, 2] for item in "azyx"}}, "w = 0")
+
+    assert facts.exhaustive and facts.completed == facts.runs
+    assert facts.reached == {"m", "a", "z", "x"}
+    assert not found, found
+    result = evaluate_publish_gate_content(
+        _items_document(
+            _MATRIX
+            + _radio("a", _code(code))
+            + _radio("z", _pre("m.outcome[0][0] == 1"))
+            + _radio("y", _pre("m.outcome[0][0] == 2"))
+            + _radio("x", _pre("w == 5")),
+            "w = 0",
+        )
+    )
+    assert result.ok
+    assert {i["item_id"] for i in result.issues if i["type"] == "inexact_condition"} >= {"z", "y"}, result.issues
 
 
 @pytest.mark.integration

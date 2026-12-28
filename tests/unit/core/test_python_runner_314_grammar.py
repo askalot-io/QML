@@ -67,6 +67,10 @@ that can produce a fraction (`/`, a float literal, `float()`, a negative power,
 a float-valued module member), in a codeBlock and in a condition, so the
 runtime computes only what the Z3 model, which holds every value as an Int, can
 represent; `//`, `%`, `round()`, `int()` and `math.floor` keep running.
+
+Author code's `print` is captured for the caller and reaches neither the
+process's stdout or stderr nor a log, from a codeBlock, a condition or an
+`iterateOver`: a container's stdout is shipped to the logs (#2860).
 """
 
 from __future__ import annotations
@@ -591,3 +595,30 @@ class TestWholeNumberArithmetic:
         for module, member in _FRACTIONAL_MEMBERS:
             assert not hasattr(runner._safe_modules[module], member), f"{module}.{member}"
 
+
+@pytest.mark.unit
+class TestPrintReachesNoStream:
+    """#2860: author code prints answers, so ``print`` only captures."""
+
+    MARKER = 7919
+
+    @pytest.mark.parametrize(
+        "run",
+        [
+            lambda runner, a: runner.run_code("print('X', a.outcome, sep='-', end='')\nn = 1", a=a),
+            lambda runner, a: runner.eval_expr("print('X', a.outcome, sep='-') or True", a=a),
+            lambda runner, a: runner.eval_value("print('X', a.outcome, sep='-') or 1", a=a),
+        ],
+        ids=["codeBlock", "condition", "iterateOver"],
+    )
+    def test_a_printed_answer_is_captured_and_written_nowhere(self, runner: PythonRunner, run, capfd, caplog) -> None:
+        caplog.set_level(0)
+        answer = ItemProxy(
+            {"id": "a", "kind": "Question", "outcome": self.MARKER, "input": {"control": "Editbox"}}
+        )
+
+        run(runner, answer)
+
+        written = capfd.readouterr()
+        assert str(self.MARKER) not in written.out + written.err + caplog.text
+        assert runner.captured_output == [f"X-{self.MARKER}"]

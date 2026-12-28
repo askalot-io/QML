@@ -3,10 +3,11 @@ The soundness fuzzer's oracle records how its walks ended.
 
 Tests ``tests/helpers/soundness_fuzz.explore`` and its ``Facts``:
 - a case cut off at ``max_runs`` is marked truncated, a full one is not
-- a walk the runtime crashes on (#2763) marks the case crashed
+- a walk whose codeBlock stores a list into a scalar answer runs to its end,
+  the item asked all the same (#2763)
 - a questionnaire whose first item refuses every answer completes no walk
 - a blank answer a postcondition waives is recorded apart from a value
-- ``exhaustive`` is true only for a case neither truncated nor crashed
+- ``exhaustive`` is true only for a case neither truncated nor looped
 - ``census`` names the controls, block shapes and constructs of a document
 - an INFEASIBLE verdict on an item whose only check is its block's is held
   against the walks like one on its own check
@@ -41,7 +42,6 @@ from tests.helpers.soundness_fuzz import (
     Case,
     _loaded,
     census,
-    code_value_case,
     explore,
     precision,
     violations,
@@ -77,10 +77,13 @@ def test_a_case_cut_off_at_max_runs_is_truncated():
     assert (full.runs, full.completed) == (4, 4)
 
 
-def test_a_walk_the_runtime_crashes_on_marks_the_case_crashed():
-    facts = explore(code_value_case(171))
+def test_a_walk_goes_on_past_a_list_stored_into_a_scalar_answer():
+    c = Case(-1, _doc({"id": "a", "codeBlock": "b.outcome = [1, 2]"}, {"id": "b"}), {"a": [1, 2], "b": [1, 2]})
 
-    assert facts.crashed and not facts.exhaustive
+    facts = explore(c)
+
+    assert facts.exhaustive and (facts.runs, facts.completed) == (4, 4)
+    assert facts.reached == {"a", "b"}
 
 
 def test_no_walk_completes_when_the_first_item_refuses_every_answer():

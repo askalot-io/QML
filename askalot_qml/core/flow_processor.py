@@ -168,12 +168,20 @@ _CODEBLOCK_FRACTION_MESSAGE = N_(
     "names computed a fraction: %(variables)s. Each variable holding a fraction was dropped; "
     "downstream state may be wrong."
 )
+_CODEBLOCK_MISSHAPEN_MESSAGE = N_(
+    "The code block ran to its end, but it left a value these items cannot hold: %(items)s. "
+    "Each got back its answer from before the code block; downstream state may be wrong."
+)
 _CODEBLOCK_REFUSED_MESSAGE = N_(
     "The code block was refused (%(reason)s), so nothing ran and the context is unchanged."
 )
 _CODEBLOCK_FAILED_TO_START_MESSAGE = N_(
     "The code block could not start (%(error_type)s), so nothing ran and the context "
     "is unchanged."
+)
+_STORED_VALUE_REMOVED_MESSAGE = N_(
+    "The questionnaire's code stored a value this item cannot hold, so the "
+    "value was removed and the item reads as unanswered; downstream state may be wrong."
 )
 _ITERATE_OVER_RAISED_MESSAGE = N_(
     "The iterateOver expression %(expr)s failed (%(error_type)s), so the roster pass is skipped."
@@ -531,6 +539,7 @@ class FlowProcessor:
             self.logger.info("Questionnaire initialized for the first time")
         else:
             self.logger.debug("Questionnaire already initialized, skipping initialization")
+            self._clean_stored_state()
 
         self.logger.info(f"FlowProcessor initialized for {len(self.engine.get_items())} items")
 
@@ -556,7 +565,20 @@ class FlowProcessor:
         instance.engine = None
         instance._last_gate_undecided = False
         instance.logger.debug("FlowProcessor created from cached state (no Z3)")
+        instance._clean_stored_state()
         return instance
+
+    def _clean_stored_state(self) -> None:
+        """Remove what no answer holds from a stored walk before any proxy is
+        built from it, and record each item (#2763). ``critical``: the walk
+        computed on a value the item cannot hold, so the survey stays out of
+        datasets, as after a codeBlock that failed."""
+        for item_id in self.state.remove_values_no_answer_holds():
+            first, message = _warning(
+                self.state, item_id, "codeblock", _STORED_VALUE_REMOVED_MESSAGE, severity="critical"
+            )
+            if first:
+                self.logger.warning("Item %s: %s", item_id, message)
 
     def _evaluate_condition(
         self,
@@ -945,11 +967,16 @@ class FlowProcessor:
             # which is a different claim than "an answer was kept that a gate
             # would have rejected". This is the severity that excludes the
             # survey from dataset construction (R16).
-            if e.fractional:
+            facts: dict[str, Any]
+            if e.misshapen:
+                # It ran to its end and the runner gave these items their
+                # earlier answers back (#3099); named by id, never by value.
+                msgid, facts = _CODEBLOCK_MISSHAPEN_MESSAGE, {"items": ", ".join(e.misshapen)}
+            elif e.fractional:
                 # It ran to its end and the runner dropped what held a fraction
                 # (#1813); the names are the author's, never their values.
                 msgid = _CODEBLOCK_FRACTION_MESSAGE
-                facts: dict[str, Any] = {"variables": ", ".join(e.fractional)}
+                facts = {"variables": ", ".join(e.fractional)}
             else:
                 error_type, line = _error_facts(e)
                 if line is None:
@@ -2785,3 +2812,17 @@ class FlowProcessor:
         lines.append("\n" + self.engine.debug_dump())
 
         return "\n".join(lines)
+
+
+def processor_for(state, force_full: bool = False) -> FlowProcessor:
+    """A ``FlowProcessor`` over existing state.
+
+    Uses the lightweight cached-state initialization (no Z3) when the state
+    already has a navigation path, and full initialization otherwise or when
+    ``force_full`` asks for the engine's diagnostics.
+    """
+    if not isinstance(state, QMLState):
+        state = QMLState(state)
+    if not force_full and state.get_navigation_path():
+        return FlowProcessor.from_cached_state(state)
+    return FlowProcessor(state)

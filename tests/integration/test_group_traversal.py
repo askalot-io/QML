@@ -52,11 +52,9 @@ Architecture under test:
 - T4 (backward-nav clears group_asked): driving the FlowProcessor backward out
   of an incomplete capped-Group pass clears has_group_pass() so re-entry
   re-derives eligibility (the Group analogue of the retired Sample test).
-- Cap refusal (#1809): once the draw is full, a navigate-to-item jump to an
-  undrawn member and an API submit to it are refused (`group_cap_reached`;
-  the convenience save ignores it), a drawn member stays answerable (also
-  after Back took it off history), and a
-  forward jump past the Group passes over the undrawn member as the walk does.
+- Cap refusal (#1809): once the draw is full, an API submit to an undrawn
+  member is refused (`group_cap_reached`; the convenience save ignores it),
+  and a drawn member stays answerable (also after Back took it off history).
 - Off-walk draw (#1845): a member an API submit or a forward jump puts on the
   path while a slot is free takes that slot, so the walk never asks more than
   `count`; a backward edit of a drawn member does not draw it again. Such a
@@ -72,18 +70,14 @@ Where the Sample suite asserted "one of T! orderings" the Group suite asserts
 
 import unittest
 
-from askalot_qml.api import flow_service
-from askalot_qml.api.flow_service import FlowOutcome
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.models.qml_state import (
-    CHANNEL_WEB,
     SOURCE_RESPONDENT,
     SOURCE_SYNTHETIC,
     QMLState,
 )
 
-from tests.helpers.flow_walker import NavigationWalk
 from tests.helpers.flow_walker import walk_and_answer as _walk_and_answer
 
 
@@ -1071,8 +1065,8 @@ questionnaire:
 
 class TestCapRefusesUndrawnMembers(unittest.TestCase):
     """A member the full draw left out is absent, not answered (#1809): with
-    `count: 1` and m1 asked, neither a navigate-to-item jump nor an API submit
-    can record m2, while m1, already drawn, stays answerable. A member that
+    `count: 1` and m1 asked, an API submit cannot record m2, while m1, already
+    drawn, stays answerable. A member that
     joins the path off the walk while a slot is free takes it (#1845)."""
 
     def _after_m1(self) -> tuple[FlowProcessor, QMLState]:
@@ -1080,20 +1074,6 @@ class TestCapRefusesUndrawnMembers(unittest.TestCase):
         self.assertEqual(processor.get_current_item(state)["id"], "m1")
         processor.process_item(state, "m1", 4, source=SOURCE_RESPONDENT)
         return processor, state
-
-    def _jump(self, state: QMLState, target: str):
-        return flow_service.compute_navigate_to_item(
-            NavigationWalk(state), None, target_item_id=target, source=SOURCE_RESPONDENT,
-            channel=CHANNEL_WEB, external_input_resolver=None,
-        )
-
-    def test_a_jump_to_an_undrawn_member_is_refused(self):
-        _, state = self._after_m1()
-
-        step = self._jump(state, "m2")
-
-        self.assertIs(step.outcome, FlowOutcome.NAVIGATION_REFUSED)
-        self.assertNotIn("m2", state.get_history())
 
     def test_a_submit_to_an_undrawn_member_is_refused_and_leaves_the_walk_untouched(self):
         processor, state = self._after_m1()
@@ -1143,16 +1123,6 @@ class TestCapRefusesUndrawnMembers(unittest.TestCase):
         self.assertTrue(result["success"], result)
         self.assertEqual(state.get_item("m2")["outcome"], 5)
 
-    def test_a_jump_past_the_group_passes_over_the_undrawn_member(self):
-        """The walk itself skips m2, so a forward jump to q_end is not held
-        up by it."""
-        _, state = self._after_m1()
-
-        step = self._jump(state, "q_end")
-
-        self.assertIs(step.outcome, FlowOutcome.ITEM)
-        self.assertEqual(state.get_history(), ["m1", "q_end"])
-
     def test_a_member_accepted_off_the_walk_takes_a_slot(self):
         """With `count: 2`, an API submit to m3 while a slot is free draws m3
         (#1845): the walk then finds the cap full and never asks m2."""
@@ -1181,46 +1151,6 @@ class TestCapRefusesUndrawnMembers(unittest.TestCase):
         self.assertTrue(result["success"], result)
         self.assertEqual(state.get_group_asked("pick"), ["m1", "m3"])
 
-    def test_a_member_a_forward_jump_puts_on_the_path_takes_a_slot(self):
-        """With `count: 1` and m1 gated out, a jump to m2 while the slot is
-        free draws m2 (#1845): the walk then never asks m3."""
-        processor, state = _load(QML_CAP_ONE_GATED_FIRST)
-        processor.get_current_item(state)
-        processor.process_item(state, "q_start", False, source=SOURCE_RESPONDENT)
-
-        step = self._jump(state, "m2")
-
-        self.assertIs(step.outcome, FlowOutcome.ITEM)
-        self.assertEqual(state.get_group_asked("pick"), ["m2"])
-        processor.process_item(state, "m2", 3, source=SOURCE_RESPONDENT)
-        _walk_and_answer(processor, state, {"q_end": True})
-        self.assertEqual(state.get_history(), ["q_start", "m2", "q_end"])
-        self.assertIsNone(state.get_item("m3")["outcome"])
-
-
-QML_CAP_ONE_GATED_FIRST = """
-qmlVersion: "2.0"
-questionnaire:
-  title: "count: 1 whose first member is gated out"
-  blocks:
-    - id: intro
-      items:
-        - {id: q_start, kind: Question, title: "Start?", input: {control: Switch}}
-    - id: pick
-      kind: Group
-      count: 1
-      items:
-        - id: m1
-          kind: Question
-          title: "M1?"
-          precondition: [{predicate: "q_start.outcome == 1"}]
-          input: {control: Slider, min: 0, max: 10}
-        - {id: m2, kind: Question, title: "M2?", input: {control: Slider, min: 0, max: 10}}
-        - {id: m3, kind: Question, title: "M3?", input: {control: Slider, min: 0, max: 10}}
-    - id: outro
-      items:
-        - {id: q_end, kind: Question, title: "End?", input: {control: Switch}}
-"""
 
 # count: 1 over two eligible members, the second gated on the intro switch:
 # with q_start on both are eligible and the walk alone would draw m1.

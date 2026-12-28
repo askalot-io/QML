@@ -27,7 +27,7 @@ validator, the external-item enumerator, and the Z3 domain builder:
   (#1755, D89). Storage keeps the list; ``RangeValue.as_pair()`` turns the
   value back into it, so a Range answer has one stored shape and one read shape;
   ``stored_shape(value)`` does that for every ``RangeValue`` nested in a value
-  bound for the JSON survey state (variables, a non-Range item's outcome).
+  bound for the JSON survey state (variables, a cell of a non-Range item).
 - ``answer_shape(item)`` — the declared size of a QuestionGroup / MatrixQuestion
   answer, read from the item's own ``questions`` / ``rows`` / ``columns`` keys;
   the one reading ``ItemProxy`` and the domain validator share (#1616).
@@ -184,7 +184,7 @@ def stored_shape(value: Any) -> Any:
     """``value`` with every ``RangeValue`` in it (nested in lists, tuples and
     dicts too) turned into its stored pair, so nothing that reaches the JSON
     survey state is a dataclass: a variable holding a Range answer, or a
-    non-Range item a codeBlock assigned one to."""
+    cell of a non-Range item a codeBlock put one in."""
     if isinstance(value, RangeValue):
         return value.as_pair()
     if isinstance(value, list):

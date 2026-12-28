@@ -143,9 +143,6 @@ msgstr ""
 msgid "Call to disallowed function: %(name)s"
 msgstr "Aufruf einer nicht erlaubten Funktion: %(name)s"
 
-msgid "Cannot navigate to this item"
-msgstr "Zu dieser Frage kann nicht navigiert werden"
-
 msgid "Code block error"
 msgstr "Fehler im codeBlock"
 
@@ -305,9 +302,6 @@ msgstr "Items in einer begrenzten Gruppe hängen voneinander ab"
 msgid "Name that refers to nothing"
 msgstr "Name, der auf nichts verweist"
 
-msgid "No previous item available"
-msgstr "Keine vorherige Frage vorhanden"
-
 msgid "No respondent can complete the questionnaire"
 msgstr "Keine befragte Person kann den Fragebogen abschließen"
 
@@ -420,11 +414,6 @@ msgstr "Zeile %(row_number)d, Spalte %(column_number)d: %(problem)s"
 msgid "Rows changed since the inventory described them"
 msgstr "Zeilen geändert, seit das Inventar sie beschrieben hat"
 
-msgid "Something went wrong on our side. Please try again in a moment."
-msgstr ""
-"Bei uns ist ein Fehler aufgetreten. Bitte versuchen Sie es gleich noch "
-"einmal."
-
 msgid "Supplied value ignored: it fails the answer check"
 msgstr "Übergebener Wert ignoriert: Er besteht die Antwortprüfung nicht"
 
@@ -436,24 +425,6 @@ msgstr "Übergebener Wert ignoriert: Das Item liegt in einem wiederholten Block"
 
 msgid "Supplied value ignored: the item takes no outside value"
 msgstr "Übergebener Wert ignoriert: Das Item übernimmt keinen externen Wert"
-
-msgid "Survey completed"
-msgstr "Umfrage abgeschlossen"
-
-msgid "Survey finished successfully"
-msgstr "Umfrage erfolgreich abgeschlossen"
-
-msgid "Survey is already completed"
-msgstr "Die Umfrage ist bereits abgeschlossen"
-
-msgid "Survey is not completed, cannot resume"
-msgstr "Die Umfrage ist nicht abgeschlossen und kann nicht fortgesetzt werden"
-
-msgid "Survey resumed but all items are completed"
-msgstr "Umfrage fortgesetzt, aber alle Fragen sind bereits beantwortet"
-
-msgid "Survey resumed successfully"
-msgstr "Umfrage erfolgreich fortgesetzt"
 
 #, python-format
 msgid "Syntax error on line %(line)s"
@@ -490,6 +461,17 @@ msgstr ""
 "und diese Namen ergaben einen Bruch: %(variables)s. Jede Variable mit "
 "einem Bruch wurde verworfen; der nachfolgende Zustand kann fehlerhaft "
 "sein."
+
+#, python-format
+msgid ""
+"The code block ran to its end, but it left a value these items cannot "
+"hold: %(items)s. Each got back its answer from before the code block; "
+"downstream state may be wrong."
+msgstr ""
+"Der codeBlock lief bis zum Ende, aber er hinterließ einen Wert, den diese "
+"Items nicht annehmen können: %(items)s. Für jedes dieser Items wurde die "
+"Antwort wiederhergestellt, die es vor der Ausführung des codeBlocks "
+"hatte; der nachfolgende Zustand kann fehlerhaft sein."
 
 #, python-format
 msgid ""
@@ -561,27 +543,17 @@ msgstr "Der Fragebogen konnte nicht geladen werden"
 msgid "The questionnaire has no item inventory"
 msgstr "Der Fragebogen hat kein Item-Inventar"
 
+msgid ""
+"The questionnaire's code stored a value this item cannot hold, so the "
+"value was removed and the item reads as unanswered; downstream state may "
+"be wrong."
+msgstr ""
+"Der Code des Fragebogens hat in diesem Item einen Wert gespeichert, der "
+"hier nicht zulässig ist. Der Wert wurde entfernt und das Item gilt als "
+"unbeantwortet; der nachfolgende Zustand kann fehlerhaft sein."
+
 msgid "This item takes no answer."
 msgstr "Hier ist keine Antwort vorgesehen."
-
-msgid "This survey changed in another window. Reload to continue."
-msgstr ""
-"Diese Umfrage wurde in einem anderen Fenster geändert. Laden Sie die "
-"Seite neu, um fortzufahren."
-
-msgid ""
-"This survey is closed. Its organization has been sealed, so it is no "
-"longer accepting responses."
-msgstr ""
-"Diese Umfrage ist geschlossen. Ihre Organisation wurde versiegelt, daher "
-"werden keine Antworten mehr angenommen."
-
-msgid ""
-"This survey was completed and cannot be reset. Use Back or Resume to "
-"change an answer."
-msgstr ""
-"Diese Umfrage wurde abgeschlossen und kann nicht zurückgesetzt werden. "
-"Nutzen Sie „Zurück“ oder „Fortsetzen“, um eine Antwort zu ändern."
 
 #, python-format
 msgid ""

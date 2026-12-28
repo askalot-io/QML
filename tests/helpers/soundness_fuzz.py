@@ -46,7 +46,8 @@ of a matrix, a list or ``None`` stored into a cell, ``**`` and ``**=``, ``&``,
 a truth value stored as a number, a ``match`` capture, an assignment to a
 builtin's name and a later call of it, a generator expression, a statement of
 the grammar over a value no number stands for, a loop, an unpacking, a walrus,
-a ``try``), some under an
+a ``try``, a value an answer cannot hold, a list
+into a scalar one or a scalar into a group or matrix, which stops the block), some under an
 ``if``, a codeInit some statement stops midway (``INIT_STOPS``), and a last
 item whose conditions read those variables and answers with ``==``, ``!=``,
 ``<``, ``in``, ``not``, a truth test, and ``and`` / ``or`` with a constant. No
@@ -172,8 +173,6 @@ class Facts:
     completed: int = 0
     # The walks stopped at ``max_runs``: what they did not reach is unknown.
     truncated: bool = False
-    # A walk ended in a runtime crash (#2763): the items after it are unknown.
-    crashed: bool = False
     # External items a walk answered from outside when it reached them
     # (``explore``'s ``prefill``): never presented, which is no skip.
     prefilled: set[str] = field(default_factory=set)
@@ -184,7 +183,7 @@ class Facts:
     @property
     def exhaustive(self) -> bool:
         """Whether every answer combination was walked to its end."""
-        return not self.truncated and not self.crashed and not self.looped
+        return not self.truncated and not self.looped
 
 
 class _Draw:
@@ -521,6 +520,7 @@ OUTSIDE_WRITES: dict[str, list[str]] = {
     "unverified_input": ['{y} = "x"\n{x} = abs({y})\n{y} = {n}', "{y} = None\n{x} = {y} + 1\n{x} = {n}"],
     "truth_value": ["{x} = {r} == 1", "{x} = {r} in [0, 1]", "{x} = not {r}", "{x} = {r} or {n}"],
     "row_alias": ['row = m.outcome[0]\nrow[0] = "x"', "row = m.outcome[0]\nrow[0] = {n}"],
+    "shape_store": ["g.outcome = {n}\n{x} = {n}", "m.outcome = {n}\n{x} = {n}", "m.outcome[0] = {n}\n{x} = {n}", "{c} = {n}\nm.outcome[1] = {n}", "g.outcome += [{n}]\n{x} = {n}", "{q}.outcome = [1, 2]\n{x} = {n}", "{y} = [1, 2]\n{q}.outcome = {y} * 0\n{x} = {n}", "{y} = [1]\n{q}.outcome = {y}\n{y} = {n}"],
     "cell_store": ["{c} = [1]", "{c} = None", "m.outcome[0] = [{n}]"],
 }
 
@@ -1867,18 +1867,6 @@ def explore(c: Case, max_runs: int = 400, prefill: dict[str, Any] | None = None)
         if facts.runs >= max_runs:
             facts.truncated = True
             return
-        try:
-            step(current, presented)
-        except ValueError as error:
-            # #2763: a codeBlock stored a list into a scalar answer, which the
-            # runtime refuses to read back. The walk ends where it crashed,
-            # and says nothing about the items after.
-            if "Question outcome must be scalar" not in str(error):
-                raise
-            facts.runs += 1
-            facts.crashed = True
-
-    def step(current: QMLState, presented: list[Any]) -> None:
         item = FlowProcessor.from_cached_state(current).get_current_item(current, backward=False)
         # An item the prefill answered on the way was reached and accepted
         # without being presented; one whose check refused it is asked.
@@ -2009,7 +1997,7 @@ def precision(lane: Any, seeds: Any, max_runs: int = 400, processor_of: Any = No
     condition left out with a finding) is not tight.
 
     What the walks cannot decide is left out of both numbers: a case in
-    which some walk did not complete (cut off, crashed, looped, or stopped
+    which some walk did not complete (cut off, looped, or stopped
     at an item that refuses every answer, after which what is asked is
     unknown); a Roster or capped-Group member, which the classifier never
     calls ALWAYS even where every walk asks it; and an external item, which a

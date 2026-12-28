@@ -140,9 +140,6 @@ msgstr ""
 msgid "Call to disallowed function: %(name)s"
 msgstr "Nem engedélyezett függvény hívása: %(name)s"
 
-msgid "Cannot navigate to this item"
-msgstr "Ehhez a kérdéshez most nem lehet ugrani"
-
 msgid "Code block error"
 msgstr "Hiba a kódblokkban"
 
@@ -300,9 +297,6 @@ msgstr "Egymástól függő kérdések egy darabszámkorlátos csoportban"
 msgid "Name that refers to nothing"
 msgstr "Semmire sem hivatkozó név"
 
-msgid "No previous item available"
-msgstr "Nincs előző kérdés"
-
 msgid "No respondent can complete the questionnaire"
 msgstr "Egyetlen válaszadó sem tudja kitölteni a kérdőívet"
 
@@ -410,9 +404,6 @@ msgstr "%(row_number)d. sor, %(column_number)d. oszlop: %(problem)s"
 msgid "Rows changed since the inventory described them"
 msgstr "A sorok megváltoztak, mióta a leltár leírta őket"
 
-msgid "Something went wrong on our side. Please try again in a moment."
-msgstr "Valami hiba történt nálunk. Kérjük, próbálja újra egy kis idő múlva."
-
 msgid "Supplied value ignored: it fails the answer check"
 msgstr "A megadott érték figyelmen kívül marad: nem megy át a válaszellenőrzésen"
 
@@ -424,24 +415,6 @@ msgstr "A megadott érték figyelmen kívül marad: a kérdés ismétlődő blok
 
 msgid "Supplied value ignored: the item takes no outside value"
 msgstr "A megadott érték figyelmen kívül marad: a kérdés nem fogad külső értéket"
-
-msgid "Survey completed"
-msgstr "A kérdőív kitöltése befejeződött"
-
-msgid "Survey finished successfully"
-msgstr "A kérdőívet sikeresen befejezte"
-
-msgid "Survey is already completed"
-msgstr "A kérdőív kitöltése már befejeződött"
-
-msgid "Survey is not completed, cannot resume"
-msgstr "A kérdőív nincs befejezve, ezért nem folytatható"
-
-msgid "Survey resumed but all items are completed"
-msgstr "A kérdőív kitöltése folytatható, de minden kérdésre válaszolt már"
-
-msgid "Survey resumed successfully"
-msgstr "A kérdőív kitöltése folytatható"
 
 #, python-format
 msgid "Syntax error on line %(line)s"
@@ -478,6 +451,16 @@ msgstr ""
 "dolgozik, és a következő változók értéke tört lett: %(variables)s. A "
 "törtet tartalmazó változókat a rendszer elvetette; a későbbi állapot "
 "hibás lehet."
+
+#, python-format
+msgid ""
+"The code block ran to its end, but it left a value these items cannot "
+"hold: %(items)s. Each got back its answer from before the code block; "
+"downstream state may be wrong."
+msgstr ""
+"A kódblokk végigfutott, de olyan értéket hagyott hátra, amely ezeknél a "
+"kérdéseknél nem megengedett: %(items)s. A rendszer mindegyiknél "
+"visszaállította a kódblokk előtti választ; a későbbi állapot hibás lehet."
 
 #, python-format
 msgid ""
@@ -547,27 +530,17 @@ msgstr "A kérdőív nem tölthető be"
 msgid "The questionnaire has no item inventory"
 msgstr "A kérdőívnek nincs kérdésleltára"
 
+msgid ""
+"The questionnaire's code stored a value this item cannot hold, so the "
+"value was removed and the item reads as unanswered; downstream state may "
+"be wrong."
+msgstr ""
+"A kérdőív kódja olyan értéket tárolt, amely ennél a kérdésnél nem "
+"megengedett, ezért a rendszer törölte az értéket, és a kérdést "
+"megválaszolatlannak tekinti; a későbbi állapot hibás lehet."
+
 msgid "This item takes no answer."
 msgstr "Itt nem adhat meg választ."
-
-msgid "This survey changed in another window. Reload to continue."
-msgstr ""
-"A kérdőív egy másik ablakban megváltozott. A folytatáshoz töltse be újra "
-"az oldalt."
-
-msgid ""
-"This survey is closed. Its organization has been sealed, so it is no "
-"longer accepting responses."
-msgstr ""
-"Ez a kérdőív lezárult. A szervezetét lezárták, ezért már nem fogad "
-"válaszokat."
-
-msgid ""
-"This survey was completed and cannot be reset. Use Back or Resume to "
-"change an answer."
-msgstr ""
-"Ezt a kérdőívet már kitöltötték, ezért nem állítható vissza. Egy válasz "
-"módosításához használja a Vissza vagy a Folytatás gombot."
 
 #, python-format
 msgid ""

@@ -20,14 +20,17 @@ Tests survey flow including:
   Z3 proved unreachable is never presented; a Range end, a matrix cell and a
   group's length are judged too (#1616); the convenience save is not refused
   but ignores an out-of-domain value; a codeBlock's malformed matrix write
-  fails in its block instead of wedging the walk
+  fails in its block instead of wedging the walk, as does a list stored into
+  a scalar answer or a scalar into a group or matrix (#2763), and a stored
+  walk that already holds such a value goes on without it and still asks an
+  item it had not shown; a row or cell changed in place is undone when the
+  block ends, an error in it included (#3099), with a `critical` record
 - `process_item` refuses an answer to an item whose gate decides False
   (#1768), its block's gate included, and leaves the walk untouched; an
   undecided gate lets it through, a conjunct deciding False refuses after an
   undecided one (and records no warning claiming the item was skipped), the
-  convenience save ignores it, an item already on the
-  path is never refused, and a forward jump cannot put a gated-out item on
-  the path
+  convenience save ignores it, and an item already on the
+  path is never refused
 - `process_item` refuses to record an untagged answer — `source` is required
 - The variable state is a chain (#1021): a re-answer that no longer assigns a
   variable or writes an outcome leaves it absent downstream; answering an
@@ -36,23 +39,19 @@ Tests survey flow including:
   contexts is upgraded to the same variables it read before
 """
 
+import json
 from pathlib import Path
 from typing import Any, Optional
 
 import pytest
 import yaml
-from askalot_qml.api import flow_service
-from askalot_qml.api.flow_service import FlowOutcome
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.models.qml_state import (
-    CHANNEL_WEB,
     SOURCE_RESPONDENT,
     SOURCE_SYNTHETIC,
     QMLState,
 )
-
-from tests.helpers.flow_walker import NavigationWalk
 
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures"
 
@@ -1122,6 +1121,171 @@ class TestSubmitRefusesOutOfDomain:
         processor.get_current_item(state)
 
 
+#: Asked before ``a`` of ``_QML_LIST_STORE``: the answers that are lists.
+_LIST_ANSWERS = (
+    "        - {id: g, kind: QuestionGroup, title: G, questions: [x, y], input: {control: Slider, min: 0, max: 9}}\n"
+    "        - {id: m, kind: MatrixQuestion, title: M, rows: [x], columns: [y, z],"
+    " input: {control: Slider, min: 0, max: 9}}\n"
+    "        - {id: s, kind: MatrixQuestion, title: S, rows: [x], columns: [y],"
+    " input: {control: Range, min: 0, max: 9}}\n"
+)
+_GIVEN = {"g": [1, 2], "m": [[1, 2]], "s": [[[2, 5]]]}
+
+
+def _answered_list_items(code: str) -> tuple[QMLState, FlowProcessor]:
+    """``g``, ``m`` and ``s`` answered (``_GIVEN``), then ``a``, whose
+    codeBlock is ``code``."""
+    qml = _QML_LIST_STORE.replace('"c.outcome = v * 0"', json.dumps(code)).replace(
+        "        - id: a\n", _LIST_ANSWERS + "        - id: a\n"
+    )
+    state = QMLState(QMLLoader().load_from_string(qml))
+    processor = FlowProcessor(state)
+    for given, value in (*_GIVEN.items(), ("a", 1)):
+        assert processor.get_current_item(state)["id"] == given
+        assert processor.process_item(state, given, value, source=SOURCE_RESPONDENT)["success"]
+    return state, processor
+
+
+_QML_LIST_STORE = """
+qmlVersion: "2.5"
+questionnaire:
+  title: List store
+  codeInit: "v = [1, 2]"
+  blocks:
+    - id: b1
+      items:
+        - id: a
+          kind: Question
+          title: A
+          codeBlock: "c.outcome = v * 0"
+          input: {control: Radio, labels: {1: A, 2: B}}
+        - {id: c, kind: Question, title: C, input: {control: Radio, labels: {1: A, 2: B}}}
+        - {id: z, kind: Question, title: Z, input: {control: Radio, labels: {1: A, 2: B}}}
+"""
+
+
+@pytest.mark.integration
+@pytest.mark.flow
+class TestAValueTheItemCannotHold:
+    """#2763: the store is refused in the block that makes it, so the walk goes
+    on; a walk an earlier engine saved with the list in it goes on too."""
+
+    def test_the_block_fails_and_the_walk_reaches_its_end(self):
+        state = QMLState(QMLLoader().load_from_string(_QML_LIST_STORE))
+        processor = FlowProcessor(state)
+
+        presented = []
+        for _ in range(3):
+            presented.append(processor.get_current_item(state)["id"])
+            assert processor.process_item(state, presented[-1], 1, source=SOURCE_RESPONDENT)["success"]
+            if presented == ["a"]:
+                assert state.get_item("c")["outcome"] is None
+
+        assert presented == ["a", "c", "z"]
+        assert processor.get_current_item(state)["isLast"]
+        assert [(w["item_id"], w["type"], w["severity"]) for w in state.get_warnings()] == [
+            ("a", "codeblock", "critical")
+        ]
+        assert "ValueError at line 1" in state.get_warnings()[0]["message"]
+
+    @pytest.mark.parametrize("item", ["g", "m"])
+    def test_a_scalar_for_a_list_answer_is_refused_and_healed_the_same_way(self, item):
+        """``g.outcome = 5`` on a group or a matrix: the block fails and the
+        answer stays; a stored walk that holds the scalar loses it, and a new
+        answer to the block's item gives the respondent's list back."""
+        state, processor = _answered_list_items(f"{item}.outcome = 5")
+        answer = _GIVEN[item]
+
+        assert state.get_item(item)["outcome"] == answer
+        assert [(w["item_id"], w["type"], w["severity"]) for w in state.get_warnings()] == [
+            ("a", "codeblock", "critical")
+        ]
+        assert processor.get_current_item(state)["id"] == "c"
+
+        state["warnings"] = []
+        state.get_item(item)["outcome"] = 5
+        state["history_state"][3]["outcome_undo"] = {item: [answer, True, 5, True]}
+        stored = QMLState(json.loads(json.dumps(state)))
+        processor = FlowProcessor.from_cached_state(stored)
+
+        assert stored.get_item(item)["outcome"] is None
+        assert [(w["item_id"], w["type"], w["severity"]) for w in stored.get_warnings()] == [
+            (item, "codeblock", "critical")
+        ]
+        assert processor.get_current_item(stored)["id"] == "c", "an item the walk showed is not asked again"
+        assert processor.process_item(stored, "c", 1, source=SOURCE_RESPONDENT)["success"]
+        assert processor.process_item(stored, "a", 2, source=SOURCE_RESPONDENT)["success"]
+        assert stored.get_item(item)["outcome"] == answer
+
+    @pytest.mark.parametrize(
+        ("code", "named"),
+        [
+            ("m.outcome[0] = 5", "m"),
+            ("m.outcome[0][0] = 7\nm.outcome[0] = [1]", "m"),
+            ("m.outcome.pop()", "m"),
+            ("g.outcome.append(3)\nm.outcome[0] = 5", "g, m"),
+            ("s.outcome[0][0] = [6, 5]", "s"),
+            ("s.outcome[0][0] = 5", "s"),
+            ("m = 5", "m"),
+            ("m = g", "m"),
+            ("del m", "m"),
+            ("g.outcome += [3]", None),
+            ("m.outcome[0] = 5\ns.outcome[0][0] = 5\nd = 1 // 0", None),
+        ],
+    )
+    def test_an_answer_changed_in_place_goes_back_when_the_block_ends(self, code, named):
+        """#3099: no write in place passes the setter, so the answers are
+        checked when the block ends, by itself (the warning names the items)
+        or on an error (``named`` None), and the walk goes on to its end."""
+        state, processor = _answered_list_items(code)
+
+        assert {item: state.get_item(item)["outcome"] for item in _GIVEN} == _GIVEN
+        (warning,) = state.get_warnings()
+        assert (warning["item_id"], warning["type"], warning["severity"]) == ("a", "codeblock", "critical")
+        if named:
+            assert f"cannot hold: {named}." in warning["message"]
+        else:
+            assert "The code block stopped with" in warning["message"]
+        for given in ("c", "z"):
+            assert processor.get_current_item(state)["id"] == given
+            assert processor.process_item(state, given, 1, source=SOURCE_RESPONDENT)["success"]
+        assert processor.get_current_item(state)["isLast"]
+
+    def test_a_cell_written_in_place_that_fits_stays(self):
+        state, _ = _answered_list_items("m.outcome[0][1] = 3\nm.outcome[0] = [4, m.outcome[0][1]]\ns.outcome[0][0] = [1, 6]")
+
+        assert state.get_item("m")["outcome"] == [[4, 3]] and state.get_item("s")["outcome"] == [[[1, 6]]]
+        assert state.get_warnings() == []
+
+    def test_a_stored_walk_that_holds_a_list_goes_on(self):
+        """``a``'s block put a list into ``c``, which held 1 and was not asked
+        yet: the list is gone with a record, ``c`` is asked, and a changed
+        answer to ``a`` still gives ``c`` the value it held back."""
+        state = QMLState(QMLLoader().load_from_string(_QML_LIST_STORE))
+        processor = FlowProcessor(state)
+        processor.get_current_item(state)
+        processor.process_item(state, "a", 1, source=SOURCE_RESPONDENT)
+        state["warnings"] = []
+        state.get_item("c").update(outcome=[], visited=True)
+        state["history_state"][0]["outcome_undo"] = {"c": [1, False, [], False]}
+
+        stored = QMLState(json.loads(json.dumps(state)))
+        whole = QMLState(json.loads(json.dumps(state)))
+        processor = FlowProcessor.from_cached_state(stored)
+        FlowProcessor(whole)
+
+        for cleaned in (stored, whole):
+            assert cleaned.get_item("c")["outcome"] is None
+            assert [(w["item_id"], w["type"], w["severity"]) for w in cleaned.get_warnings()] == [
+                ("c", "codeblock", "critical")
+            ]
+        FlowProcessor.from_cached_state(stored)
+        assert [w["count"] for w in stored.get_warnings()] == [1]
+        assert processor.get_current_item(stored)["id"] == "c"
+        assert processor.process_item(stored, "a", 2, source=SOURCE_RESPONDENT)["success"]
+        assert stored.get_item("c")["outcome"] == 1
+
+
 _QML_GATED = """
 qmlVersion: "2.5"
 questionnaire:
@@ -1235,24 +1399,6 @@ class TestSubmitRefusesAGatedOutItem:
         assert state.get_item("q_a")["outcome"] == 2
 
         assert processor.process_item(state, "q_b", 6, source=SOURCE_SYNTHETIC)["success"] is True
-
-    def test_a_forward_jump_cannot_put_a_gated_out_item_on_the_path(self):
-        """A forward navigate-to-item puts its target in history, where no
-        gate is judged again, so the jump judges the target's own gate."""
-        state, processor = self._state(2)
-        processor.get_current_item(state)
-        processor.process_item(state, "q_opt", 4, source=SOURCE_SYNTHETIC)
-
-        step = flow_service.compute_navigate_to_item(
-            NavigationWalk(state), None, target_item_id="q_b", source=SOURCE_RESPONDENT,
-            channel=CHANNEL_WEB, external_input_resolver=None,
-        )
-
-        assert step.outcome is FlowOutcome.NAVIGATION_REFUSED
-        assert "q_b" not in state.get_history()
-        assert processor.process_item(state, "q_b", 5, source=SOURCE_SYNTHETIC)["reason"] == (
-            "precondition_not_met"
-        )
 
 
 def _conditional_state(init: str = "") -> QMLState:

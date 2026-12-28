@@ -18,6 +18,8 @@ This test suite verifies the U2 deliverable from the Roster plan
      compatibility with the four enumerated callsites that iterate strings.
      Legacy state with `history` but no `history_iter_key` is back-filled
      on construct — no Alembic migration required.
+     `remove_values_no_answer_holds()` takes a list out of a one-value
+     Question's stored cell and names the item (#2763); a Range's pair stays.
   4. `reset()` clears all roster runtime state (parallel to history clear).
   5. ItemProxy gains a dict-shaped `outcomes` attribute keyed by label_key
      when constructed with `roster_outcomes_for_block` AND the item carries
@@ -197,6 +199,23 @@ class TestRosterOutcomeStorage:
         # iter 4 sets only q_notes — q_satisfaction skipped (precondition false on this iter).
         state.set_roster_outcome("per_meal", 4, "q_notes", "great")
         assert state.get_roster_outcomes_for_item("per_meal", "q_satisfaction") == {1: 4}
+
+    def test_a_list_stored_in_a_scalar_items_cell_is_removed(self):
+        """#2763: a stored walk's cells lose a list a one-value Question and a
+        scalar a group cannot hold, each item is named once, and a Range's pair
+        and a short group list stay."""
+        items = [
+            {"id": "q", "blockId": "r1", "kind": "Question", "input": {"control": "Slider"}},
+            {"id": "span", "blockId": "r1", "kind": "Question", "input": {"control": "Range"}},
+            {"id": "g", "blockId": "r1", "kind": "QuestionGroup", "questions": ["a", "b"], "input": {}},
+        ]
+        cells = {"r1": {"1": {"q": [1, 2], "span": [0, 5]}, "2": {"q": {"a": 1}}, "4": {"q": 3, "g": 5}, "8": {"g": [1]}}}
+        state = QMLState({"items": items, "blocks": [{"id": "r1", "kind": "Roster"}], "roster_outcomes": cells})
+
+        assert state.remove_values_no_answer_holds() == ["q", "g"]
+
+        assert state["roster_outcomes"] == {"r1": {1: {"span": [0, 5]}, 2: {}, 4: {"q": 3}, 8: {"g": [1]}}}
+        assert state.remove_values_no_answer_holds() == []
 
 
 # ---------------------------------------------------------------------------

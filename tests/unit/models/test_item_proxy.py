@@ -7,6 +7,8 @@ The contract:
 - Question      → bare scalar (int | float | str | bool | None).
                   Checkbox: bitmask int (already reduced upstream by the input
                   boundary parser; ItemProxy does NOT coerce list → bitmask).
+                  A codeBlock's `q.outcome = <no scalar>` is refused where it
+                  is written and the earlier answer stays (#2763).
 - QuestionGroup → List[Any], one cell per entry of the item's `questions`
                   (None pads short answers; a longer list raises, #1616).
 - MatrixQuestion→ List[List[Any]] sized by the item's `rows` × `columns`
@@ -25,7 +27,7 @@ Loud failure on legacy dict shapes:
 - Any shape mismatch → ValueError.
 
 `to_outcome()` returns the storage shape: self.outcome, except a Range cell
-(or a RangeValue a codeBlock put on a non-Range item) becomes its
+(or a RangeValue a codeBlock put in a group's cell) becomes its
 `[low, high]` pair.
 """
 
@@ -102,6 +104,24 @@ class TestQuestionShape(unittest.TestCase):
         }
         with self.assertRaises(ValueError):
             ItemProxy(item)
+
+    def test_a_list_stored_into_a_scalar_answer_is_refused_at_the_write(self):
+        """#2763: the setter refuses what the next proxy build would, for every
+        control that holds one value, and names the type but never the value."""
+        other = ItemProxy({"id": "o", "kind": "Question", "outcome": 1, "input": {"control": "Radio"}})
+        for control in ("Radio", "Dropdown", "Editbox", "Slider", "Switch", "Textarea", "Checkbox"):
+            proxy = ItemProxy({"id": "q1", "kind": "Question", "outcome": 1, "input": {"control": control}})
+            for value in ([7919], [], {"k": 7919}, (7919,), {7919}, RangeValue(1, 7919), other):
+                with self.subTest(control=control, value=type(value).__name__):
+                    with self.assertRaises(ValueError) as exc:
+                        proxy.outcome = value
+                    self.assertIn("must be scalar", str(exc.exception))
+                    self.assertIn("'q1'", str(exc.exception))
+                    self.assertNotIn("7919", str(exc.exception))
+                    self.assertEqual(proxy.outcome, 1)
+            for value in (None, True, 3, "x"):
+                proxy.outcome = value
+                self.assertEqual(proxy.outcome, value)
 
     def test_legacy_dict_raises(self):
         """Legacy {"_": value} reaches Question's from_outcome → ValueError."""
@@ -428,6 +448,31 @@ class TestRangeShape(unittest.TestCase):
             ItemProxy(_range_matrix([[[0, 1]] * 4] * 4))
         self.assertIn("row count 4", str(exc.exception))
 
+    def test_a_scalar_stored_into_a_list_answer_is_refused_at_the_write(self):
+        """#2763: no group or matrix holds a bare value or a dict; None, a short
+        group list, the whole matrix and a cell written in place still do."""
+        shapes = {
+            "QuestionGroup": ({"questions": ["a", "b"]}, [1, 2], ([3], [3, 4], None)),
+            "MatrixQuestion": ({"rows": ["r"], "columns": ["a", "b"]}, [[1, 2]], ([[3, 4]], [[None, 4]], None)),
+        }
+        for kind, (keys, answer, legitimate) in shapes.items():
+            for control in ("Slider", "Range"):
+                stored = answer if control == "Slider" else None
+                proxy = ItemProxy({"id": "x1", "kind": kind, **keys, "outcome": stored, "input": {"control": control}})
+                for value in (7919, "7919", True, {"k": 7919}):
+                    with self.subTest(kind=kind, control=control, value=type(value).__name__):
+                        with self.assertRaises(ValueError) as exc:
+                            proxy.outcome = value
+                        self.assertIn("'x1'", str(exc.exception))
+                        self.assertNotIn("7919", str(exc.exception))
+                        self.assertEqual(proxy.outcome, stored)
+            proxy = ItemProxy({"id": "x1", "kind": kind, **keys, "outcome": answer, "input": {"control": "Slider"}})
+            (proxy.outcome if kind == "QuestionGroup" else proxy.outcome[0])[1] = 9
+            self.assertEqual(proxy.to_outcome(), [1, 9] if kind == "QuestionGroup" else [[1, 9]])
+            for value in legitimate:
+                proxy.outcome = value
+                self.assertEqual(proxy.to_outcome(), value)
+
     def test_a_malformed_list_write_is_refused_at_the_write(self):
         """#1616: a codeBlock's group / matrix assignment is shape-checked by
         the setter, so it fails where it was written."""
@@ -473,13 +518,18 @@ class TestRangeShape(unittest.TestCase):
         self.assertEqual(proxy.outcome, RangeValue(2, 8))
         self.assertNotEqual(proxy.outcome, None)
 
-    def test_a_range_value_assigned_to_another_item_is_stored_as_a_pair(self):
-        """``other.outcome = q.outcome`` on a non-Range item stores the pair, so
-        no dataclass reaches the JSON survey state."""
+    def test_a_range_value_is_refused_as_a_groups_answer_and_stored_as_a_pair_in_its_cell(self):
+        """``group.outcome = q.outcome`` is no answer of a group (#2763), and
+        ``group.outcome[0] = q.outcome`` stores the pair, so no dataclass
+        reaches the JSON survey state."""
         source = ItemProxy(_range_question([2, 8]))
-        other = ItemProxy({"id": "q_copy", "kind": "Question", "outcome": None, "input": {}})
-        other.outcome = source.outcome
-        self.assertEqual(other.to_outcome(), [2, 8])
+        other = ItemProxy(
+            {"id": "qg", "kind": "QuestionGroup", "questions": ["a", "b"], "outcome": [1, 2], "input": {}}
+        )
+        with self.assertRaises(ValueError):
+            other.outcome = source.outcome
+        other.outcome[0] = source.outcome
+        self.assertEqual(other.to_outcome(), [[2, 8], 2])
 
 
 @pytest.mark.unit

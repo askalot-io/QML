@@ -141,9 +141,6 @@ msgstr ""
 msgid "Call to disallowed function: %(name)s"
 msgstr "Llamada a una función no permitida: %(name)s"
 
-msgid "Cannot navigate to this item"
-msgstr "No se puede ir a este elemento"
-
 msgid "Code block error"
 msgstr "Error en el bloque de código"
 
@@ -301,9 +298,6 @@ msgstr "Elementos de un grupo con límite que dependen entre sí"
 msgid "Name that refers to nothing"
 msgstr "Nombre que no hace referencia a nada"
 
-msgid "No previous item available"
-msgstr "No hay ningún elemento anterior"
-
 msgid "No respondent can complete the questionnaire"
 msgstr "Ningún encuestado puede completar el cuestionario"
 
@@ -413,9 +407,6 @@ msgstr "Fila %(row_number)d, columna %(column_number)d: %(problem)s"
 msgid "Rows changed since the inventory described them"
 msgstr "Las filas cambiaron desde que el inventario las describió"
 
-msgid "Something went wrong on our side. Please try again in a moment."
-msgstr "Algo ha fallado por nuestra parte. Vuelva a intentarlo en unos momentos."
-
 msgid "Supplied value ignored: it fails the answer check"
 msgstr "Valor proporcionado ignorado: no supera la comprobación de respuesta"
 
@@ -427,24 +418,6 @@ msgstr "Valor proporcionado ignorado: el elemento está en un bloque repetido"
 
 msgid "Supplied value ignored: the item takes no outside value"
 msgstr "Valor proporcionado ignorado: el elemento no admite valores externos"
-
-msgid "Survey completed"
-msgstr "Encuesta completada"
-
-msgid "Survey finished successfully"
-msgstr "Encuesta finalizada correctamente"
-
-msgid "Survey is already completed"
-msgstr "La encuesta ya está completada"
-
-msgid "Survey is not completed, cannot resume"
-msgstr "La encuesta no está completada; no se puede reanudar"
-
-msgid "Survey resumed but all items are completed"
-msgstr "Encuesta reanudada, pero todos los elementos están completados"
-
-msgid "Survey resumed successfully"
-msgstr "Encuesta reanudada correctamente"
 
 #, python-format
 msgid "Syntax error on line %(line)s"
@@ -481,6 +454,17 @@ msgstr ""
 "trabaja con números enteros y estos nombres dieron una fracción: "
 "%(variables)s. Se descartó toda variable que contenía una fracción; el "
 "estado posterior puede ser incorrecto."
+
+#, python-format
+msgid ""
+"The code block ran to its end, but it left a value these items cannot "
+"hold: %(items)s. Each got back its answer from before the code block; "
+"downstream state may be wrong."
+msgstr ""
+"El bloque de código se ejecutó hasta el final, pero dejó un valor que "
+"estos elementos no admiten: %(items)s. Cada uno recuperó la respuesta que "
+"tenía antes del bloque de código; el estado posterior puede ser "
+"incorrecto."
 
 #, python-format
 msgid ""
@@ -552,25 +536,17 @@ msgstr "No se pudo cargar el cuestionario"
 msgid "The questionnaire has no item inventory"
 msgstr "El cuestionario no tiene inventario de elementos"
 
+msgid ""
+"The questionnaire's code stored a value this item cannot hold, so the "
+"value was removed and the item reads as unanswered; downstream state may "
+"be wrong."
+msgstr ""
+"El código del cuestionario guardó un valor que este elemento no admite, "
+"por lo que se eliminó el valor y el elemento figura como no respondido; "
+"el estado posterior puede ser incorrecto."
+
 msgid "This item takes no answer."
 msgstr "Aquí no se admite respuesta."
-
-msgid "This survey changed in another window. Reload to continue."
-msgstr "Esta encuesta cambió en otra ventana. Vuelva a cargar para continuar."
-
-msgid ""
-"This survey is closed. Its organization has been sealed, so it is no "
-"longer accepting responses."
-msgstr ""
-"Esta encuesta está cerrada. Su organización ha sido sellada, por lo que "
-"ya no acepta respuestas."
-
-msgid ""
-"This survey was completed and cannot be reset. Use Back or Resume to "
-"change an answer."
-msgstr ""
-"Esta encuesta se completó y no se puede restablecer. Utilice Atrás o "
-"Reanudar para cambiar una respuesta."
 
 #, python-format
 msgid ""

@@ -9,6 +9,8 @@ from typing import Any, NotRequired, TypedDict
 
 from askalot_common.i18n import N_, Paragraph, Sentence, gettext
 
+from askalot_qml.models.item_proxy import shape_fault
+
 
 def _now_ms() -> int:
     """Wall-clock epoch milliseconds — the timing log's only clock.
@@ -541,6 +543,50 @@ class QMLState(dict):
         while len(self["history_state"]) < history_len:
             self["history_state"].append(self._clone_entry(self["history_state"][-1:]))
         del self["history_state"][history_len:]
+
+    def remove_values_no_answer_holds(self) -> list[str]:
+        """Take every value its item cannot hold (``shape_fault``) out of the
+        answers of a stored state, and name the items (#2763).
+
+        ``ItemProxy`` refuses such a value where a codeBlock assigns it, so only
+        a walk saved by an engine that let it through holds one, and every step
+        of that walk would raise while building the item's proxy. The item reads
+        as unanswered, and the caller records it (``FlowProcessor``). The Roster
+        cells and both sides of the undo log go with it, so neither a re-entered
+        iteration nor a step back restores the value, and a step back still
+        finds its own write and restores the answer the code replaced. An item
+        the walk never showed is unvisited again: only the write had marked it
+        visited, and with the value gone it is still to be asked."""
+        removed: dict[str, None] = {}
+
+        def kept(item_id: str, value: Any) -> Any:
+            item = self.get_item(item_id)
+            if item is None or shape_fault(item, value) is None:
+                return value
+            removed[item_id] = None
+            return None
+
+        shown = set(self.get_history_with_iter())
+        walked = {(self.get_item(item_id) or {}).get("_roster_block_id") for item_id, _ in shown}
+        for item in self.get_items():
+            if kept(item.get("id"), item.get("outcome")) is item.get("outcome"):
+                continue
+            item["outcome"] = None
+            block_id = item.get("_roster_block_id")
+            iter_key = self.get_current_roster_iter(block_id) if block_id else None
+            # After its pass a Roster item's flag says the pass is over; before
+            # it, only the write had set the flag.
+            over = block_id is not None and iter_key is None and block_id in walked
+            if (item["id"], iter_key) not in shown and not over:
+                item["visited"] = False
+        for iterations in self["roster_outcomes"].values():
+            for cells in iterations.values():
+                for item_id in [i for i, value in cells.items() if kept(i, value) is not value]:
+                    del cells[item_id]
+        for entry in self["history_state"]:
+            for item_id, undo in entry["outcome_undo"].items():
+                undo[0], undo[2] = kept(item_id, undo[0]), kept(item_id, undo[2])
+        return list(removed)
 
     def _upgrade_item_contexts(self) -> None:
         """Build the state chain for a survey persisted with per-item contexts.

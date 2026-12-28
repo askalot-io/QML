@@ -31,9 +31,15 @@ prefill, `answer_refusal` for every answer, #1757).
 it: a codeBlock's `q.outcome = [a, b]` (the one Range write form) becomes a
 `RangeValue` at once, so the block can read `q.outcome.low` next, and a
 malformed pair is refused at the write. Roster `outcomes[K]` cells read the
-same way for every Range kind. **`to_outcome()` is the storage shape**, and
-every write-back goes through it, the Roster snapshot included, so a dataclass
-never reaches `qml_state`.
+same way for every Range kind. **It refuses a value of another shape too
+(#1616, #2763, `shape_fault`)**: a list, a dict or a `RangeValue` for a
+one-value Question, a scalar or a list of the wrong size for a QuestionGroup or
+a MatrixQuestion. The block that assigns it fails there (`critical`); a list
+changed in place never passes the setter, so the runner checks every answer
+once more when the block ends (`can_store`, #3099). The state never holds a value the next proxy build refuses. The Z3 builder counts
+such a statement as one that may stop its block. **`to_outcome()` is the
+storage shape**, and every write-back goes through it, the Roster snapshot
+included, so a dataclass never reaches `qml_state`.
 
 `from_outcome` rejects legacy dict shapes (`{"_": v}`, `{"_0": v}`,
 `{"_0_0": v}`) with ValueError — feedback_no_silent_fallbacks. Callers
@@ -52,7 +58,43 @@ shaped `outcomes` attribute keyed by label_key (the bit value 1, 2, 4,
 FlowProcessor's snapshot/restore layer — not via this proxy.
 """
 
+from collections.abc import Mapping
 from typing import Any
+
+
+def shape_fault(item: Mapping[str, Any], value: Any) -> str | None:
+    """Why ``item`` cannot hold an answer of ``value``'s shape, or ``None`` when it can.
+
+    One value for a Question that is no Range, a list of at most one cell per
+    question for a QuestionGroup, ``rows`` lists of ``columns`` cells for a
+    MatrixQuestion (#1616, #2763); ``None`` fits every kind. A Range pair is
+    ``controls.range_value``'s to judge, and a cell's value the domain's. The
+    text names types and sizes, never the value, which may be an answer.
+    """
+    from askalot_qml.core.controls import answer_shape
+
+    if value is None:
+        return None
+    kind, got = item.get("kind"), type(value).__name__
+    if kind == "Question":
+        if (item.get("input") or {}).get("control") == "Range" or isinstance(value, (bool, int, float, str)):
+            return None
+        return f"Question outcome must be scalar (int|float|str|bool|None); got {got}"
+    shape = answer_shape(item)
+    if kind == "QuestionGroup":
+        if not isinstance(value, list):
+            return f"QuestionGroup outcome must be a list; got {got}"
+        if shape and len(value) > shape[0]:
+            return f"QuestionGroup outcome list length {len(value)} exceeds its {shape[0]} questions"
+    if kind == "MatrixQuestion":
+        if not isinstance(value, list) or not all(isinstance(row, list) for row in value):
+            return f"MatrixQuestion outcome must be List[List[Any]]; got {got}"
+        if shape and len(value) != shape[0]:
+            return f"MatrixQuestion outcome row count {len(value)} does not match expected {shape[0]}"
+        for index, row in enumerate(value):
+            if shape and len(row) != shape[1]:
+                return f"MatrixQuestion outcome row {index} has {len(row)} cells; expected {shape[1]}"
+    return None
 
 
 class ItemProxy:
@@ -129,45 +171,38 @@ class ItemProxy:
 
     @outcome.setter
     def outcome(self, value: Any) -> None:
-        """A Range item holds its read shape whoever assigns it.
+        """A Range item holds its read shape, and every item only a value of its
+        own shape, whoever assigns it.
 
         The proxy's own setters assign ``RangeValue`` cells already; a codeBlock
         assigns the write form, ``q.outcome = [a, b]``. Converting here means
         the same block can read ``q.outcome.low`` straight after writing, and a
-        malformed pair is refused at the write, inside the block that made it.
+        malformed pair, or a value of another shape, is refused at the write,
+        inside the block that made it.
         """
-        self._check_list_shape(value)
+        self._refuse_misshapen(value)
         self._outcome = (
             self._map_range_cells(value, self._range_cell) if self._is_range() else value
         )
 
-    def _check_list_shape(self, value: Any) -> None:
-        """Refuse a group or matrix value whose shape is not the item's (#1616).
+    def _refuse_misshapen(self, value: Any) -> None:
+        """Raise for a value the item cannot hold (``shape_fault``): at the
+        write, so a codeBlock that assigns one fails there (a ``critical``
+        codeblock warning) instead of storing what every later proxy build
+        refuses."""
+        fault = shape_fault(self._item, value)
+        if fault:
+            raise ValueError(f"{fault} for item {self.id!r}")
 
-        Here, at the write, so a codeBlock that assigns ``m.outcome = [[1, 2]]``
-        to a 3 x 2 matrix fails in that block (a ``critical`` codeblock warning)
-        instead of being stored and then refused by every later proxy build.
-        """
-        if not isinstance(value, list):
-            return
-        from askalot_qml.core.controls import answer_shape
-
-        shape = answer_shape(self._item)
-        if shape is None:
-            return
-        if self.kind == "QuestionGroup" and len(value) > shape[0]:
-            raise ValueError(
-                f"QuestionGroup outcome list length {len(value)} exceeds its "
-                f"{shape[0]} questions for item {self.id!r}"
-            )
-        if self.kind == "MatrixQuestion" and (
-            len(value) != shape[0]
-            or any(not isinstance(row, list) or len(row) != shape[1] for row in value)
-        ):
-            raise ValueError(
-                f"MatrixQuestion outcome is not {shape[0]} rows of {shape[1]} cells "
-                f"for item {self.id!r}"
-            )
+    def can_store(self, held: ItemProxy) -> bool:
+        """Whether this item's next proxy would read back what *held*'s answer
+        is stored as: ``shape_fault`` and the Range pair rule, judged where
+        they are applied, so the two never drift."""
+        try:
+            ItemProxy({**self._item, "outcome": held.to_outcome()})
+        except ValueError:
+            return False
+        return True
 
     def _map_range_cells(self, value: Any, cell: Any) -> Any:
         """Apply ``cell(value, where)`` to every Range cell of a ``value`` shaped like this kind."""
@@ -206,76 +241,33 @@ class ItemProxy:
             self.outcome = None
 
     def _set_question_outcome(self, outcome: Any) -> None:
-        if outcome is None:
-            self.outcome = None
-            return
-        if self._is_range():
-            self.outcome = outcome  # the setter turns it into a RangeValue
-            return
-        if isinstance(outcome, (bool, int, float, str)):
-            self.outcome = self._coerce_outcome(outcome)
-            return
-        raise ValueError(
-            f"Question outcome must be scalar (int|float|str|bool|None); "
-            f"got {type(outcome).__name__} for item {self.id!r}"
-        )
+        # The setter turns a Range pair into a RangeValue, and refuses a value
+        # that is no scalar for any other Question.
+        self.outcome = outcome if self._is_range() else self._coerce_outcome(outcome)
 
     def _set_question_group_outcome(self, outcome: Any) -> None:
+        self._refuse_misshapen(outcome)
         if outcome is None:
             self.outcome = None
             return
-        if not isinstance(outcome, list):
-            raise ValueError(
-                f"QuestionGroup outcome must be a list; got "
-                f"{type(outcome).__name__} for item {self.id!r}"
-            )
         # The sub-questions are the item's own ``questions`` list (#1616); a
         # Group has no ``input.count`` (``count`` is a Block property).
         from askalot_qml.core.controls import answer_shape
 
         shape = answer_shape(self._item)
-        count = shape[0] if shape else None
-        if count is not None and len(outcome) > count:
-            raise ValueError(
-                f"QuestionGroup outcome list length {len(outcome)} exceeds its "
-                f"{count} questions for item {self.id!r}"
-            )
         # A Range cell is left to the setter, which turns each into a RangeValue.
         coerced: list[Any] = (
             list(outcome) if self._is_range() else [self._coerce_outcome(v) for v in outcome]
         )
         # Pad short lists with None, one cell per question.
-        if count is not None and len(coerced) < count:
-            coerced.extend([None] * (count - len(coerced)))
+        if shape:
+            coerced.extend([None] * (shape[0] - len(coerced)))
         self.outcome = coerced
 
     def _set_matrix_outcome(self, outcome: Any) -> None:
-        if outcome is None:
-            self.outcome = None
-            return
-        if not isinstance(outcome, list) or not all(isinstance(r, list) for r in outcome):
-            raise ValueError(
-                f"MatrixQuestion outcome must be List[List[Any]]; got "
-                f"{type(outcome).__name__} for item {self.id!r}"
-            )
-        # ``rows`` / ``columns`` sit on the item, not under ``input`` (#1616).
-        from askalot_qml.core.controls import answer_shape
-
-        shape = answer_shape(self._item)
-        expected_rows, expected_cols = shape if shape else (None, None)
-        if expected_rows is not None and len(outcome) != expected_rows:
-            raise ValueError(
-                f"MatrixQuestion outcome row count {len(outcome)} does not match "
-                f"expected {expected_rows} for item {self.id!r}"
-            )
-        for r_idx, row in enumerate(outcome):
-            if expected_cols is not None and len(row) != expected_cols:
-                raise ValueError(
-                    f"MatrixQuestion outcome row {r_idx} has {len(row)} cells; "
-                    f"expected {expected_cols} for item {self.id!r}"
-                )
-        if self._is_range():
-            self.outcome = outcome  # the setter turns each cell into a RangeValue
+        self._refuse_misshapen(outcome)
+        if outcome is None or self._is_range():
+            self.outcome = outcome  # the setter turns each Range cell into a RangeValue
             return
         self.outcome = [[self._coerce_outcome(v) for v in row] for row in outcome]
 
@@ -337,7 +329,8 @@ class ItemProxy:
         between reading and storing lives here: a Range cell is read as a
         ``RangeValue`` and stored as ``[low, high]``. Any other item is
         returned as the proxy holds it, except that a ``RangeValue`` a codeBlock
-        assigned to it (``other.outcome = q.outcome``) is stored as its pair.
+        put in a cell of it (``group.outcome[0] = q.outcome``) is stored as its
+        pair.
         """
         if not self._is_range():
             from askalot_qml.core.controls import stored_shape

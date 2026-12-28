@@ -7,11 +7,11 @@ Import from the specific submodule you need:
     from askalot_qml.core import QMLLoader, FlowProcessor, ValidationProcessor
     from askalot_qml.z3 import StaticBuilder
     from askalot_qml.models import ItemProxy, QMLState
-    from askalot_qml.api import create_validation_blueprint, create_flow_blueprint
+    from askalot_qml.api import create_validation_blueprint
     from askalot_qml.schema import SCHEMA_PATH
 """
 
-__version__ = "1.168.0"
+__version__ = "1.170.0"
 
 # Registers this package's translation catalog on any askalot_qml import, so a
 # service never has to remember to: a word askalot_qml owns reaches a page

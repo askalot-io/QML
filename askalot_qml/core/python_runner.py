@@ -11,6 +11,7 @@ code): a syntax error names its line, any other validation fault its class.
 """
 
 import ast
+import copy
 import functools
 import re
 from types import CodeType, SimpleNamespace
@@ -33,13 +34,22 @@ class CodeExecutionError(Exception):
     ``fractional`` names the variables and item proxies a block that ran to
     its end left holding a fraction (#1813), empty for a block that raised:
     names from the author's code, never their values, so a warning may carry
-    them (#2190).
+    them (#2190). ``misshapen`` names, the same way, the items such a block
+    left holding a value they cannot hold (#3099).
     """
 
-    def __init__(self, message: str, local_env: dict, *, fractional: tuple[str, ...] = ()):
+    def __init__(
+        self,
+        message: str,
+        local_env: dict,
+        *,
+        fractional: tuple[str, ...] = (),
+        misshapen: tuple[str, ...] = (),
+    ):
         super().__init__(message)
         self.local_env = local_env
         self.fractional = fractional
+        self.misshapen = misshapen
 
 
 class CodeRefused(ValueError):
@@ -247,7 +257,7 @@ class PythonRunner:
         _forbidden_nodes (set): Set of AST node types that are disallowed.
         _forbidden_attrs (set): Set of attribute patterns that are disallowed.
     Methods:
-        safe_print(*args, **kwargs): A wrapper around the built-in print function that prefixes output.
+        safe_print(*args, **kwargs): Author code's print: captures the text for the caller and writes it to no stream.
         run_code(code: str, /, **kwargs) -> dict: Safely executes Python code string in restricted environment.
         eval_expr(expr: str, /, **kwargs) -> bool: Safely evaluates Python expression and returns boolean result.
         validate_code(code: str) -> Optional[Sentence]: Validates code for safety using AST analysis.
@@ -442,7 +452,10 @@ class PythonRunner:
         }
 
     def safe_print(self, *args, **kwargs):
-        """A safe wrapper around the built-in print function that captures output"""
+        """What author code's ``print`` runs: the text goes to ``captured_output``
+        alone (``process_item`` returns it as ``output``), never to the process's
+        own streams. An author prints answers, and a container's stdout is
+        shipped to the logs (#2860)."""
         # Convert args to string and join them
         output_str = " ".join(str(arg) for arg in args)
 
@@ -452,9 +465,6 @@ class PythonRunner:
 
         # Capture the output
         self.captured_output.append(output_str)
-
-        # Also print to console for debugging
-        print("print:", output_str, **kwargs)
 
     def validate_code(self, code: str) -> Sentence | None:
         """
@@ -661,6 +671,7 @@ class PythonRunner:
             # A fraction already in the input (a value stored before #1813)
             # is not this block's doing; only one it makes is refused.
             held_before = {name for name, value in local_env.items() if fraction_in(value)}
+            answers_before = self._answers_of(local_env)
 
             # Execute the code safely
             try:
@@ -691,6 +702,7 @@ class PythonRunner:
                 # interpreter's additions inside the contract.
                 local_env["__output__"] = self.captured_output
                 self._strip_interpreter_bookkeeping(local_env)
+                self._restore_misshapen(local_env, answers_before)
                 self._drop_fractions(local_env, held_before)
                 # The failure is raised rather than reported through a key in
                 # the returned environment: a returned environment is
@@ -701,7 +713,15 @@ class PythonRunner:
             # Add the captured output to the environment
             local_env["__output__"] = self.captured_output
             self._strip_interpreter_bookkeeping(local_env)
+            misshapen = self._restore_misshapen(local_env, answers_before)
             fractional = self._drop_fractions(local_env, held_before)
+            if misshapen:
+                raise CodeExecutionError(
+                    f"{', '.join(map(repr, misshapen))} cannot hold the value the code left in them",
+                    local_env,
+                    fractional=tuple(fractional),
+                    misshapen=tuple(misshapen),
+                )
             if fractional:
                 raise CodeExecutionError(
                     f"QML arithmetic is whole numbers: {', '.join(map(repr, fractional))} "
@@ -710,6 +730,45 @@ class PythonRunner:
                     fractional=tuple(fractional),
                 )
             return local_env
+
+    @staticmethod
+    def _answers_of(env: dict) -> dict[str, tuple[Any, Any]]:
+        """Every item proxy in *env* with a copy of its answer: a block may
+        write a row or a cell of a list answer in place."""
+        from askalot_qml.models.item_proxy import ItemProxy
+
+        return {
+            name: (value, copy.deepcopy(value.outcome))
+            for name, value in env.items()
+            if isinstance(value, ItemProxy)
+        }
+
+    @staticmethod
+    def _restore_misshapen(env: dict, answers_before: dict[str, tuple[Any, Any]]) -> list[str]:
+        """Give every item the block left with a value it cannot hold its
+        answer from before the block, and name it (#3099).
+
+        The ``outcome`` setter refuses such a value where it is assigned; a
+        write that changes the answer's list in place (``m.outcome[0] = 5``,
+        ``g.outcome += [3]``, which changes the list before the setter refuses
+        it) is seen only here, whether the block ran to its end or not. An
+        item's name bound to something else is judged by what the flow would
+        store from it: another item's answer the item can hold stays, anything
+        else gives the name its own item back."""
+        from askalot_qml.models.item_proxy import ItemProxy
+
+        found: list[str] = []
+        for name, (proxy, before) in answers_before.items():
+            if proxy.outcome is not before and not proxy.can_store(proxy):
+                proxy.outcome = before
+                found.append(name)
+        for name, (proxy, _) in answers_before.items():
+            bound = env.get(name)
+            if bound is not proxy and not (isinstance(bound, ItemProxy) and proxy.can_store(bound)):
+                env[name] = proxy
+                if name not in found:
+                    found.append(name)
+        return found
 
     @staticmethod
     def _drop_fractions(env: dict, held_before: set[str]) -> list[str]:
