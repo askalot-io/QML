@@ -1350,24 +1350,6 @@ class TestSwitchLabelNormalization(unittest.TestCase):
         self.assertIn(True, spec)
         self.assertNotIn("on", spec)
 
-    def test_shipped_template_switches_carry_no_boolean_keys(self):
-        """No Switch in the bundled all-controls template keeps a coerced key.
-
-        The template also spells Switch labels ``left``/``right`` (its QuestionGroup
-        and Matrix rows), which YAML leaves as strings; those pass through as-is.
-        """
-        from importlib.resources import files
-
-        text = (files("askalot_common") / "assets" / "questionnaires" / "all-controls.qml").read_text()
-        data = QMLLoader().load_from_string(text)
-        switches = {
-            i["id"]: i["input"] for i in data["items"] if i.get("input", {}).get("control") == "Switch"
-        }
-        self.assertTrue(switches)
-        for item_id, spec in switches.items():
-            self.assertFalse({True, False} & set(spec), item_id)
-        self.assertTrue(any({"on", "off"} <= set(spec) for spec in switches.values()))
-
 
 @pytest.mark.integration
 class TestExternalItemFlag(unittest.TestCase):

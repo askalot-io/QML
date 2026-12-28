@@ -33,16 +33,15 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from askalot_common.i18n import N_, gettext
-
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.core.validation_processor import ValidationProcessor
+from askalot_qml.messages import N_
 from askalot_qml.models import QMLState
 
 #: Every validation issue ``type`` the gate can report, with the words a page
 #: shows for it (#2166). The type is the stable machine identifier agents and
-#: the editor read; the label is a msgid, translated where a page prints it
-#: (:func:`issue_type_label`). The issue ``message`` stays the engine's English
+#: the editor read; the label is a msgid, translated where a page prints it.
+#: The issue ``message`` stays the engine's English
 #: detail for the editor's report and agents.
 ISSUE_TYPE_LABELS: dict[str, str] = {
     "load_error": N_("The questionnaire could not be loaded"),
@@ -89,16 +88,6 @@ ISSUE_TYPE_LABELS: dict[str, str] = {
     "unknown_kpi": N_("Inventory entry names a KPI the paper does not number"),
     "no_inventory": N_("The questionnaire has no item inventory"),
 }
-
-
-def issue_type_label(locale: str, issue_type: str) -> str:
-    """The words a page shows for a validation issue type, in ``locale``.
-
-    A type with no label reads as itself, never as a guess; the coverage test
-    over the validator's types keeps that from happening for a current one.
-    """
-    label = ISSUE_TYPE_LABELS.get(issue_type)
-    return gettext(locale, label) if label is not None else issue_type
 
 
 def error_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:

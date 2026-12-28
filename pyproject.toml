@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "askalot_qml"
-version = "1.171.0"
+version = "1.172.0"
 description = "QML processing and analysis engine for Askalot platform"
 authors = [
     {name = "Askalot IO", email = "info@askalot.io"}
@@ -27,6 +27,9 @@ dependencies = [
     "PyYAML>=6.0.0",
     "jsonschema>=4.0.0",
     "z3-solver==4.15.3.0",
+    "pydantic>=2.0",
+    "werkzeug>=3.0.0",
+    "babel>=2.17.0",
 ]
 
 [project.optional-dependencies]

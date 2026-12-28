@@ -253,21 +253,17 @@ class TestAnswerRefusal:
         range_matrix = _matrix("Range", min=0, max=4)
         assert answer_refusal(range_matrix, [[[0, 1], None], [[2, 5], [0, 0]]]) is not None
 
-    def test_a_cell_is_named_by_its_labels_in_every_language(self):
+    def test_a_cell_is_named_by_its_labels(self):
         """#3023: the respondent sees labels, not numbers; a caller that sees no screen keeps the position."""
         grid = {**_matrix("Editbox", min=0, max=24), "rows": ["Weekday", "Weekend"], "columns": ["Work", "Sleep"]}
         refusal = answer_refusal(grid, [[1, 2], [40, 3]])
         assert refusal == "Weekend / Work (row 2, column 1): Enter a whole number between 0 and 24."
-        assert refusal.in_locale("hu") == "Weekend / Work (2. sor, 1. oszlop): Egész számot adjon meg 0 és 24 között."
+        # What a host translates by: a msgid, and the problem a sentence of its own inside it.
+        assert refusal.msgid.endswith("(row %(row_number)d, column %(column_number)d): %(problem)s")
+        assert refusal.variables["problem"].variables == {"low": 0, "high": 24}
         group = {**_group("Editbox", min=0), "questions": ["Cars", "Bikes", "Boats"]}
         refusal = answer_refusal(group, [1, -1, 2])
         assert refusal == "Bikes (question 2): Enter a whole number of at least 0."
-        assert refusal.in_locale("de") == (
-            "Bikes (Frage 2): Geben Sie eine ganze Zahl ein, die mindestens 0 beträgt."
-        )
-        assert refusal.in_locale("es").startswith("Bikes (pregunta 2): Introduzca")
-        assert refusal.in_locale("fr").startswith("Bikes (question 2) : Saisissez")
-        assert refusal.in_locale("hu").startswith("Bikes (2. kérdés): Olyan")
 
     @pytest.mark.parametrize("label", ["", None, "<img src=x onerror=alert(1)>", "R&amp;D", "{{q_name.outcome}}"])
     def test_a_label_that_would_read_differently_in_a_message_is_left_out(self, label):
@@ -306,18 +302,6 @@ class TestAnswerRefusal:
 
         assert [type(coerce_scalar(t, "Editbox")) for t in ("1e1", "4.0", "3")] == [int, int, int]
         assert coerce_scalar("2.5", "Editbox") == 2.5
-
-    def test_the_server_and_the_editbox_read_one_notation(self):
-        """The two patterns are one rule written twice (Python here, the
-        survey's ``EditboxControl.js``); a change to either alone fails here."""
-        from pathlib import Path
-
-        from askalot_qml.core.controls import DECIMAL_NOTATION
-
-        js = (Path(__file__).resolve().parents[4] / "askalot_common" / "askalot_common" / "web" / "static"
-              / "js" / "items" / "controls" / "EditboxControl.js").read_text()
-        js_pattern = js.split("const DECIMAL_NOTATION = /^", 1)[1].split("$/;", 1)[0]
-        assert js_pattern.replace("(", "(?:").replace("(?:?:", "(?:") == DECIMAL_NOTATION.pattern
 
     @pytest.mark.parametrize(("text", "number"), [("3", 3), (" 7 ", 7), ("1e1", 10), ("-0", 0), ("4.0", 4)])
     def test_decimal_notation_text_is_read_as_its_number(self, text, number):

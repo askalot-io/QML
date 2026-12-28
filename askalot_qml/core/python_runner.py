@@ -17,8 +17,8 @@ import re
 from types import CodeType, SimpleNamespace
 from typing import Any
 
-from askalot_common.i18n import N_, Sentence
-from askalot_common.profiling import profile_block
+from askalot_qml.instrumentation import profile_block
+from askalot_qml.messages import N_, Sentence
 
 
 class CodeExecutionError(Exception):

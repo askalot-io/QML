@@ -1,7 +1,6 @@
 import logging
 from typing import Any
 
-from askalot_common.profiling import profile_block
 from z3 import (
     Not,
     Solver,
@@ -9,6 +8,7 @@ from z3 import (
     unsat,
 )
 
+from askalot_qml.instrumentation import profile_block
 from askalot_qml.z3.static_builder import StaticBuilder
 
 #: The base the precondition checks run over (the reachability base), for the budget's per-gate memory.

@@ -47,15 +47,6 @@ from z3 import is_not, unknown
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures"
 
 
-def _library_template(asset: str) -> str:
-    """A template of the committed library source (``content/templates/``), found by walking up."""
-    for ancestor in Path(__file__).resolve().parents:
-        candidate = ancestor / "content" / "templates" / asset
-        if candidate.is_file():
-            return candidate.read_text(encoding="utf-8")
-    raise FileNotFoundError(f"content/templates/{asset} not found walking up from {__file__}")
-
-
 def _state(fixture: str) -> QMLState:
     return QMLState(QMLLoader(qml_dir=FIXTURES_DIR).load_from_file(fixture))
 
@@ -418,16 +409,6 @@ class TestSoundAcrossLowerings:
         a, b = _node_of(tree, "a"), _node_of(tree, "b")
         assert a["id"] not in b["exclusive_with"]
         assert a["id"] in b["undecided_with"]
-
-    def test_the_market_trends_template_has_no_undecided_branch(self):
-        state = QMLState(
-            QMLLoader().load_from_string(_library_template("market-research/market-trends-and-challenges.qml"))
-        )
-        tree = _tree_of(state)
-        assert tree["checks"]["undecided"] == 0
-        role = next(n for n in tree["nodes"] if n["predicates"] == ["q_role.outcome == 5"])
-        challenges = next(n for n in tree["nodes"] if any("q_main_challenges" in p for p in n["predicates"]))
-        assert role["id"] in challenges["overlaps_with"] + challenges["exclusive_with"]
 
     def test_answers_alone_still_prove_parallel_runs(self):
         tree = _tree_of(_inline([_radio("q"), _radio("r"), _radio("a", "q.outcome == 1"), _radio("c", "r.outcome == 1")]))

@@ -506,7 +506,7 @@ class TestTheModuleIsDatabaseFree:
             import importlib.abc, importlib.util, sys
 
             BLOCKED = {{"psycopg", "psycopg2", "psycopg_pool", "asyncpg",
-                       "sqlalchemy", "alembic", "askalot_common"}}
+                       "sqlalchemy", "alembic"}}
 
             class Blocker(importlib.abc.MetaPathFinder):
                 def find_spec(self, fullname, path=None, target=None):

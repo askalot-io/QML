@@ -30,14 +30,13 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from askalot_common.i18n import N_, Sentence
-
 from askalot_qml.core import display_text
 from askalot_qml.core.controls import filled_in, stored_shape
 from askalot_qml.core.domain_validator import answer_refusal, outcome_in_domain
 from askalot_qml.core.python_runner import CodeExecutionError, CodeRefused, PythonRunner
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_topology import QMLTopology
+from askalot_qml.messages import N_, Sentence
 from askalot_qml.models.item_proxy import ItemProxy
 from askalot_qml.models.qml_state import SOURCE_EXTERNAL_PREFILL, AnswerPath, QMLState
 from askalot_qml.predicate_ast import (

@@ -7,8 +7,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, NotRequired, TypedDict
 
-from askalot_common.i18n import N_, Paragraph, Sentence, gettext
-
+from askalot_qml.messages import N_, Sentence
 from askalot_qml.models.item_proxy import shape_fault
 
 
@@ -27,7 +26,7 @@ def _now_ms() -> int:
 #: Every degradation-warning type ``add_warning`` records, with the words a
 #: page shows for it (#2166). The code is the stored identifier, read by
 #: rollups and agents in English; the label is a msgid, translated where a page
-#: prints it (:func:`warning_type_label`). ``add_warning`` refuses a type
+#: prints it. ``add_warning`` refuses a type
 #: missing here, so a new kind of degradation is named before it can be shown.
 WARNING_TYPE_LABELS: dict[str, str] = {
     "codeblock": N_("Code block error"),
@@ -50,16 +49,6 @@ WARNING_TYPE_LABELS: dict[str, str] = {
 }
 
 
-def warning_type_label(locale: str, warning_type: str) -> str:
-    """The words a page shows for a stored warning type, in ``locale``.
-
-    A warning stored before a type was renamed keeps its old code, so a code
-    outside :data:`WARNING_TYPE_LABELS` reads as itself, never as a guess.
-    """
-    label = WARNING_TYPE_LABELS.get(warning_type)
-    return gettext(locale, label) if label is not None else warning_type
-
-
 #: The one warning variable that may hold a ``Sentence`` (#2194): a sandbox
 #: refusal's reason (``CodeRefused.reason``), which is itself a translatable
 #: sentence, possibly naming a construct that is one too. Every other variable
@@ -67,15 +56,27 @@ def warning_type_label(locale: str, warning_type: str) -> str:
 _SENTENCE_SLOT = "reason"
 
 
+_PLAIN_VARIABLES = "add_warning takes a Sentence with plain variables"
+
+
+def _translates_itself(value: Any) -> bool:
+    """Whether *value* is translatable text of the host's, not the engine's.
+
+    A host's sentence is a ``str`` too, so storing it would keep its English and
+    silently drop what translates it (a plural form, parts of its own), which
+    the stored msgid and variables have no place for.
+    """
+    return hasattr(value, "in_locale")
+
+
 def _stored_sentence(value: Any) -> Any:
     """The ``reason`` variable as stored JSON: a ``Sentence`` as ``{"msgid", "vars"}``
     (its own Sentence variables likewise), anything else as itself.
 
-    A counted Sentence or a ``Paragraph`` is refused, as in any other slot:
-    neither can be rebuilt from one msgid and its variables.
+    A host's own translatable text is refused, as in any other slot.
     """
-    if isinstance(value, Paragraph) or (isinstance(value, Sentence) and value.plural_msgid is not None):
-        raise TypeError("add_warning takes a singular Sentence with plain variables")
+    if _translates_itself(value):
+        raise TypeError(_PLAIN_VARIABLES)
     if isinstance(value, Sentence):
         return {
             "msgid": value.msgid,
@@ -85,8 +86,8 @@ def _stored_sentence(value: Any) -> Any:
 
 
 def _rebuilt_sentence(value: Any) -> Any:
-    """The inverse of :func:`_stored_sentence`; a plain value (a reason stored
-    as text before #2194) is returned as it is."""
+    """What ``_stored_sentence`` stored, as it was: a ``{"msgid", "vars"}`` is a
+    ``Sentence`` again, a reason stored as text before #2194 the same text."""
     if isinstance(value, dict) and set(value) == {"msgid", "vars"}:
         # Unpacked first: the catalog tool extracts every string literal inside
         # a ``Sentence(...)`` call, and would take a subscript's key for a msgid.
@@ -95,13 +96,12 @@ def _rebuilt_sentence(value: Any) -> Any:
     return value
 
 
-def warning_message_text(warning: dict[str, Any], locale: str) -> str:
-    """A stored warning's detail as a page shows it, in ``locale`` (#2177).
+def warning_message(warning: dict[str, Any]) -> str:
+    """A stored warning's detail as ``QMLState.add_warning`` was given it.
 
-    The ``Sentence`` :meth:`QMLState.add_warning` recorded is rebuilt from its
-    stored ``message_msgid`` / ``message_vars`` and shown in ``locale``, its
-    ``reason`` too when that was stored as a sentence (#2194); a warning stored
-    before they existed reads as its stored English ``message``.
+    A ``Sentence``, its ``reason`` one too when it was stored so (#2194), for a
+    host to translate; a warning stored before the msgid was kept (#2177) is its
+    English ``message``.
     """
     msgid = warning.get("message_msgid")
     if not msgid:
@@ -109,7 +109,7 @@ def warning_message_text(warning: dict[str, Any], locale: str) -> str:
     variables = dict(warning.get("message_vars") or {})
     if _SENTENCE_SLOT in variables:
         variables[_SENTENCE_SLOT] = _rebuilt_sentence(variables[_SENTENCE_SLOT])
-    return Sentence(msgid, **variables).in_locale(locale)
+    return Sentence(msgid, **variables)
 
 
 # Degradation-warning severities, ordered by data consequence (see add_warning).
@@ -1498,13 +1498,13 @@ class QMLState(dict):
             message: The description as a ``Sentence`` (#2191): its English
                 text is stored as ``message`` (what agents, logs and rollups
                 read) and its msgid and variables as ``message_msgid`` /
-                ``message_vars``, so a page shows it in its reader's language
-                (:func:`warning_message_text`). A plain ``str`` is refused, so
+                ``message_vars``, so a page shows it in its reader's language.
+                A plain ``str`` is refused, so
                 no writer can store a warning a page cannot translate. Its
                 variables are JSON-safe and never a respondent's answer value
                 (an exception is named by its class, never its text, #2190);
                 the one exception to "plain" is ``reason``, a sandbox refusal,
-                which may be a singular ``Sentence`` and is stored as its msgid
+                which may be a ``Sentence`` and is stored as its msgid
                 and variables so it translates with the rest (#2194).
             severity: Data consequence, one of ``WARNING_SEVERITIES``.
                 'critical' — the accepted data may be wrong (a code block that
@@ -1519,17 +1519,16 @@ class QMLState(dict):
         """
         if not isinstance(message, Sentence):
             raise TypeError("add_warning takes a Sentence, so a page can translate the message")
-        if message.plural_msgid is not None or any(
-            isinstance(value, (Sentence, Paragraph))
+        if any(
+            isinstance(value, Sentence) or _translates_itself(value)
             for name, value in message.variables.items()
             if name != _SENTENCE_SLOT
         ):
-            # Only msgid + JSON variables are stored and warning_message_text
-            # rebuilds a singular Sentence from them: a counted form would lose
-            # its plural (and ``num``), a nested Sentence or Paragraph the
-            # msgids it translates by. ``reason`` alone is stored nested
-            # (``_stored_sentence``, which refuses the same two shapes).
-            raise TypeError("add_warning takes a singular Sentence with plain variables")
+            # Only msgid + JSON variables are stored, and a page rebuilds one
+            # sentence from them: a nested one would lose the msgid it
+            # translates by. ``reason`` alone is stored nested
+            # (``_stored_sentence``).
+            raise TypeError(_PLAIN_VARIABLES)
         stored_vars = {
             name: _stored_sentence(value) if name == _SENTENCE_SLOT else value
             for name, value in message.variables.items()

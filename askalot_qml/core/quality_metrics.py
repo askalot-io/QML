@@ -46,9 +46,8 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from askalot_common.i18n import N_
-
 from askalot_qml.core.qml_topology import QMLTopology
+from askalot_qml.messages import N_
 from askalot_qml.models.qml_state import QMLState
 from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
 from askalot_qml.z3.static_builder import StaticBuilder

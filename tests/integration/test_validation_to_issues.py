@@ -76,13 +76,14 @@ severity (error/warning), machine type, human message, and suggestion:
   undeclared agree/disagree item are flagged in every language, and their
   negatives, the non-substantive
   "don't know" / "no answer" options among them, in none.
-- An "other" questionnaire language (#2200): with ``language`` outside the
-  supported locales the word-list lints do not run and one
-  ``language_not_judged`` warning names them (only when a Comment or a
+- An "other" questionnaire language (#2200): with ``language`` outside
+  ``JUDGED_LANGUAGES`` the word-list lints do not run and one
+  ``language_not_judged`` warning names the language in English, or by its code
+  when it has no English name, and the lints (only when a Comment or a
   Checkbox gives them something to read), the ``?`` arm of
   ``comment_titled_as_question`` still flags (an expression in displayed
-  text is masked first, so a ``?`` inside it asks nothing), Z3 is unchanged, a supported
-  language or none keeps the word lists, a malformed language is refused, and
+  text is masked first, so a ``?`` inside it asks nothing), Z3 is unchanged, a judged
+  language or none keeps the word lists, and
   the publish gate passes the language on without changing ``ok``.
 - One rating-scale authoring warning: ordering the answer of a declared item
   that has out-of-scale answers warns, naming the operator and the codes and
@@ -205,13 +206,13 @@ from unittest.mock import patch
 
 import pytest
 import yaml
-from askalot_common.i18n import SUPPORTED_LOCALES
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.core.validation_processor import (
     _CHECKBOX_NONE_LABEL,
     _COMMENT_ASKS_INSCRIPTION,
+    JUDGED_LANGUAGES,
     ValidationProcessor,
     _admitted_outcomes,
     _denies_every_other_option,
@@ -227,9 +228,9 @@ from tests.helpers.soundness_fuzz import unsound
 
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures"
 
-#: Every supported questionnaire language but the English reference; each has
+#: Every judged questionnaire language but the English reference; each has
 #: a ``language_neutral_<code>.qml`` twin compared against the English one.
-TRANSLATED_LOCALES = [code for code in SUPPORTED_LOCALES if code != "en"]
+TRANSLATED_LOCALES = sorted(JUDGED_LANGUAGES - {"en"})
 
 
 def _dump_yaml(raw: dict[str, Any]) -> str:
@@ -1298,8 +1299,26 @@ class TestAnOtherLanguageIsNotJudgedByWordLists:
         assert "Italian (it)" in notices[0]["message"]
         assert "combinable_none_option" in notices[0]["message"]
 
-    @pytest.mark.parametrize("language", [None, "en", "de-AT"])
-    def test_a_supported_language_or_none_keeps_the_word_lists(self, language):
+    def test_the_notice_names_the_language_and_what_did_not_run(self):
+        _, issues = self._issues("it")
+        [notice] = [i for i in issues if i["type"] == "language_not_judged"]
+        assert notice["message"] == (
+            "The questionnaire is written in Italian (it), which the word-based checks cannot read: "
+            "comment_titled_as_question (its wording arm; a '?' in a Comment title is still checked) "
+            "and combinable_none_option were not run."
+        )
+
+    @pytest.mark.parametrize(
+        ("language", "named"),
+        [("pt-BR", "Portuguese (Brazil) (pt-BR)"), ("zh-Hant", "Chinese (Traditional) (zh-Hant)"), ("qaa", "QAA (qaa)")],
+    )
+    def test_a_language_is_named_in_english_or_by_its_code(self, language, named):
+        _, issues = self._issues(language)
+        [notice] = [i for i in issues if i["type"] == "language_not_judged"]
+        assert notice["message"].startswith(f"The questionnaire is written in {named}, which")
+
+    @pytest.mark.parametrize("language", [None, "en", "de"])
+    def test_a_judged_language_or_none_keeps_the_word_lists(self, language):
         _, issues = self._issues(language)
         kinds = [i["type"] for i in issues]
         assert "language_not_judged" not in kinds
@@ -1351,12 +1370,6 @@ questionnaire:
         issues = ValidationProcessor(QMLState(data), language="it").to_issues()
         assert "language_not_judged" not in [i["type"] for i in issues]
 
-    def test_a_malformed_language_is_refused(self):
-        loader = QMLLoader(schema_path=None)
-        data = loader.load_from_path(str(FIXTURES_DIR / "language_neutral_en.qml"))
-        with pytest.raises(ValueError, match="BCP-47"):
-            ValidationProcessor(QMLState(data), language="english")
-
     def test_the_publish_gate_passes_the_language_on_without_changing_ok(self):
         from askalot_qml.core.publish_gate import ISSUE_TYPE_LABELS, evaluate_publish_gate_content
 
@@ -1373,9 +1386,9 @@ class TestLanguageNeutralVerdicts:
     """#1973 R10 / #2106 R5: a questionnaire's language never changes a verdict.
 
     ``language_neutral_en.qml`` and ``language_neutral_<code>.qml`` for every
-    other supported locale are one instrument in several languages. Z3 never
+    other judged language are one instrument in several languages. Z3 never
     sees text, so its side holds by construction; the advisory lints read
-    titles and labels, so they hold only while every supported language has
+    titles and labels, so they hold only while every judged language has
     its alternations, and while no "none" pattern catches a non-substantive
     option ("No sé", "Keine Angabe", "Aucune idée") in any of them.
     """
@@ -1388,11 +1401,11 @@ class TestLanguageNeutralVerdicts:
         return processor.get_item_classifications(), issues
 
     def test_every_supported_locale_has_a_twin(self):
-        """A locale added to SUPPORTED_LOCALES without its twin fixture fails
+        """A language added to JUDGED_LANGUAGES without its twin fixture fails
         here, rather than leaving its lint coverage unproven."""
         missing = [
             code
-            for code in SUPPORTED_LOCALES
+            for code in sorted(JUDGED_LANGUAGES)
             if not (FIXTURES_DIR / f"language_neutral_{code}.qml").is_file()
         ]
         assert not missing, f"no language_neutral_<code>.qml for: {missing}"
@@ -1406,7 +1419,7 @@ class TestLanguageNeutralVerdicts:
         """Compared by item, severity and type: the messages quote the titles."""
         assert self._verdicts(language)[1] == self._verdicts("en")[1]
 
-    @pytest.mark.parametrize("language", SUPPORTED_LOCALES)
+    @pytest.mark.parametrize("language", sorted(JUDGED_LANGUAGES))
     def test_the_text_lints_fire_on_each_language(self, language):
         """The comparison above is not vacuous: each language flags exactly the
         fixture's positives and leaves its negatives (the non-substantive

@@ -17,7 +17,6 @@ from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
-from askalot_common.profiling import profile_block
 from z3 import (
     Z3_OP_UNINTERPRETED,
     And,
@@ -42,6 +41,7 @@ from z3 import (
     unsat,
 )
 
+from askalot_qml.instrumentation import profile_block
 from askalot_qml.models.qml_state import QMLState
 from askalot_qml.predicate_ast import (
     NONE_TEST_OPS,

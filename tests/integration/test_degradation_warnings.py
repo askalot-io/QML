@@ -68,9 +68,9 @@ dataset exclusion and to the campaign-level degradation rollup.
 import json
 
 import pytest
-from askalot_common.i18n import Sentence
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.qml_loader import QMLLoader
+from askalot_qml.messages import Sentence
 from askalot_qml.models.qml_state import SOURCE_RESPONDENT, QMLState
 
 from tests.helpers.flow_walker import walk_and_answer
@@ -638,6 +638,22 @@ class TestWarningRecordShape:
         state = _state(_QML_MALFORMED_POSTCONDITION)
         with pytest.raises(ValueError, match="Unknown warning severity"):
             state.add_warning("q1", "codeblock", Sentence("boom"), severity="fatal")
+
+    def test_a_message_that_could_not_be_translated_later_is_refused(self):
+        """Only a msgid and plain variables are stored, so nothing else may be handed in."""
+
+        class HostSentence(str):
+            def in_locale(self, locale):
+                return self
+
+        state = _state(_QML_MALFORMED_POSTCONDITION)
+        nested = Sentence("Item %(item)s", item=Sentence("q1"))
+        by_the_host = Sentence("Item %(item)s", item=HostSentence("q1"))
+        refused_by_the_host = Sentence("Refused (%(reason)s)", reason=HostSentence("no"))
+        for message in ("plain text", HostSentence("q1"), nested, by_the_host, refused_by_the_host):
+            with pytest.raises(TypeError, match="add_warning takes a Sentence"):
+                state.add_warning("q1", "codeblock", message, severity="critical")
+        assert state.get_warnings() == []
 
 
 # A precondition that cannot be evaluated (undefined name). Fails CLOSED, so q2

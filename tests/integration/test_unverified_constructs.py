@@ -117,8 +117,6 @@ import copy
 import itertools
 import json
 import logging
-import re
-from pathlib import Path
 
 import pytest
 import yaml
@@ -1539,49 +1537,6 @@ def test_verified_condition_form_finds_an_impossible_gate(predicate: str) -> Non
     assert not result.ok
     assert _issues(result, "unreachable_item"), result.issues
     assert not _issues(result, "skipped_condition"), result.issues
-
-
-def _theory_page() -> Path | None:
-    """The public page that lists the verified matrix rules, above this file in
-    the monorepo and absent from the public mirror."""
-    for parent in Path(__file__).resolve().parents:
-        page = parent / "docs/public/knowledge-base/theory/comprehensive-validation.md"
-        if page.is_file():
-            return page
-    return None
-
-
-@pytest.mark.integration
-@pytest.mark.z3
-def test_the_matrix_rules_the_public_page_calls_verified_are() -> None:
-    """Every form the page lists validates with no ``skipped_condition``, on a
-    3 x 3 matrix, and is refused with cells no value can meet (#3001)."""
-    page = _theory_page()
-    if page is None:
-        pytest.skip("no public knowledge base above this file")
-    section = page.read_text(encoding="utf-8").split("## Matrix Postconditions")[1].split("\n## ")[0]
-    forms = re.findall(r"^- \*\*(.+?)\*\*: `(.+)`$", section, re.MULTILINE)
-    assert len(forms) == 3, forms
-
-    for name, form in forms:
-        predicate = re.sub(r"\bT\b", "100", re.sub(r"\b[NM]\b", "3", form))
-        for high in (50, 1):
-            matrix = {
-                "id": "m",
-                "kind": "MatrixQuestion",
-                "title": "M",
-                "rows": ["a", "b", "c"],
-                "columns": ["d", "e", "f"],
-                "input": {"control": "Editbox", "min": 0, "max": high},
-                "postcondition": [{"predicate": predicate, "hint": "h"}],
-            }
-            block = {"id": "b", "kind": "Group", "title": "B", "items": [matrix]}
-            document = {"qmlVersion": "2.0", "questionnaire": {"title": "T", "blocks": [block]}}
-            result = evaluate_publish_gate_content(yaml.safe_dump(document))
-
-            assert not _issues(result, "skipped_condition"), (name, result.issues)
-            # Two values cannot fill a row of three different ones, nor add up to 100.
-            assert result.ok == (high == 50 or name == "Symmetry"), (name, high, result.issues)
 
 
 @pytest.mark.integration

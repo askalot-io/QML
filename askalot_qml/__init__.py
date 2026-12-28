@@ -11,9 +11,4 @@ Import from the specific submodule you need:
     from askalot_qml.schema import SCHEMA_PATH
 """
 
-__version__ = "1.171.0"
-
-# Registers this package's translation catalog on any askalot_qml import, so a
-# service never has to remember to: a word askalot_qml owns reaches a page
-# through some askalot_qml import, which therefore loaded its translations.
-from . import i18n  # noqa: E402, F401
+__version__ = "1.172.0"

@@ -74,8 +74,6 @@ phrase it returns names the domain the default lies outside.
 import math
 from typing import Any
 
-from askalot_common.i18n import Sentence
-
 from askalot_qml.core.controls import (
     MAX_SAFE_INTEGER,
     SWITCH_CODES,
@@ -85,6 +83,7 @@ from askalot_qml.core.controls import (
     label_keys,
     range_pair,
 )
+from askalot_qml.messages import Sentence
 
 _NUMERIC_CONTROLS = frozenset({"Editbox", "Slider"})
 _SINGLE_CHOICE_CONTROLS = frozenset({"Radio", "Dropdown"})

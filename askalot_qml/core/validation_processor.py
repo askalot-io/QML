@@ -18,13 +18,7 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from askalot_common.i18n import (
-    Sentence,
-    is_supported_locale,
-    require_questionnaire_language,
-)
-from askalot_common.i18n.language_names import questionnaire_language_name
-from askalot_common.tracing import create_span
+from babel import Locale, UnknownLocaleError
 from z3 import And, Bool, Not, Solver, sat
 
 from askalot_qml.core import display_text
@@ -45,6 +39,8 @@ from askalot_qml.core.asking_order import (
 )
 from askalot_qml.core.controls import answer_codes, label_keys
 from askalot_qml.core.qml_engine import QMLEngine
+from askalot_qml.instrumentation import create_span
+from askalot_qml.messages import Sentence
 from askalot_qml.models.qml_state import Condition, QMLState, QuestionnaireItem
 from askalot_qml.predicate_ast import (
     MAX_UNFOLDED_VALUES,
@@ -152,7 +148,7 @@ _YAML_LITERAL_SUGGESTIONS: dict[str, str] = {
 #:   exactly wrong. An instruction to read is what the kind is for; an
 #:   instruction to write is what it cannot honour.
 #:
-#: The verbs cover every supported questionnaire language, each in the
+#: The verbs cover every one of ``JUDGED_LANGUAGES``, each in the
 #: register a questionnaire addresses its respondent in: English; Hungarian in
 #: the formal Ön imperative ("írja be", "adja meg", "sorolja fel", "nevezze
 #: meg", "töltse ki"); Spanish in the usted imperative ("escriba", "indique",
@@ -168,8 +164,8 @@ _YAML_LITERAL_SUGGESTIONS: dict[str, str] = {
 #: not "write in", and stay silent.
 #: "Por favor, lea", "Veuillez lire" and "Bitte lesen Sie"
 #: are instructions to read and stay silent. Every ``en`` instrument and its
-#: twin in another supported language get the same verdict. A language added
-#: to the supported locales adds its verbs here. On an instrument in an "other"
+#: twin in another judged language get the same verdict. A language added
+#: to ``JUDGED_LANGUAGES`` adds its verbs here. On an instrument in any other
 #: language (the caller passes ``language``) only the ``?`` arm runs, and
 #: ``language_not_judged`` says the wording arm did not.
 _COMMENT_ASKS_QUESTION_MARK = re.compile(r"\?")
@@ -188,6 +184,26 @@ _COMMENT_ASKS_INSCRIPTION = re.compile(
     r"|zählen\s+Sie\b[^.;:?!]*?\bauf(?=\s*(?:[.;:?!,]|$)))\b",
     re.IGNORECASE,
 )
+
+
+#: The languages the two word lists of this module hold words of
+#: (``_COMMENT_ASKS_INSCRIPTION`` and ``_CHECKBOX_NONE_LABEL``). A code enters
+#: together with its words, never alone: naming it here is the claim that a
+#: clean verdict on an instrument in it means the lints read the text.
+JUDGED_LANGUAGES = frozenset({"en", "es", "fr", "de", "hu"})
+
+
+def _language_name(code: str) -> str:
+    """The English name of a language the word lists do not hold (``it`` → ``Italian``).
+
+    A code CLDR cannot name reads as itself, uppercased: visible, never a
+    guessed name.
+    """
+    try:
+        name = Locale.parse(code, sep="-").get_display_name("en")
+    except (UnknownLocaleError, ValueError):
+        name = None
+    return name or code.upper()
 
 
 #: Comparison operators that raise when an operand is None. Equality and
@@ -488,7 +504,7 @@ def _orderings_admitting_out_of_scale(
 #: "Not"/"Nothing but…" from matching the ``no`` arm.
 #:
 #: A "don't know" or "no answer" option does not deny the other options, and
-#: no arm may match one in any supported language. Hungarian "nem" is left out
+#: no arm may match one in any judged language. Hungarian "nem" is left out
 #: on purpose ("Nem tudom"); French "ne" likewise ("Ne sais pas"). The rest
 #: share a stem with a denial and are excluded by lookahead: the ``no`` arm
 #: refuses English "No idea", "No opinion", "No answer", "No response" and
@@ -498,9 +514,9 @@ def _orderings_admitting_out_of_scale(
 #: ``nincs`` arm refuses "Nincs véleményem"; the ``aucun`` arm refuses "Aucune
 #: idée", "Aucun avis", "Aucune opinion"; the ``kein`` arm refuses "Keine
 #: Angabe", "Keine Ahnung", "Keine Antwort", "Keine Meinung".
-#: Every ``en`` instrument and its twin in another supported language get the
-#: same verdict; a language added to the supported locales adds its words here.
-#: On an instrument in an "other" language the lint does not run
+#: Every ``en`` instrument and its twin in another judged language get the
+#: same verdict; a language added to ``JUDGED_LANGUAGES`` adds its words here.
+#: On an instrument in any other language the lint does not run
 #: (``language_not_judged``).
 _CHECKBOX_NONE_LABEL = re.compile(
     r"^\s*(?:"
@@ -526,7 +542,7 @@ _SPANISH_NO_SENTENCE = re.compile(r"^\s*no\s+\w", re.IGNORECASE)
 def _denies_every_other_option(label: str, language: str | None) -> bool:
     """Whether a Checkbox label reads as "none of the above" in *language*.
 
-    ``None`` (a bare file) reads the union of every supported language's words.
+    ``None`` (a bare file) reads the union of every judged language's words.
     """
     if language == "es" and _SPANISH_NO_SENTENCE.search(label):
         return False
@@ -735,15 +751,18 @@ class ValidationProcessor:
         Args:
             questionnaire_state: The questionnaire to validate
             language: The questionnaire's language (``questionnaires.language``)
-                when the caller holds one. An "other" language (outside the
-                supported locales) turns off the word-list lints, which cannot
-                read it, and reports ``language_not_judged`` instead (#2200).
+                when the caller holds one, as a canonical BCP-47 code (``de``,
+                ``pt-BR``): it is taken as given, since what may be a
+                questionnaire's language, and how it is spelled, is the host's
+                rule. A language outside ``JUDGED_LANGUAGES`` turns off the
+                word-list lints, which cannot read it, and reports
+                ``language_not_judged`` instead (#2200).
                 ``None`` (a bare file no questionnaire states a language for)
-                keeps the union of every supported language's words.
+                keeps the union of every judged language's words.
         """
         self.logger = logging.getLogger(__name__)
         self.state = questionnaire_state
-        self.language = None if language is None else require_questionnaire_language(language)
+        self.language = language
 
         # Use unified engine for common pipeline
         self.engine = QMLEngine(questionnaire_state)
@@ -775,7 +794,7 @@ class ValidationProcessor:
     @property
     def _words_judged(self) -> bool:
         """Whether the word-list lints can read this questionnaire's language."""
-        return self.language is None or is_supported_locale(self.language)
+        return self.language is None or self.language in JUDGED_LANGUAGES
 
     def _has_word_judged_items(self) -> bool:
         """Whether a word-list lint would have read anything: a Comment, or a Checkbox Question.
@@ -2722,7 +2741,7 @@ class ValidationProcessor:
 
         # --- Word lists that cannot read the language (#2200) -------------
         # The inscription arm of ``comment_titled_as_question`` and the whole of
-        # ``combinable_none_option`` read words in the supported languages only.
+        # ``combinable_none_option`` read words in the judged languages only.
         # On an "other" instrument they would answer a silent clean verdict, so
         # they do not run and one notice says so; the ``?`` arm, which reads no
         # words, still does.
@@ -2734,7 +2753,7 @@ class ValidationProcessor:
                     "type": "language_not_judged",
                     "message": (
                         f"The questionnaire is written in "
-                        f"{questionnaire_language_name(self.language)} ({self.language}), "
+                        f"{_language_name(self.language)} ({self.language}), "
                         f"which the word-based checks cannot read: "
                         f"comment_titled_as_question (its wording arm; a '?' in a "
                         f"Comment title is still checked) and combinable_none_option "
