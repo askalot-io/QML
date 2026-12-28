@@ -2,10 +2,9 @@
 Publish gate — the shared soundness check run before QML content can be fielded.
 
 Pinning a questionnaire version to a campaign is the act that puts an instrument
-in front of a respondent, and ``core.qml_publish`` runs this gate immediately
-before it. ``core.merge_gate`` runs the same gate over a synthesised 3-way merge
-candidate — content no human typed — and downgrades a failing merge to a
-conflict. Those two are the doors; the invariant "questionnaires are formally
+in front of a respondent, and the publish door runs this gate immediately before
+it. The merge gate runs the same gate over a synthesised 3-way merge candidate —
+content no human typed — and downgrades a failing merge to a conflict. Those two are the doors; the invariant "questionnaires are formally
 verified before fielding" is therefore structural, not prompt discipline.
 
 The gate is deliberately NOT applied at save time: a work-in-progress QML

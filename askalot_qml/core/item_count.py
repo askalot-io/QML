@@ -6,9 +6,9 @@ One canonical definition of "questionnaire item count" so every cap surface
 orchestrator) agrees on the number.
 
 Takes QML *content*: the canonical store is Postgres, so callers resolve the
-questionnaire's document text (``qml_source.load_qml_content``) and pass it
-here. Derived at gate time and never persisted — a stored count goes stale the
-moment the questionnaire's head advances (plan 2026-06-14-001 KTD3).
+questionnaire's document text and pass it here. Derived at gate time and never
+persisted — a stored count goes stale the moment the questionnaire's head
+advances (plan 2026-06-14-001 KTD3).
 
 Definition of an "item" (product-owner decision): the count is the number of
 TOP-LEVEL items. Every top-level item counts as exactly 1, regardless of kind:

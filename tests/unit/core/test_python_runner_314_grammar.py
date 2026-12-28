@@ -571,6 +571,26 @@ class TestWholeNumberArithmetic:
         with pytest.raises(CodeExecutionError, match="'m'"):
             runner.run_code("n = -1\nm.outcome[0][0] = 2 ** n", m=m)
 
+    def test_only_an_answer_the_block_changed_is_judged_again(self, runner: PythonRunner, monkeypatch) -> None:
+        """Every item is bound in every block, so building a proxy to judge a
+        list answer nothing touched would cost each grid at each step."""
+        judged: list[str] = []
+        can_store = ItemProxy.can_store
+        monkeypatch.setattr(
+            ItemProxy, "can_store", lambda self, held: judged.append(self.id) or can_store(self, held)
+        )
+        grid = {"kind": "MatrixQuestion", "rows": ["a"], "columns": ["b"]}
+        bound = {
+            "m": ItemProxy({"id": "m", **grid, "input": {"control": "Slider"}, "outcome": [[1]]}),
+            "s": ItemProxy({"id": "s", **grid, "input": {"control": "Range"}, "outcome": [[[1, 5]]]}),
+        }
+
+        runner.run_code("x = m.outcome[0][0] + s.outcome[0][0].low", **bound)
+        assert judged == []
+
+        runner.run_code("m.outcome[0][0] = 2", **bound)
+        assert judged == ["m"]
+
     def test_a_fraction_already_in_the_input_is_not_this_blocks_doing(self, runner: PythonRunner) -> None:
         env = runner.run_code("y = 1", legacy=0.5)
         assert env["y"] == 1 and env["legacy"] == 0.5

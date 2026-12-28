@@ -4,11 +4,9 @@ A translation is a flat map from a *text key* to the translated string. It
 replaces respondent-visible text and nothing else: ids, option codes,
 conditions, code blocks and numeric bounds stay those of the source, so the
 flow, every Z3 verdict and every stored answer code are the source's whatever
-language a respondent reads. This module is the judging half: ``askalot_common``
-stores the map and the untranslated list computed here, and cannot parse QML
-itself. Every function but ``seed_translations`` is pure; that one reads a
-seed plan through the repository, computes carry-forward here and hands the
-rows back to be inserted.
+language a respondent reads. This module is the judging half: every
+function is pure, and whoever stores a translation stores the map and the
+untranslated list computed here.
 
 Every function takes the parsed document ``QMLLoader`` returns (the flattened
 shape: ``title``, block metadata in ``blocks``, every item in ``items`` with its
@@ -82,7 +80,6 @@ stored translation holds text keys only.
 from __future__ import annotations
 
 import copy
-import logging
 import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
@@ -100,8 +97,6 @@ QUESTIONNAIRE_SCOPE = "questionnaire"
 _INPUT_TEXT_FIELDS = ("on", "off", "left", "right", "placeholder")
 #: Item fields holding a positional list of strings.
 _ITEM_LIST_FIELDS = ("questions", "rows", "columns")
-
-logger = logging.getLogger(__name__)
 
 _KEY_PATTERN = re.compile(r"^(?:questionnaire|(?P<kind>block|item):(?P<id>[^/]+))/(?P<rest>.+)$")
 
@@ -591,76 +586,3 @@ def dump_source(document: dict[str, Any]) -> str:
     return yaml.dump(
         document, Dumper=_SourceDumper, sort_keys=False, allow_unicode=True, width=4096
     )
-
-
-def seed_translations(repository: Any, questionnaire_id: str, version_id: str) -> list[str]:
-    """Carry each ancestor translation the version lacks onto it; the locales inserted.
-
-    For every locale the version has no row in, the nearest ancestor along
-    ``parent_version_id`` holding one is carried forward (``carry_forward``)
-    and the version's untranslated keys are computed against its own QML.
-    Idempotent: the insert never overwrites a row, so a saved translation, a
-    second run and a concurrent run all leave what is stored. Run wherever a
-    version's translations are about to be read or a version is about to be
-    fielded (the verdict job, the publish stamp, the translation verbs), since
-    a version can be stamped and pinned without the verdict job reaching it.
-
-    A version whose QML cannot be loaded has no text keys and can never be
-    fielded (the publish gate fails closed on it), so it is seeded nothing; an
-    ancestor that cannot be loaded is skipped for the same reason.
-    """
-    from askalot_common.repository.mixins.qml_translation import SeededTranslation
-
-    # Imported here: qml_loader is not needed by the pure functions above.
-    from askalot_qml.core.qml_loader import QMLLoader
-
-    plan = repository.qml_translation_seed_plan(questionnaire_id, version_id)
-    if not plan.sources:
-        return []
-    # The loader reads any object with ``read`` as a YAML stream, so content
-    # that is not text (a mocked repository's attribute) would never end;
-    # refuse it here instead of parsing it.
-    for content in (plan.version_content, *(s.ancestor_content for s in plan.sources)):
-        if content is not None and not isinstance(content, str):
-            raise TypeError(f"QML content must be text, got {type(content).__name__}")
-
-    loader = QMLLoader(logger=logger)
-    try:
-        new_qml = loader.load_from_string(plan.version_content)
-    except Exception as exc:
-        # The publish gate's own reading of unloadable content: a document
-        # with no keys, never fieldable.
-        logger.info("seed_translations.unloadable version=%s err=%s", version_id, exc)
-        return []
-
-    ancestors: dict[str, dict[str, Any] | None] = {}
-    rows: list[SeededTranslation] = []
-    for source in plan.sources:
-        if source.ancestor_version_id not in ancestors:
-            try:
-                ancestors[source.ancestor_version_id] = loader.load_from_string(
-                    source.ancestor_content
-                )
-            except Exception as exc:
-                logger.warning(
-                    "seed_translations.unloadable_ancestor version=%s ancestor=%s err=%s",
-                    version_id,
-                    source.ancestor_version_id,
-                    exc,
-                )
-                ancestors[source.ancestor_version_id] = None
-        old_qml = ancestors[source.ancestor_version_id]
-        if old_qml is None:
-            continue
-        carried = carry_forward(old_qml, source.texts, new_qml)
-        rows.append(
-            SeededTranslation(
-                locale=source.locale,
-                texts=carried,
-                untranslated=untranslated(new_qml, carried),
-                human_edited_at=source.human_edited_at,
-            )
-        )
-    if not rows:
-        return []
-    return repository.insert_seeded_translations(questionnaire_id, version_id, rows)

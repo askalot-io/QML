@@ -20,20 +20,6 @@ msgstr ""
 "Generated-By: Babel 2.19.0\n"
 
 #, python-format
-msgid "%(issue)s (%(item)s)"
-msgstr "%(issue)s (%(item)s)"
-
-#, python-format
-msgid "%(issue)s: %(detail)s"
-msgstr "%(issue)s: %(detail)s"
-
-#, python-format
-msgid "%(num)d more is not listed."
-msgid_plural "%(num)d more are not listed."
-msgstr[0] "%(num)d weiterer Fehler ist nicht aufgeführt."
-msgstr[1] "%(num)d weitere Fehler sind nicht aufgeführt."
-
-#, python-format
 msgid "%(question)s (question %(number)d): %(problem)s"
 msgstr "%(question)s (Frage %(number)d): %(problem)s"
 
@@ -145,6 +131,12 @@ msgstr "Aufruf einer nicht erlaubten Funktion: %(name)s"
 
 msgid "Code block error"
 msgstr "Fehler im codeBlock"
+
+msgid "Code block computed a fraction"
+msgstr "Der codeBlock hat einen nicht ganzzahligen Wert berechnet"
+
+msgid "Code block left a value an item cannot hold"
+msgstr "codeBlock hinterließ einen Wert, den ein Item nicht annehmen kann"
 
 msgid "Code reads a value set later"
 msgstr "Code liest einen Wert, der erst später gesetzt wird"
@@ -342,13 +334,6 @@ msgstr ""
 "Nicht bewertet: Es gibt keine Items mit numerischer Eingabe, die begrenzt"
 " werden könnten."
 
-msgid ""
-"Open the questionnaire in the editor for the full report, fix it, then "
-"publish again."
-msgstr ""
-"Öffnen Sie den Fragebogen im Editor, um den vollständigen Bericht zu "
-"sehen, beheben Sie die Fehler und veröffentlichen Sie dann erneut."
-
 msgid "Ordered comparison that includes out-of-scale answers"
 msgstr "Größenvergleich, der Antworten außerhalb der Skala einschließt"
 
@@ -370,14 +355,15 @@ msgstr ""
 " übersprungen)."
 
 #, python-format
-msgid "Publishing was refused: %(num)d error must be fixed first: %(issues)s."
-msgid_plural "Publishing was refused: %(num)d errors must be fixed first: %(issues)s."
-msgstr[0] ""
-"Veröffentlichung abgelehnt: %(num)d Fehler muss zuerst behoben werden: "
-"%(issues)s."
-msgstr[1] ""
-"Veröffentlichung abgelehnt: %(num)d Fehler müssen zuerst behoben werden: "
-"%(issues)s."
+msgid ""
+"QML arithmetic is whole numbers, but the code block computed a fraction "
+"in these names: %(variables)s. Each variable holding a fraction was "
+"dropped; downstream state may be wrong."
+msgstr ""
+"QML rechnet nur mit ganzen Zahlen. Der codeBlock hat jedoch für folgende "
+"Variablen nicht ganzzahlige Werte berechnet: %(variables)s. Alle Variablen "
+"mit solchen Werten wurden verworfen. Der nachfolgende Zustand kann daher "
+"fehlerhaft sein."
 
 #, python-format
 msgid ""
@@ -453,25 +439,13 @@ msgstr ""
 
 #, python-format
 msgid ""
-"The code block ran to its end, but QML arithmetic is whole numbers and "
-"these names computed a fraction: %(variables)s. Each variable holding a "
-"fraction was dropped; downstream state may be wrong."
+"The code block left a value these items cannot hold: %(items)s. Each got "
+"back its answer from before the code block; downstream state may be wrong."
 msgstr ""
-"Der codeBlock lief bis zum Ende, aber QML rechnet nur mit ganzen Zahlen, "
-"und diese Namen ergaben einen Bruch: %(variables)s. Jede Variable mit "
-"einem Bruch wurde verworfen; der nachfolgende Zustand kann fehlerhaft "
-"sein."
-
-#, python-format
-msgid ""
-"The code block ran to its end, but it left a value these items cannot "
-"hold: %(items)s. Each got back its answer from before the code block; "
-"downstream state may be wrong."
-msgstr ""
-"Der codeBlock lief bis zum Ende, aber er hinterließ einen Wert, den diese "
-"Items nicht annehmen können: %(items)s. Für jedes dieser Items wurde die "
-"Antwort wiederhergestellt, die es vor der Ausführung des codeBlocks "
-"hatte; der nachfolgende Zustand kann fehlerhaft sein."
+"Der codeBlock hinterließ einen Wert, den diese Items nicht annehmen "
+"können: %(items)s. Für jedes dieser Items wurde die Antwort "
+"wiederhergestellt, die es vor der Ausführung des codeBlocks hatte; der "
+"nachfolgende Zustand kann fehlerhaft sein."
 
 #, python-format
 msgid ""

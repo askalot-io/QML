@@ -181,6 +181,10 @@ class ItemProxy:
         inside the block that made it.
         """
         self._refuse_misshapen(value)
+        self._hold(value)
+
+    def _hold(self, value: Any) -> None:
+        """Take a value whose shape has been judged, each Range cell as a ``RangeValue``."""
         self._outcome = (
             self._map_range_cells(value, self._range_cell) if self._is_range() else value
         )
@@ -248,28 +252,28 @@ class ItemProxy:
     def _set_question_group_outcome(self, outcome: Any) -> None:
         self._refuse_misshapen(outcome)
         if outcome is None:
-            self.outcome = None
+            self._hold(None)
             return
         # The sub-questions are the item's own ``questions`` list (#1616); a
         # Group has no ``input.count`` (``count`` is a Block property).
         from askalot_qml.core.controls import answer_shape
 
         shape = answer_shape(self._item)
-        # A Range cell is left to the setter, which turns each into a RangeValue.
+        # A Range cell is left to ``_hold``, which turns each into a RangeValue.
         coerced: list[Any] = (
             list(outcome) if self._is_range() else [self._coerce_outcome(v) for v in outcome]
         )
         # Pad short lists with None, one cell per question.
         if shape:
             coerced.extend([None] * (shape[0] - len(coerced)))
-        self.outcome = coerced
+        self._hold(coerced)
 
     def _set_matrix_outcome(self, outcome: Any) -> None:
         self._refuse_misshapen(outcome)
         if outcome is None or self._is_range():
-            self.outcome = outcome  # the setter turns each Range cell into a RangeValue
+            self._hold(outcome)
             return
-        self.outcome = [[self._coerce_outcome(v) for v in row] for row in outcome]
+        self._hold([[self._coerce_outcome(v) for v in row] for row in outcome])
 
     def _is_range(self) -> bool:
         return getattr(self, "control", None) == "Range"

@@ -15,20 +15,6 @@ msgstr ""
 "Generated-By: Babel 2.19.0\n"
 
 #, python-format
-msgid "%(issue)s (%(item)s)"
-msgstr "%(issue)s (%(item)s)"
-
-#, python-format
-msgid "%(issue)s: %(detail)s"
-msgstr "%(issue)s: %(detail)s"
-
-#, python-format
-msgid "%(num)d more is not listed."
-msgid_plural "%(num)d more are not listed."
-msgstr[0] "További %(num)d nincs felsorolva."
-msgstr[1] "További %(num)d nincs felsorolva."
-
-#, python-format
 msgid "%(question)s (question %(number)d): %(problem)s"
 msgstr "%(question)s (%(number)d. kérdés): %(problem)s"
 
@@ -142,6 +128,12 @@ msgstr "Nem engedélyezett függvény hívása: %(name)s"
 
 msgid "Code block error"
 msgstr "Hiba a kódblokkban"
+
+msgid "Code block computed a fraction"
+msgstr "A kódblokk eredménye nem egész szám"
+
+msgid "Code block left a value an item cannot hold"
+msgstr "A kódblokk egy kérdéshez nem megengedett értéket rendelt"
 
 msgid "Code reads a value set later"
 msgstr "A kód később beállított értéket olvas"
@@ -335,13 +327,6 @@ msgstr ""
 msgid "Not graded: there are no numeric-input items to bound."
 msgstr "Nincs értékelve: nincsenek korlátozható numerikus beviteli kérdések."
 
-msgid ""
-"Open the questionnaire in the editor for the full report, fix it, then "
-"publish again."
-msgstr ""
-"A teljes jelentésért nyissa meg a kérdőívet a szerkesztőben, javítsa ki, "
-"majd tegye közzé újra."
-
 msgid "Ordered comparison that includes out-of-scale answers"
 msgstr "Sorrendi összehasonlítás, amely a skálán kívüli válaszokat is tartalmazza"
 
@@ -364,10 +349,14 @@ msgstr ""
 "feltételhez kötött kérdést kihagyja)."
 
 #, python-format
-msgid "Publishing was refused: %(num)d error must be fixed first: %(issues)s."
-msgid_plural "Publishing was refused: %(num)d errors must be fixed first: %(issues)s."
-msgstr[0] "A közzététel elutasítva: előbb %(num)d hibát kell kijavítani: %(issues)s."
-msgstr[1] "A közzététel elutasítva: előbb %(num)d hibát kell kijavítani: %(issues)s."
+msgid ""
+"QML arithmetic is whole numbers, but the code block computed a fraction "
+"in these names: %(variables)s. Each variable holding a fraction was "
+"dropped; downstream state may be wrong."
+msgstr ""
+"A QML csak egész számokkal dolgozik, de a kódblokk futtatásakor a következő "
+"változók értéke nem egész szám lett: %(variables)s. A rendszer minden ilyen "
+"változót elvetett. Emiatt a későbbi állapot hibás lehet."
 
 #, python-format
 msgid ""
@@ -443,24 +432,12 @@ msgstr ""
 
 #, python-format
 msgid ""
-"The code block ran to its end, but QML arithmetic is whole numbers and "
-"these names computed a fraction: %(variables)s. Each variable holding a "
-"fraction was dropped; downstream state may be wrong."
+"The code block left a value these items cannot hold: %(items)s. Each got "
+"back its answer from before the code block; downstream state may be wrong."
 msgstr ""
-"A kódblokk végigfutott, de a QML-aritmetika csak egész számokkal "
-"dolgozik, és a következő változók értéke tört lett: %(variables)s. A "
-"törtet tartalmazó változókat a rendszer elvetette; a későbbi állapot "
-"hibás lehet."
-
-#, python-format
-msgid ""
-"The code block ran to its end, but it left a value these items cannot "
-"hold: %(items)s. Each got back its answer from before the code block; "
-"downstream state may be wrong."
-msgstr ""
-"A kódblokk végigfutott, de olyan értéket hagyott hátra, amely ezeknél a "
-"kérdéseknél nem megengedett: %(items)s. A rendszer mindegyiknél "
-"visszaállította a kódblokk előtti választ; a későbbi állapot hibás lehet."
+"A kódblokk olyan értéket hagyott hátra, amely ezeknél a kérdéseknél nem "
+"megengedett: %(items)s. A rendszer mindegyiknél visszaállította a "
+"kódblokk előtti választ; a későbbi állapot hibás lehet."
 
 #, python-format
 msgid ""

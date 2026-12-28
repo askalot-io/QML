@@ -31,6 +31,8 @@ def _now_ms() -> int:
 #: missing here, so a new kind of degradation is named before it can be shown.
 WARNING_TYPE_LABELS: dict[str, str] = {
     "codeblock": N_("Code block error"),
+    "codeblock_misfit": N_("Code block left a value an item cannot hold"),
+    "codeblock_fraction": N_("Code block computed a fraction"),
     "precondition": N_("Display condition could not be evaluated"),
     "postcondition": N_("Answer check could not be evaluated"),
     "precondition_unanswered_dependency": N_("Display condition reads an unanswered item"),
@@ -566,11 +568,14 @@ class QMLState(dict):
             removed[item_id] = None
             return None
 
-        shown = set(self.get_history_with_iter())
+        misfits = [
+            item for item in self.get_items() if kept(item.get("id"), item.get("outcome")) is not item.get("outcome")
+        ]
+        # Read only where something misfits: every processor over a stored
+        # state runs this, and a sound state has nothing to place on the path.
+        shown = set(self.get_history_with_iter()) if misfits else set()
         walked = {(self.get_item(item_id) or {}).get("_roster_block_id") for item_id, _ in shown}
-        for item in self.get_items():
-            if kept(item.get("id"), item.get("outcome")) is item.get("outcome"):
-                continue
+        for item in misfits:
             item["outcome"] = None
             block_id = item.get("_roster_block_id")
             iter_key = self.get_current_roster_iter(block_id) if block_id else None
@@ -1484,7 +1489,9 @@ class QMLState(dict):
                 evaluated because it reads an item left unanswered), their
                 '<kind>_orphaned_answer' forms (a condition that read an answer
                 a backward edit took off the path as None),
-                'codeblock', 'roster_iterate_over', 'roster_mask_undeclared',
+                'codeblock', 'codeblock_misfit' and 'codeblock_fraction' (what
+                a block left behind, recorded beside its error if it had one),
+                'roster_iterate_over', 'roster_mask_undeclared',
                 'item_missing', 'display_text' (an expression in an item's
                 displayed text that raised), or an 'external_prefill_<gate>'
                 decline.

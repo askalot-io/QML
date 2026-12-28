@@ -164,12 +164,12 @@ _CODEBLOCK_PARTIAL_AT_LINE_MESSAGE = N_(
     "Variables assigned before the failure are kept; downstream state may be wrong."
 )
 _CODEBLOCK_FRACTION_MESSAGE = N_(
-    "The code block ran to its end, but QML arithmetic is whole numbers and these "
-    "names computed a fraction: %(variables)s. Each variable holding a fraction was dropped; "
+    "QML arithmetic is whole numbers, but the code block computed a fraction in these "
+    "names: %(variables)s. Each variable holding a fraction was dropped; "
     "downstream state may be wrong."
 )
 _CODEBLOCK_MISSHAPEN_MESSAGE = N_(
-    "The code block ran to its end, but it left a value these items cannot hold: %(items)s. "
+    "The code block left a value these items cannot hold: %(items)s. "
     "Each got back its answer from before the code block; downstream state may be wrong."
 )
 _CODEBLOCK_REFUSED_MESSAGE = N_(
@@ -254,8 +254,7 @@ def _error_facts(error: BaseException) -> tuple[str, int | None]:
     respondent's answer into the stored state, a staff page and the logs
     (Loki is not scrubbed). A ``CodeExecutionError`` wraps what the author's
     code raised (its ``__cause__``); the line is the deepest traceback frame in
-    the author's code (``exec`` names it ``<string>``), ``None`` when there is
-    none (a whole-number refusal after the block finished).
+    the author's code (``exec`` names it ``<string>``), ``None`` when there is none.
     """
     cause = error.__cause__ if isinstance(error, CodeExecutionError) and error.__cause__ else error
     line = None
@@ -967,24 +966,28 @@ class FlowProcessor:
             # which is a different claim than "an answer was kept that a gate
             # would have rejected". This is the severity that excludes the
             # survey from dataset construction (R16).
+            #
+            # What it raised and what it left behind are separate facts, each
+            # under its own type, since a repeat of one type only counts up.
             facts: dict[str, Any]
-            if e.misshapen:
-                # It ran to its end and the runner gave these items their
-                # earlier answers back (#3099); named by id, never by value.
-                msgid, facts = _CODEBLOCK_MISSHAPEN_MESSAGE, {"items": ", ".join(e.misshapen)}
-            elif e.fractional:
-                # It ran to its end and the runner dropped what held a fraction
-                # (#1813); the names are the author's, never their values.
-                msgid = _CODEBLOCK_FRACTION_MESSAGE
-                facts = {"variables": ", ".join(e.fractional)}
-            else:
+            if e.__cause__ is not None:
                 error_type, line = _error_facts(e)
                 if line is None:
                     msgid, facts = _CODEBLOCK_PARTIAL_MESSAGE, {"error_type": error_type}
                 else:
                     msgid = _CODEBLOCK_PARTIAL_AT_LINE_MESSAGE
                     facts = {"error_type": error_type, "line": line}
-            self._record_codeblock_warning(item_id, msgid, facts)
+                self._record_codeblock_warning(item_id, "codeblock", msgid, facts)
+            if e.misshapen:
+                # The runner gave these items their earlier answers back
+                # (#3099); named by id, never by value.
+                facts = {"items": ", ".join(e.misshapen)}
+                self._record_codeblock_warning(item_id, "codeblock_misfit", _CODEBLOCK_MISSHAPEN_MESSAGE, facts)
+            if e.fractional:
+                # The runner dropped what held a fraction (#1813); the names
+                # are the author's, never their values.
+                facts = {"variables": ", ".join(e.fractional)}
+                self._record_codeblock_warning(item_id, "codeblock_fraction", _CODEBLOCK_FRACTION_MESSAGE, facts)
             return e.local_env
         except Exception as e:
             # Nothing executed, so no variable the block was supposed to set
@@ -995,11 +998,11 @@ class FlowProcessor:
             else:
                 msgid = _CODEBLOCK_FAILED_TO_START_MESSAGE
                 facts = {"error_type": _error_facts(e)[0]}
-            self._record_codeblock_warning(item_id, msgid, facts)
+            self._record_codeblock_warning(item_id, "codeblock", msgid, facts)
             return context
 
     def _record_codeblock_warning(
-        self, item_id: str | None, msgid: str, facts: dict[str, Any]
+        self, item_id: str | None, warning_type: str, msgid: str, facts: dict[str, Any]
     ) -> None:
         """Log a codeBlock degradation and, for an item's block, record it `critical`.
 
@@ -1008,7 +1011,7 @@ class FlowProcessor:
         """
         self.logger.warning(msgid % facts)
         if item_id:
-            _warning(self.state, item_id, "codeblock", msgid, severity="critical", **facts)
+            _warning(self.state, item_id, warning_type, msgid, severity="critical", **facts)
 
     def _initialize_questionnaire(self, questionnaire_state: QMLState) -> None:
         """

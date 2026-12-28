@@ -24,7 +24,8 @@ Tests survey flow including:
   a scalar answer or a scalar into a group or matrix (#2763), and a stored
   walk that already holds such a value goes on without it and still asks an
   item it had not shown; a row or cell changed in place is undone when the
-  block ends, an error in it included (#3099), with a `critical` record
+  block ends (#3099), and an error in the block, what it left in an item and
+  a fraction are three warnings, with a `critical` record
 - `process_item` refuses an answer to an item whose gate decides False
   (#1768), its block's gate included, and leaves the walk untouched; an
   undecided gate lets it through, a conjunct deciding False refuses after an
@@ -1129,7 +1130,7 @@ _LIST_ANSWERS = (
     "        - {id: s, kind: MatrixQuestion, title: S, rows: [x], columns: [y],"
     " input: {control: Range, min: 0, max: 9}}\n"
 )
-_GIVEN = {"g": [1, 2], "m": [[1, 2]], "s": [[[2, 5]]]}
+_GIVEN = {"g": [1, 2], "m": [[1, 2]], "s": [[[1, 5]]]}
 
 
 def _answered_list_items(code: str) -> tuple[QMLState, FlowProcessor]:
@@ -1226,30 +1227,79 @@ class TestAValueTheItemCannotHold:
             ("g.outcome.append(3)\nm.outcome[0] = 5", "g, m"),
             ("s.outcome[0][0] = [6, 5]", "s"),
             ("s.outcome[0][0] = 5", "s"),
+            ("s.outcome[0][0] = [True, 5]", "s"),
             ("m = 5", "m"),
             ("m = g", "m"),
             ("del m", "m"),
-            ("g.outcome += [3]", None),
-            ("m.outcome[0] = 5\ns.outcome[0][0] = 5\nd = 1 // 0", None),
         ],
     )
     def test_an_answer_changed_in_place_goes_back_when_the_block_ends(self, code, named):
         """#3099: no write in place passes the setter, so the answers are
-        checked when the block ends, by itself (the warning names the items)
-        or on an error (``named`` None), and the walk goes on to its end."""
+        checked when the block ends, the warning names the items, and the walk
+        goes on to its end."""
         state, processor = _answered_list_items(code)
 
         assert {item: state.get_item(item)["outcome"] for item in _GIVEN} == _GIVEN
         (warning,) = state.get_warnings()
-        assert (warning["item_id"], warning["type"], warning["severity"]) == ("a", "codeblock", "critical")
-        if named:
-            assert f"cannot hold: {named}." in warning["message"]
-        else:
-            assert "The code block stopped with" in warning["message"]
+        assert (warning["item_id"], warning["type"], warning["severity"]) == ("a", "codeblock_misfit", "critical")
+        assert f"cannot hold: {named}." in warning["message"]
         for given in ("c", "z"):
             assert processor.get_current_item(state)["id"] == given
             assert processor.process_item(state, given, 1, source=SOURCE_RESPONDENT)["success"]
         assert processor.get_current_item(state)["isLast"]
+
+    @pytest.mark.parametrize(
+        ("code", "recorded"),
+        [
+            ("g.outcome += [3]", {"codeblock": "ValueError at line 1", "codeblock_misfit": "cannot hold: g."}),
+            (
+                "m.outcome[0] = 5\ns.outcome[0][0] = 5\nd = 1 // 0",
+                {"codeblock": "ZeroDivisionError at line 3", "codeblock_misfit": "cannot hold: m, s."},
+            ),
+            (
+                "n = -1\ng.outcome += [2 ** n]",
+                {
+                    "codeblock": "ValueError at line 2",
+                    "codeblock_misfit": "cannot hold: g.",
+                    "codeblock_fraction": "in these names: g.",
+                },
+            ),
+            (
+                "n = -1\ng.outcome.append(2 ** n)",
+                {"codeblock_misfit": "cannot hold: g.", "codeblock_fraction": "in these names: g."},
+            ),
+            (
+                "n = -1\nshare = 2 ** n\nd = 1 // 0",
+                {"codeblock": "ZeroDivisionError at line 3", "codeblock_fraction": "in these names: share."},
+            ),
+            (
+                "n = -1\nshare = 2 ** n\nm.outcome[0] = 5",
+                {"codeblock_misfit": "cannot hold: m.", "codeblock_fraction": "in these names: share."},
+            ),
+            (
+                "n = -1\nshare = 2 ** n\nm.outcome[0] = 5\nd = 1 // 0",
+                {
+                    "codeblock": "ZeroDivisionError at line 4",
+                    "codeblock_misfit": "cannot hold: m.",
+                    "codeblock_fraction": "in these names: share.",
+                },
+            ),
+        ],
+    )
+    def test_an_error_and_what_the_block_left_behind_are_each_recorded(self, code, recorded):
+        """A block that raises may also leave a value an item cannot hold and a
+        fraction: each is a ``critical`` warning of its own, none hides another,
+        and the answers and variables are put right all the same."""
+        state, processor = _answered_list_items(code)
+
+        warnings = {w["type"]: w for w in state.get_warnings()}
+        assert set(warnings) == set(recorded)
+        for kind, words in recorded.items():
+            assert words in warnings[kind]["message"]
+            assert (warnings[kind]["item_id"], warnings[kind]["severity"]) == ("a", "critical")
+        assert {item: state.get_item(item)["outcome"] for item in _GIVEN} == _GIVEN
+        assert "share" not in state.tail_state()["vars"]
+        assert processor.get_current_item(state)["id"] == "c"
 
     def test_a_cell_written_in_place_that_fits_stays(self):
         state, _ = _answered_list_items("m.outcome[0][1] = 3\nm.outcome[0] = [4, m.outcome[0][1]]\ns.outcome[0][0] = [1, 6]")

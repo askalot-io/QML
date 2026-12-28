@@ -9,7 +9,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 import yaml
 from jsonschema.validators import validator_for
@@ -185,6 +185,23 @@ class _DisplayText:
     expressions: list[display_text.Expression]
 
 
+@runtime_checkable
+class QMLContentSource(Protocol):
+    """What :class:`QMLLoader` needs to resolve a ``qml_name`` without a filesystem."""
+
+    def read(self, qml_name: str) -> str:
+        """Return the QML text for ``qml_name``.
+
+        Raises:
+            FileNotFoundError: nothing backs that name.
+        """
+        ...
+
+    def list_names(self) -> list[str]:
+        """Every ``qml_name`` this source can resolve, sorted."""
+        ...
+
+
 class QMLLoader:
     """
     Load and parse QML documents into dictionary structures.
@@ -193,10 +210,9 @@ class QMLLoader:
     and comprehensive type hints.
 
     Where the bytes come from is a seam. Pass ``content_source`` (a
-    ``askalot_qml.core.qml_source.QMLContentSource`` — in production the
-    document-store-backed ``RepositoryQMLSource``) and ``load_from_file`` /
-    ``list_available_files`` resolve names through it instead of the
-    filesystem. Everything above the load call — parse, schema validation,
+    :class:`QMLContentSource`, e.g. one that reads a document store) and
+    ``load_from_file`` / ``list_available_files`` resolve names through it instead
+    of the filesystem. Everything above the load call — parse, schema validation,
     kind/reserved-id checks, flattening — is identical either way, so a caller
     swapping storage changes one constructor argument and nothing else. Without
     a source the loader reads ``qml_dir``; that path serves fixtures and the
@@ -212,7 +228,7 @@ class QMLLoader:
         qml_dir: str | Path | None = None,
         schema_path: str | Path | None = _UNSET,
         logger: logging.Logger | None = None,
-        content_source: Any | None = None,
+        content_source: QMLContentSource | None = None,
     ):
         """
         Initialize QML loader.
@@ -262,8 +278,7 @@ class QMLLoader:
             Parsed questionnaire dictionary
 
         Raises:
-            FileNotFoundError: nothing backs that name (the document-store
-                source raises ``QMLDocumentMissingError``, a subclass)
+            FileNotFoundError: nothing backs that name
             ValueError: neither a ``content_source`` nor a ``qml_dir`` was
                 given, so the name resolves against nothing
             ValidationError: If QML doesn't match schema

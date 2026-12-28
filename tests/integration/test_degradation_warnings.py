@@ -25,7 +25,7 @@ would have rejected. These tests cover the collection contract end to end:
   `iterateOver` reads a Textarea answer ('Jane') or a Checkbox mask names only
   the expression, never the value or its bits. What the author's code alone
   decides is named: an AST refusal's reason (codeBlock, condition) and the
-  variables a block that ran to its end left holding a fraction.
+  variables a block left holding a fraction, under a warning of its own.
 - The two condition kinds fail in OPPOSITE directions (#658): an unevaluatable
   precondition returns False (the item is skipped, `degraded`, and the survey
   stays dataset-eligible) while an unevaluatable postcondition returns True (the
@@ -489,10 +489,12 @@ class TestAuthorCodeFactsAreNamed:
             # 2 ** (1 - 3) is 0.25, which only the answer made.
             processor.process_item(state, "q3", 1, source=SOURCE_RESPONDENT)
 
-        [warning] = [w for w in _warnings_of_type(state, "codeblock") if w["item_id"] == "q3"]
+        [warning] = _warnings_of_type(state, "codeblock_fraction")
+        assert warning["item_id"] == "q3"
+        assert [w["item_id"] for w in _warnings_of_type(state, "codeblock")] == ["q1"]
         assert warning["severity"] == "critical"
         assert warning["message_vars"] == {"variables": "share"}
-        assert "ran to its end" in warning["message"]
+        assert "computed a fraction in these names: share." in warning["message"]
         assert "0.25" not in json.dumps(warning)
         assert not [r for r in caplog.records if "0.25" in r.getMessage()]
         # The block ran to its end; only the fractional variable was dropped.

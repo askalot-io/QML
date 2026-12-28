@@ -31,11 +31,12 @@ class CodeExecutionError(Exception):
     must survive (the flow continues on that partial state rather than
     discarding a respondent's progress).
 
-    ``fractional`` names the variables and item proxies a block that ran to
-    its end left holding a fraction (#1813), empty for a block that raised:
-    names from the author's code, never their values, so a warning may carry
-    them (#2190). ``misshapen`` names, the same way, the items such a block
-    left holding a value they cannot hold (#3099).
+    ``fractional`` names the variables and item proxies the block left holding
+    a fraction (#1813): names from the author's code, never their values, so a
+    warning may carry them (#2190). ``misshapen`` names, the same way, the
+    items it left holding a value they cannot hold (#3099). Both are found
+    whether the block raised or ran to its end; ``__cause__`` is what it
+    raised, ``None`` when it ran to its end.
     """
 
     def __init__(
@@ -50,6 +51,19 @@ class CodeExecutionError(Exception):
         self.local_env = local_env
         self.fractional = fractional
         self.misshapen = misshapen
+
+
+def _same_answer(now: Any, before: Any) -> bool:
+    """Whether a block left an answer as it was, ``before`` being a copy taken
+    before it ran, so a list changed in place differs from it. Equal answers
+    have one shape, so an unchanged one needs no second check; a Range cell
+    raises when compared with the list a block put in its place, which is then
+    judged. Comparing the stored pairs instead would not do: ``[True, 5]``
+    equals ``[1, 5]``, and a Range answer refuses a truth value as an end."""
+    try:
+        return now is before or bool(now == before)
+    except TypeError:
+        return False
 
 
 class CodeRefused(ValueError):
@@ -702,19 +716,23 @@ class PythonRunner:
                 # interpreter's additions inside the contract.
                 local_env["__output__"] = self.captured_output
                 self._strip_interpreter_bookkeeping(local_env)
-                self._restore_misshapen(local_env, answers_before)
-                self._drop_fractions(local_env, held_before)
+                # Fractions first: an answer given back no longer holds the one
+                # the block put in it.
+                fractional = self._drop_fractions(local_env, held_before)
+                misshapen = self._restore_misshapen(local_env, answers_before)
                 # The failure is raised rather than reported through a key in
                 # the returned environment: a returned environment is
                 # indistinguishable from a successful run unless every caller
                 # remembers to look, and none did.
-                raise CodeExecutionError(str(e), local_env) from e
+                raise CodeExecutionError(
+                    str(e), local_env, fractional=tuple(fractional), misshapen=tuple(misshapen)
+                ) from e
 
             # Add the captured output to the environment
             local_env["__output__"] = self.captured_output
             self._strip_interpreter_bookkeeping(local_env)
-            misshapen = self._restore_misshapen(local_env, answers_before)
             fractional = self._drop_fractions(local_env, held_before)
+            misshapen = self._restore_misshapen(local_env, answers_before)
             if misshapen:
                 raise CodeExecutionError(
                     f"{', '.join(map(repr, misshapen))} cannot hold the value the code left in them",
@@ -759,7 +777,7 @@ class PythonRunner:
 
         found: list[str] = []
         for name, (proxy, before) in answers_before.items():
-            if proxy.outcome is not before and not proxy.can_store(proxy):
+            if not _same_answer(proxy.outcome, before) and not proxy.can_store(proxy):
                 proxy.outcome = before
                 found.append(name)
         for name, (proxy, _) in answers_before.items():

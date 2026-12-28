@@ -16,10 +16,9 @@ Tests the pure functions in askalot_qml.core.qml_translation:
   keyed, replaced and re-read like the other texts
 - Every label of a declared rating scale is a key, the out-of-scale answers' included: a
   translation without one is incomplete, a key for a code the item lacks is an unknown code,
-  carry-forward copies the unchanged labels, the overlay rewrites the ordered options from the
+  carry-forward copies the unchanged labels, and the overlay rewrites the ordered options from the
   translated labels keeping order and out-of-scale flags (two items sharing one anchored
-  `input` or `labels` mapping each keep their own translation), and a seeded row lacks
-  exactly the label a new version added
+  `input` or `labels` mapping each keep their own translation)
 - A translation keeps every `{{expression}}` of its source text: one reworded or reordered around
   the same reads saves, one dropped, renamed or added is refused naming the key, and one moved
   into an HTML tag or attribute is refused
@@ -833,40 +832,6 @@ class TestDeclaredScaleOverlay:
             "HU Neither",
             "HU Disagree",
         ]
-
-
-class TestSeedingADeclaredScale:
-    """Seeding computes the untranslated list against the version's own labels."""
-
-    def test_a_seeded_row_lacks_exactly_the_label_the_new_version_added(self):
-        from types import SimpleNamespace
-
-        from askalot_qml.core.qml_translation import seed_translations
-
-        old_content = SCALED_QML.replace('              8: "Don\'t know"\n', "")
-        old_qml = _load(old_content)
-        inserted = []
-        repository = SimpleNamespace(
-            qml_translation_seed_plan=lambda questionnaire_id, version_id: SimpleNamespace(
-                version_content=SCALED_QML,
-                sources=[
-                    SimpleNamespace(
-                        locale="hu",
-                        ancestor_version_id="v1",
-                        ancestor_content=old_content,
-                        texts=_hungarian(old_qml),
-                        human_edited_at=None,
-                    )
-                ],
-            ),
-            insert_seeded_translations=lambda questionnaire_id, version_id, rows: (
-                inserted.extend(rows) or [row.locale for row in rows]
-            ),
-        )
-
-        assert seed_translations(repository, "q-1", "v2") == ["hu"]
-        assert inserted[0].untranslated == ["item:q_mood/labels/8"]
-        assert inserted[0].texts == _hungarian(old_qml)
 
 
 LITERAL_BRACES_QML = """

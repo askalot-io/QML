@@ -20,20 +20,6 @@ msgstr ""
 "Generated-By: Babel 2.19.0\n"
 
 #, python-format
-msgid "%(issue)s (%(item)s)"
-msgstr "%(issue)s (%(item)s)"
-
-#, python-format
-msgid "%(issue)s: %(detail)s"
-msgstr "%(issue)s : %(detail)s"
-
-#, python-format
-msgid "%(num)d more is not listed."
-msgid_plural "%(num)d more are not listed."
-msgstr[0] "%(num)d autre n'est pas listée."
-msgstr[1] "%(num)d autres ne sont pas listées."
-
-#, python-format
 msgid "%(question)s (question %(number)d): %(problem)s"
 msgstr "%(question)s (question %(number)d) : %(problem)s"
 
@@ -145,6 +131,12 @@ msgstr "Appel d'une fonction non autorisée : %(name)s"
 
 msgid "Code block error"
 msgstr "Erreur dans un bloc de code"
+
+msgid "Code block computed a fraction"
+msgstr "Le bloc de code a produit une fraction"
+
+msgid "Code block left a value an item cannot hold"
+msgstr "Le bloc de code a laissé une valeur qu'un élément n'accepte pas"
 
 msgid "Code reads a value set later"
 msgstr "Le code lit une valeur définie plus loin"
@@ -339,13 +331,6 @@ msgstr ""
 msgid "Not graded: there are no numeric-input items to bound."
 msgstr "Non noté : aucun élément à saisie numérique n'est à borner."
 
-msgid ""
-"Open the questionnaire in the editor for the full report, fix it, then "
-"publish again."
-msgstr ""
-"Ouvrez le questionnaire dans l'éditeur pour consulter le rapport complet,"
-" corrigez-le, puis publiez-le à nouveau."
-
 msgid "Ordered comparison that includes out-of-scale answers"
 msgstr "Comparaison d'ordre qui inclut des réponses hors échelle"
 
@@ -368,14 +353,15 @@ msgstr ""
 "(l'élément concerné est ignoré)."
 
 #, python-format
-msgid "Publishing was refused: %(num)d error must be fixed first: %(issues)s."
-msgid_plural "Publishing was refused: %(num)d errors must be fixed first: %(issues)s."
-msgstr[0] ""
-"Publication refusée : %(num)d erreur doit d'abord être corrigée : "
-"%(issues)s."
-msgstr[1] ""
-"Publication refusée : %(num)d erreurs doivent d'abord être corrigées : "
-"%(issues)s."
+msgid ""
+"QML arithmetic is whole numbers, but the code block computed a fraction "
+"in these names: %(variables)s. Each variable holding a fraction was "
+"dropped; downstream state may be wrong."
+msgstr ""
+"QML ne travaille qu’avec des nombres entiers, mais le bloc de code a "
+"produit des valeurs fractionnaires pour les variables suivantes : "
+"%(variables)s. Toutes les variables contenant une valeur fractionnaire ont "
+"été supprimées. L’état du système peut donc être erroné par la suite."
 
 #, python-format
 msgid ""
@@ -451,25 +437,12 @@ msgstr ""
 
 #, python-format
 msgid ""
-"The code block ran to its end, but QML arithmetic is whole numbers and "
-"these names computed a fraction: %(variables)s. Each variable holding a "
-"fraction was dropped; downstream state may be wrong."
+"The code block left a value these items cannot hold: %(items)s. Each got "
+"back its answer from before the code block; downstream state may be wrong."
 msgstr ""
-"Le bloc de code s'est exécuté jusqu'au bout, mais l'arithmétique QML ne "
-"porte que sur des nombres entiers et ces noms ont produit une fraction : "
-"%(variables)s. Toute variable contenant une fraction a été supprimée ; "
-"l'état qui en découle peut être erroné."
-
-#, python-format
-msgid ""
-"The code block ran to its end, but it left a value these items cannot "
-"hold: %(items)s. Each got back its answer from before the code block; "
-"downstream state may be wrong."
-msgstr ""
-"Le bloc de code s'est exécuté jusqu'au bout, mais il a laissé une valeur "
-"que ces éléments n'acceptent pas : %(items)s. Chacun a retrouvé la "
-"réponse qu'il avait avant le bloc de code ; l'état qui en découle peut "
-"être erroné."
+"Le bloc de code a laissé une valeur que ces éléments n'acceptent pas : "
+"%(items)s. Chacun a retrouvé la réponse qu'il avait avant le bloc de code "
+"; l'état qui en découle peut être erroné."
 
 #, python-format
 msgid ""
