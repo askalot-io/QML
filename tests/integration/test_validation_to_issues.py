@@ -27,6 +27,12 @@ severity (error/warning), machine type, human message, and suggestion:
   negative one included), or ``in`` a list of numbers or an empty list, is
   decided (#2241, unless a codeBlock stores into the Textarea); and an
   infeasible check on a coded answer stays an error beside the text.
+- A Roster item or capped-Group member whose own gate no answer satisfies is
+  an ``unreachable_item`` (#2856), and a codeBlock that reads a Roster item's
+  ``.outcomes`` leaves the conditions on its answer verified (#2864).
+- Inside a Roster or a capped Group: an answer a codeBlock stores is not the
+  submitted one (#3088), an empty cell and a gate's own unanswered item read
+  ``None``, and a check reads what an earlier iteration wrote (#3089).
 - Text a codeBlock or codeInit writes has no Int: a variable written text is
   unverified and a condition reading it is left out with one
   ``inexact_condition`` naming "a text value"; an ordering on it is never
@@ -214,6 +220,7 @@ from unittest.mock import patch
 import pytest
 import yaml
 from askalot_common.i18n import SUPPORTED_LOCALES
+from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.core.validation_processor import (
@@ -224,11 +231,12 @@ from askalot_qml.core.validation_processor import (
     _denies_every_other_option,
     _none_unsafe_item_references,
 )
-from askalot_qml.models.qml_state import QMLState
+from askalot_qml.models.qml_state import SOURCE_SYNTHETIC, QMLState
 from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
 from askalot_qml.z3.static_builder import StaticBuilder
 from z3 import Int
 
+from tests.helpers.flow_walker import walk_and_answer
 from tests.helpers.soundness_fuzz import unsound
 
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures"
@@ -1144,9 +1152,14 @@ questionnaire:
         issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
         assert [i for i in issues if i["type"] == "write_only_variable"] == []
 
-    def test_the_household_showcase_has_no_finding(self):
-        """The Roster showcase the guide and the story draw from validates clean."""
-        assert _processor("roster_household_showcase.qml").to_issues() == []
+    def test_the_household_showcase_has_one_finding_its_mask(self):
+        """The Roster showcase the guide and the story draw from has no error,
+        and one warning: the model does not lower its mask, ``2 ** n - 1`` (#2942)."""
+        issues = _processor("roster_household_showcase.qml").to_issues()
+
+        assert [(i["item_id"], i["type"], i["severity"]) for i in issues] == [
+            ("members", "skipped_condition", "warning")
+        ]
 
     def test_duplicate_input_bound_warns(self):
         """q_pct's postcondition restates the Slider's exact min/max → WARN."""
@@ -3613,6 +3626,303 @@ class TestEveryInexactConditionIsVisible:
         ]
 
         assert silent == [], silent
+
+
+def _household(activity_gate: str = "q_age.outcome >= 15", hours_gate: str | None = None, cap: bool = False) -> str:
+    """A Checkbox of who is present; a Roster over it asking age, activity
+    (gated) and hours (gated); and, with ``cap``, a Group of ``count: 1`` whose
+    second member is gated on a code its first item's control does not have."""
+    radio = {"control": "Radio", "labels": {1: "a", 2: "b", 3: "c", 4: "d", 5: "e"}}
+
+    def item(item_id: str, control: dict, gate: str | None = None) -> dict:
+        entry = {"id": item_id, "kind": "Question", "title": item_id, "input": control}
+        return {**entry, "precondition": [{"predicate": gate}]} if gate else entry
+
+    blocks = [
+        {"id": "b1", "kind": "Group", "title": "B", "items": [
+            item("q_present", {"control": "Checkbox", "labels": {1: "one", 2: "two"}}), item("q_type", radio)]},
+        {"id": "people", "kind": "Roster", "title": "R", "iterateOver": "q_present.outcome",
+         "labels": {1: "one", 2: "two"}, "items": [
+             item("q_age", {"control": "Editbox", "min": 0, "max": 120}),
+             item("q_activity", radio, activity_gate),
+             item("q_hours", {"control": "Editbox", "min": 0, "max": 80},
+                  hours_gate or "q_age.outcome >= 15 and q_activity.outcome == 1")]},
+    ]
+    if cap:
+        blocks.append({"id": "module", "kind": "Group", "title": "M", "count": 1, "items": [
+            item("q_first", radio), item("q_second", radio, "q_type.outcome == 9"), item("q_third", radio)]})
+    return _dump_yaml({"qmlVersion": "2.0", "questionnaire": {"title": "t", "blocks": blocks}})
+
+
+@pytest.mark.integration
+class TestRosterInnerGateNeverTrue:
+    """#2856: an item inside a Roster or a capped Group whose own gate no answer
+    satisfies is reported as an ordinary unreachable item is; one the mask or
+    the cap alone may leave out is CONDITIONAL and reported as nothing."""
+
+    def _unreachable(self, source: str) -> list[str]:
+        issues = ValidationProcessor(QMLState(QMLLoader().load_from_string(source))).to_issues()
+        assert {i["type"] for i in issues} <= {"unreachable_item"}, issues
+        return [i["item_id"] for i in issues]
+
+    def test_the_sound_roster_reports_nothing(self):
+        source = _household()
+
+        assert self._unreachable(source) == []
+        classes = ValidationProcessor(QMLState(QMLLoader().load_from_string(source))).get_item_classifications()
+        assert {classes[i]["precondition"]["status"] for i in ("q_age", "q_activity", "q_hours")} == {"CONDITIONAL"}
+
+    def test_a_gate_on_a_code_the_control_does_not_have(self):
+        assert self._unreachable(_household(hours_gate="q_age.outcome >= 15 and q_activity.outcome == 6")) == ["q_hours"]
+
+    def test_a_gate_past_the_maximum(self):
+        assert self._unreachable(_household(activity_gate="q_age.outcome >= 150")) == ["q_activity"]
+
+    def test_a_capped_member_with_an_impossible_gate(self):
+        assert self._unreachable(_household(cap=True)) == ["q_second"]
+
+
+@pytest.mark.integration
+class TestReadingOutcomesComputesNoAnswer:
+    """#2864: a codeBlock that reads ``X.outcomes``, a Roster item's answers by
+    iteration, writes nothing into ``X.outcome``, so the conditions reading it
+    stay verified. One that may write ``X.outcome`` still leaves them out."""
+
+    _LOOP = "n = 0\nfor bit in [1, 2]:\n    if q_age.outcomes.get(bit) is not None:\n        n = n + 1\n"
+
+    def _inexact(self, code: str) -> set[str]:
+        raw = yaml.safe_load(_household())
+        raw["questionnaire"]["blocks"].append({"id": "end", "kind": "Group", "title": "E", "items": [
+            {"id": "q_end", "kind": "Question", "title": "end", "codeBlock": code,
+             "input": {"control": "Radio", "labels": {1: "a", 2: "b"}}}]})
+        processor = ValidationProcessor(QMLState(QMLLoader().load_from_string(_dump_yaml(raw))))
+        return {i["item_id"] for i in processor.to_issues() if i["type"] == "inexact_condition"}
+
+    def test_the_household_labour_roster_is_verified(self):
+        issues = _processor("roster_household_labour.qml").to_issues()
+
+        assert [i["item_id"] for i in issues if i["type"] in ("inexact_condition", "skipped_condition")] == []
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            _LOOP,
+            "n = sum([1 for k in range(2) if q_age.outcomes.get(2 ** k) is not None])",
+            "ages = q_age.outcomes\nn = len(ages)",
+            "n = max(q_age.outcomes.values())",
+        ],
+        ids=["loop", "comprehension", "bound", "values"],
+    )
+    def test_a_read_leaves_the_inner_conditions_verified(self, code):
+        assert self._inexact(code) == set()
+
+    @pytest.mark.parametrize(
+        "code",
+        [
+            _LOOP + "for bit in [1, 2]:\n    q_age.outcome = q_age.outcomes.get(bit)",
+            "a = q_age\nfor bit in [1, 2]:\n    a.outcome = bit",
+            "a = [q_age, q_age.outcomes]",
+        ],
+        ids=["store", "alias", "held-in-a-list"],
+    )
+    def test_code_that_may_write_the_answer_still_leaves_them_out(self, code):
+        assert self._inexact(code) == {"q_activity", "q_hours"}
+
+
+_CHOICE = {"control": "Radio", "labels": {1: "a", 2: "b"}}
+
+
+def _in_a_block(block: dict[str, Any], *items: dict[str, Any]) -> QMLState:
+    """``items`` (Radios coded 1 and 2 unless they say otherwise) in ``block``, loaded."""
+    entries = [{"kind": "Question", "title": item["id"], "input": _CHOICE, **item} for item in items]
+    questionnaire = {"title": "t", "codeInit": "v = 0", "blocks": [{"id": "b", "title": "B", **block, "items": entries}]}
+    return QMLState(QMLLoader().load_from_string(_dump_yaml({"qmlVersion": "2.0", "questionnaire": questionnaire})))
+
+
+_ROSTER = {"kind": "Roster", "iterateOver": "1", "labels": {1: "one", 2: "two"}}
+_TWICE = {**_ROSTER, "iterateOver": "3"}
+_CAPPED = {"kind": "Group", "count": 1}
+_PLAIN = {"kind": "Group"}
+
+
+def _judged(state: QMLState, item: str) -> tuple[str, str, set[str]]:
+    """``item``'s gate and check verdicts, and the warnings that say it is unverified."""
+    processor = ValidationProcessor(state)
+    entry = processor.get_item_classifications()[item]
+    unverified = {
+        i["type"] for i in processor.to_issues()
+        if i["item_id"] == item and i["type"] in ("inexact_condition", "skipped_condition")
+    }
+    return entry["precondition"]["status"], entry["postcondition"]["invariant"], unverified
+
+
+def _accepted(state: QMLState, *answers: tuple[str, Any]) -> list[bool]:
+    """Whether each answer is accepted; each item must be the one the walk presents."""
+    processor = FlowProcessor(state)
+    accepted = []
+    for item, answer in answers:
+        assert processor.get_current_item(state)["id"] == item
+        accepted.append(processor.process_item(state, item, answer, source=SOURCE_SYNTHETIC)["success"])
+    return accepted
+
+
+@pytest.mark.integration
+class TestAnAnswerCodeStoresInARosterOrACappedGroup:
+    """#3088: what a codeBlock stores into the answer of a Roster item or a
+    capped-Group member is not the answer submitted. The item's own check is
+    judged on the submitted one, and every other reader of it is left out of
+    the checks and named."""
+
+    @pytest.mark.parametrize("block", [_ROSTER, _CAPPED], ids=["roster", "capped"])
+    @pytest.mark.parametrize(("check", "accepts"), [("q.outcome == 1", True), ("q.outcome == 2", False)])
+    def test_the_items_own_check_reads_the_submitted_answer(self, block, check, accepts):
+        def state():
+            return _in_a_block(block, {"id": "q", "postcondition": [{"predicate": check, "hint": "h"}],
+                                       "codeBlock": "q.outcome = 2"})
+
+        assert _accepted(state(), ("q", 1)) == [accepts]
+        assert _judged(state(), "q") == ("CONDITIONAL", "CONSTRAINING", {"inexact_condition"})
+        types = {i["type"] for i in ValidationProcessor(state()).to_issues()}
+        assert not types & {"infeasible_postcondition", "globally_false_postcondition", "tautological_postcondition"}
+
+    def test_a_later_gate_on_the_stored_value_is_left_undecided_and_named(self):
+        def state(code: str | None):
+            stored = {"codeBlock": code} if code else {}
+            return _in_a_block(
+                _ROSTER, {"id": "s", "input": {"control": "Switch"}, **stored},
+                {"id": "q", "precondition": [{"predicate": "s.outcome == 2"}]},
+            )
+
+        assert _accepted(state("s.outcome = 2"), ("s", 1), ("q", 1)) == [True, True]
+        assert _judged(state("s.outcome = 2"), "q") == ("CONDITIONAL", "NONE", {"inexact_condition"})
+        # Nothing stores into it: no answer of a Switch is 2.
+        assert _judged(state(None), "q") == ("NEVER", "NONE", set())
+
+
+@pytest.mark.integration
+class TestAnEmptyAnswerOpensAGate:
+    """An empty cell of an answer list, and the answer a gate reads of its own
+    item, are ``None``, for which ``not in [1, 2]`` holds: no such gate is NEVER,
+    in a Roster and a capped Group as in a plain one."""
+
+    _LISTS = {
+        "matrix": ({"kind": "MatrixQuestion", "rows": ["A"], "columns": ["B"]}, "m.outcome[0][0]", [[None]]),
+        "group": ({"kind": "QuestionGroup", "questions": ["A"]}, "m.outcome[0]", [None]),
+    }
+
+    @pytest.mark.parametrize("block", [_ROSTER, _PLAIN], ids=["roster", "plain"])
+    @pytest.mark.parametrize("shape", sorted(_LISTS))
+    def test_an_empty_cell(self, block, shape):
+        extra, read, empty = self._LISTS[shape]
+
+        def state(predicate: str):
+            return _in_a_block(block, {"id": "m", **extra}, {"id": "q", "precondition": [{"predicate": predicate}]})
+
+        assert _accepted(state(f"{read} not in [1, 2]"), ("m", empty), ("q", 1)) == [True, True]
+        assert _judged(state(f"{read} not in [1, 2]"), "q")[0] == "CONDITIONAL"
+        # A code the control does not have stays impossible where the cell is modelled.
+        if shape == "matrix" or block is _PLAIN:
+            assert _judged(state(f"{read} == 3"), "q")[0] == "NEVER"
+
+    def test_an_empty_cell_of_a_capped_member(self):
+        blocks = [
+            {"id": "g", "kind": "Group", "count": 1, "items": [
+                {"id": "m", "kind": "MatrixQuestion", "title": "m", "rows": ["A"], "columns": ["B"], "input": _CHOICE}]},
+            {"id": "e", "kind": "Group", "items": [
+                {"id": "q", "kind": "Question", "title": "q", "input": _CHOICE,
+                 "precondition": [{"predicate": "m.outcome[0][0] not in [1, 2]"}]}]},
+        ]
+        source = _dump_yaml({"qmlVersion": "2.0", "questionnaire": {"title": "t", "blocks": blocks}})
+
+        assert _accepted(QMLState(QMLLoader().load_from_string(source)), ("m", [[None]]), ("q", 1)) == [True, True]
+        assert _judged(QMLState(QMLLoader().load_from_string(source)), "q")[0] == "CONDITIONAL"
+
+    @pytest.mark.parametrize(("block", "asked"), [(_ROSTER, "CONDITIONAL"), (_CAPPED, "CONDITIONAL"), (_PLAIN, "ALWAYS")],
+                             ids=["roster", "capped", "plain"])
+    def test_a_gate_on_its_own_items_answer(self, block, asked):
+        def state(predicate: str):
+            return _in_a_block(block, {"id": "a", "precondition": [{"predicate": predicate}]})
+
+        assert _accepted(state("a.outcome not in [1, 2]"), ("a", 1)) == [True]
+        assert _judged(state("a.outcome not in [1, 2]"), "a")[0] == asked
+        # Never asked: the gate waits for the answer it would let in.
+        assert _judged(state("a.outcome == 1"), "a")[0] == "NEVER"
+        assert walk_and_answer(FlowProcessor(state("a.outcome == 1")), state("a.outcome == 1"), {}) == []
+
+    def test_a_check_worded_like_the_gate_reads_the_answer(self):
+        same = [{"predicate": "a.outcome != 1", "hint": "h"}]
+
+        def state():
+            return _in_a_block(_PLAIN, {"id": "a", "precondition": same, "postcondition": same})
+
+        assert _accepted(state(), ("a", 1)) == [False]
+        assert _judged(state(), "a") == ("ALWAYS", "CONSTRAINING", set())
+
+    def test_a_member_its_own_gate_lets_in_takes_the_slot(self):
+        impossible = {"id": "b", "postcondition": [{"predicate": "1 == 2", "hint": "h"}]}
+        first = {"id": "a", "precondition": [{"predicate": "a.outcome not in [1, 2]"}]}
+        issues = ValidationProcessor(_in_a_block(_CAPPED, first, impossible)).to_issues()
+
+        assert "global_unsat" not in {i["type"] for i in issues}
+
+
+@pytest.mark.integration
+class TestAVariableAnEarlierIterationWrote:
+    """#3089: a Roster item's gate and check read what an earlier iteration left
+    in a variable, not only what it held before the Roster."""
+
+    @pytest.mark.parametrize(("check", "code"), [("v == 0", "v = 1"), ("q.outcome + v <= 2", "v = v + 1")])
+    def test_a_check_that_refuses_the_second_person_is_not_redundant(self, check, code):
+        def state():
+            return _in_a_block(_TWICE, {"id": "q", "postcondition": [{"predicate": check, "hint": "h"}], "codeBlock": code})
+
+        assert _accepted(state(), ("q", 2 if "q" in check else 1), ("q", 2 if "q" in check else 1)) == [True, False]
+        assert _judged(state(), "q")[1] == "CONSTRAINING"
+
+    @staticmethod
+    def _around(before: dict[str, Any], roster_item: dict[str, Any], after: dict[str, Any]) -> QMLState:
+        """Three Switches: ``before`` a Roster of two people, in it, and after it."""
+        blocks = [
+            {"id": block, "title": block, **spec,
+             "items": [{"kind": "Question", "title": item["id"], "input": {"control": "Switch"}, **item}]}
+            for block, spec, item in (("g", _PLAIN, before), ("r", _TWICE, roster_item), ("e", _PLAIN, after))
+        ]
+        questionnaire = {"title": "t", "codeInit": "v = 1\nw = 1", "blocks": blocks}
+        return QMLState(QMLLoader().load_from_string(_dump_yaml({"qmlVersion": "2.0", "questionnaire": questionnaire})))
+
+    def test_a_check_reads_the_answer_an_earlier_iteration_stored(self):
+        """``x`` must be answered 1; the first person's code stores 2 into it."""
+        def state(code: str | None):
+            q = {"id": "q", "postcondition": [{"predicate": "x.outcome != 2", "hint": "h"}]}
+            x = {"id": "x", "postcondition": [{"predicate": "x.outcome == 1", "hint": "h"}]}
+            return self._around(x, {**q, **({"codeBlock": code} if code else {})}, {"id": "z"})
+
+        assert _accepted(state("x.outcome = 2"), ("x", 1), ("q", 1), ("q", 1)) == [True, True, False]
+        assert _judged(state("x.outcome = 2"), "q")[1] == "CONSTRAINING"
+        assert _judged(state(None), "q")[1] == "TAUTOLOGICAL"
+
+    @pytest.mark.parametrize(
+        ("code", "named"),
+        [("w = v\nv = ''", {"inexact_condition"}), ("w = v\nv = 3", set())],
+        ids=["text", "number"],
+    )
+    def test_a_copy_of_what_an_earlier_iteration_left_is_unverified(self, code, named):
+        """``w = v`` copies the text the previous person's code left in ``v``."""
+        def state():
+            return self._around(
+                {"id": "x"}, {"id": "p", "codeBlock": code},
+                {"id": "a", "precondition": [{"predicate": "not w and w != 0"}]},
+            )
+
+        if named:
+            assert _accepted(state(), ("x", 1), ("p", 1), ("p", 1), ("a", 1)) == [True] * 4
+        status, _, unverified = _judged(state(), "a")
+        assert (status, unverified) == ("CONDITIONAL" if named else "NEVER", named)
+
+    def test_a_variable_only_the_items_before_the_roster_write_stays_exact(self):
+        state = _in_a_block(_TWICE, {"id": "q", "postcondition": [{"predicate": "v == 0", "hint": "h"}]})
+
+        assert _judged(state, "q")[1] == "TAUTOLOGICAL"
 
 
 @pytest.mark.integration

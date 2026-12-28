@@ -30,10 +30,9 @@ Range answer however in-bounds it is, so a scalar prefill is declined.
 
 A **Checkbox** is a bitmask here and in the Z3 model alike
 (`_domain_constraint_builders`, #1140): any sum of distinct declared keys,
-0 included. One deliberate departure from the Z3 model remains, correct for a
-*runtime answer*:
-- **Switch** carries no `labels` in the schema (it has `on`/`off`), so the Z3
-  builder emits no domain constraint for it; the real runtime domain is {0, 1}.
+0 included. A **Switch** carries no `labels` in the schema (it has
+`on`/`off`), so its domain is `core.controls.SWITCH_CODES`, which the Z3 model
+reads too (#2787).
 
 Only `Question` items are injectable in v1. `QuestionGroup` / `MatrixQuestion`
 (list / nested-list outcomes) and `Comment` return False, so an external flag
@@ -79,6 +78,7 @@ from askalot_common.i18n import Sentence
 
 from askalot_qml.core.controls import (
     MAX_SAFE_INTEGER,
+    SWITCH_CODES,
     answer_shape,
     checkbox_mask,
     coerce_scalar,
@@ -320,7 +320,7 @@ def _in_control_domain(input_spec: dict[str, Any], value: Any) -> bool:
         # Switch domain is {off=0, on=1}; accept the bool equivalents too.
         if isinstance(value, bool):
             return True
-        return _is_int(coerced) and coerced in (0, 1)
+        return _is_int(coerced) and coerced in SWITCH_CODES
 
     if control == "Checkbox":
         # Bitmask: non-negative int whose set bits are all declared label keys.

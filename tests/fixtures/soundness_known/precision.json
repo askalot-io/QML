@@ -6,7 +6,9 @@
   "compound_case": {"tight": 152, "total": 169},
   "fold_case": {"tight": 128, "total": 142},
   "block_case": {"tight": 99, "total": 162},
-  "controls_case": {"tight": 119, "total": 157},
-  "roster_case": {"tight": 153, "total": 161},
-  "blank_case": {"tight": 139, "total": 171}
+  "controls_case": {"tight": 121, "total": 157},
+  "roster_case": {"tight": 174, "total": 185},
+  "presence_case": {"tight": 51, "total": 62},
+  "blank_case": {"tight": 139, "total": 171},
+  "scoped_answer_case": {"tight": 17, "total": 39}
 }

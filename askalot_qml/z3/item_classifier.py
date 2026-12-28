@@ -130,22 +130,15 @@ class ItemClassifier:
                     reachability_solver, P_form, scope=_GATE_SCOPE, item_id=item_id, what="reachability"
                 ) == unsat
 
-            # Classification-safety: an item registered as
-            # conditionally-present (capped-Group draw / Roster bit) is
-            # *selection-absent*, not dead code. Its precondition being
-            # unsatisfiable in isolation only means "this item is not drawn",
-            # which is legitimate — the validation question for such items is
-            # "IF drawn, is it well-typed and are its conditions SAT", never
-            # "is it always reachable". So NEVER is demoted to CONDITIONAL:
-            # the item is drawn on some selections and absent on others. An
-            # ALWAYS result is likewise impossible for a conditionally-present
-            # item (it can always be skipped), so clamp that too.
-            if self.builder.is_conditionally_present(item_id):
-                pre_status = "CONDITIONAL"
-            elif precondition_always and P_exact:
-                pre_status = "ALWAYS"
-            elif precondition_never:
+            # A Roster item or a capped-Group member (conditionally present) can
+            # be left out although its gate holds, by its mask or its cap, so
+            # ALWAYS is never claimed for it. NEVER is (#2856): P is the gate of
+            # the item where it is presented, and one no answer satisfies there
+            # is dead whatever the mask or the cap picks.
+            if precondition_never:
                 pre_status = "NEVER"
+            elif precondition_always and P_exact and not self.builder.is_conditionally_present(item_id):
+                pre_status = "ALWAYS"
             else:
                 pre_status = "CONDITIONAL"
 

@@ -65,6 +65,10 @@ This test suite verifies the StaticBuilder class which provides:
   ``accumulated_dead_code``), and an inexact owner gate reports no
   ``none_unsafe_reference``
 
+### A Switch answers 0 or 1 (#2787)
+- A Switch without labels has the domain {0, 1}: a gate on 2 is NEVER, a check
+  every answer passes TAUTOLOGICAL, and a gate on 0 or 1 CONDITIONAL
+
 ### Bound-restating postcondition lint
 - A Slider postcondition restating its own min/max is flagged; a Range one is
   not, since a Range answer is a pair (#1474)
@@ -185,7 +189,7 @@ This test suite verifies the StaticBuilder class which provides:
 - An answered matrix's empty cell (``unanswered@m@r@c``) passes ``!= 9`` and
   fails ``> 2``; a Range cell's ``.low`` raises on it; comprehension indices
   pick their own cell
-- A scoped matrix gets no new choice and keeps its verdict; a code-written
+- A scoped matrix takes the same choices; a code-written
   one keeps its whole-answer skip and blank choices, no cell choice (#2256)
 - The witness shows an empty cell, and a matrix read as ``None``, as ``None``
 
@@ -1383,31 +1387,26 @@ class TestPresentPrimitiveBehavior(unittest.TestCase):
         # present=False → Implies(False, x==5) is True → x is free → SAT.
         self.assertEqual(s.check(), sat)
 
-    def test_conditionally_present_tag_excludes_from_never(self):
-        """Core regression guard: an item registered as conditionally-present
-        is classification-safe — never reported NEVER even if its precondition
-        is unsatisfiable in isolation (it is 'absent', not 'dead code')."""
+    def test_conditionally_present_tag_demotes_always_and_keeps_never(self):
+        """An item its mask or cap may leave out is never ALWAYS, and one whose
+        own gate no answer satisfies is NEVER whatever they pick (#2856)."""
         state = create_questionnaire(
             [
                 {"id": "q1", "input": {"control": "Slider", "min": 1, "max": 5}},
                 {
                     "id": "q_sampled",
-                    # Precondition unsat against domain in isolation, but the
-                    # item is only ever drawn conditionally — must NOT be NEVER.
                     "precondition": [{"predicate": "q1.outcome == 99"}],
                     "input": {"control": "Slider", "min": 1, "max": 5},
                 },
+                {"id": "q_ungated", "input": {"control": "Slider", "min": 1, "max": 5}},
             ]
         )
         builder = StaticBuilder(state)
         builder.mark_conditionally_present("q_sampled", 0)
+        builder.mark_conditionally_present("q_ungated", 0)
         classifier = ItemClassifier(builder)
-        result = classifier.classify_item("q_sampled")
-        self.assertEqual(
-            result["precondition"]["status"],
-            "CONDITIONAL",
-            "A conditionally-present (sampling-absent) item must not be NEVER",
-        )
+        self.assertEqual(classifier.classify_item("q_sampled")["precondition"]["status"], "NEVER")
+        self.assertEqual(classifier.classify_item("q_ungated")["precondition"]["status"], "CONDITIONAL")
         # The plain unconditional item is unaffected.
         self.assertEqual(
             classifier.classify_item("q1")["precondition"]["status"], "ALWAYS"
@@ -4283,7 +4282,7 @@ class TestGatedMatrixSkip(unittest.TestCase):
     condition. A gated matrix is ``None`` when skipped, so a cell read raises
     (a precondition fails); an ungated one left blank makes its leaf unknown;
     an answered matrix may hold a ``None`` cell (``unanswered@m@r@c``), read
-    the #1769 way. A scoped matrix gets no new choice; a code-written one
+    the #1769 way. A scoped matrix takes them too; a code-written one
     keeps its whole-answer choices but no cell choice (#2256)."""
 
     def _gate(self, builder: StaticBuilder, predicate: str):
@@ -4384,7 +4383,8 @@ class TestGatedMatrixSkip(unittest.TestCase):
         self.assertIsNotNone(builder.blank_choice("m"))
         self.assertIsNone(builder.slot_choice("m", 0, 0))
 
-    def test_a_scoped_matrix_gets_no_new_choice(self):
+    def test_a_scoped_matrix_takes_the_same_choices(self):
+        """Left blank, or undrawn, it hides the reader: ALWAYS would be false."""
         state = QMLState(
             {
                 "title": "Capped",
@@ -4403,10 +4403,9 @@ class TestGatedMatrixSkip(unittest.TestCase):
         builder = StaticBuilder(state)
         self._gate(builder, "m.outcome[0][0] != 9")
 
-        self.assertEqual(_status(builder), "ALWAYS")
-        self.assertIsNone(builder.skip_choice("m"))
-        self.assertIsNone(builder.blank_choice("m"))
-        self.assertIsNone(builder.slot_choice("m", 0, 0))
+        self.assertEqual(_status(builder), "CONDITIONAL")
+        self.assertIsNotNone(builder.skip_choice("m"))
+        self.assertIsNotNone(builder.blank_choice("m"))
 
 
 @pytest.mark.unit
@@ -5600,6 +5599,29 @@ class TestCompilesAfterTheBuildAreMemoised(unittest.TestCase):
                 solver = Solver(ctx=built.ctx)
                 solver.add(built.get_domain_base(), first, Not(second))
                 self.assertEqual(solver.check(), sat)
+@pytest.mark.unit
+@pytest.mark.z3
+def test_a_switch_without_labels_answers_zero_or_one():
+    """#2787: the domain is exactly what the runtime takes, 0 and 1."""
+
+    def verdicts(gate: str) -> tuple[str, str]:
+        builder = StaticBuilder(
+            create_questionnaire(
+                [
+                    {"id": "s", "input": {"control": "Switch", "on": "Yes", "off": "No"},
+                     "postcondition": [{"predicate": "s.outcome in [0, 1]"}]},
+                    {"id": "r", "input": {"control": "Switch"}, "precondition": [{"predicate": gate}]},
+                ]
+            )
+        )
+        return _status(builder, "r"), _invariant(builder, "s")
+
+    assert verdicts("s.outcome == 2") == ("NEVER", "TAUTOLOGICAL")
+    assert verdicts("s.outcome < 0")[0] == "NEVER"
+    assert verdicts("s.outcome == 0")[0] == "CONDITIONAL"
+    assert verdicts("s.outcome == 1")[0] == "CONDITIONAL"
+
+
 @pytest.mark.unit
 @pytest.mark.z3
 class TestStaticBuilderImportOrder(unittest.TestCase):

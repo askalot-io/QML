@@ -15,9 +15,8 @@ Tests the capped-Group presence model:
   canonical unconditional path).
 - Classification-safety: a capped-Group inner item that may not be drawn is
   selection-absent, NOT NEVER / dead-code.
-- AE11: a capped Group's beyond-`count` item classifies CONDITIONAL, never
-  NEVER / dead-code (an inner item whose precondition is unsatisfiable in
-  isolation is demoted to CONDITIONAL because it is conditionally-present).
+- AE11: a capped Group's member the cap leaves out classifies CONDITIONAL, never
+  dead-code, and one whose own gate no answer satisfies NEVER (#2856).
 - AE12: an uncapped Group containing a genuinely dead item (unsatisfiable
   precondition) still reports NEVER / dead-code — the no-`count` path is NOT
   masked by conditional presence.
@@ -107,9 +106,7 @@ questionnaire:
 # isolation (an outcome cannot equal both 1 and 2). The precondition references
 # ONLY the item's OWN outcome — NOT a sibling — so it passes the U8 load-time
 # independence check (a self-reference is not an intra-Group dependency) while
-# still being unsatisfiable. Without conditional presence this item would
-# classify NEVER; because a capped-Group item is conditionally-present the
-# classifier must demote it to CONDITIONAL (AE11).
+# still being unsatisfiable: NEVER, capped or not (AE11, #2856).
 CAPPED_GROUP_UNSAT_PRECOND_QML = """\
 qmlVersion: "2.0"
 questionnaire:
@@ -401,25 +398,23 @@ class TestGroupConditionalPresence(unittest.TestCase):
 
 
 class TestGroupClassificationScoping(unittest.TestCase):
-    """AE11/AE12 inverse pair: capped Groups mask NEVER (selection-absent),
-    uncapped Groups do not (real dead code surfaces)."""
+    """AE11/AE12: an impossible gate is NEVER in a capped Group and in an
+    uncapped one, whose items are not conditionally present."""
 
-    def test_ae11_capped_beyond_count_item_is_conditional_not_never(self):
-        """AE11: a capped Group's inner item whose precondition is UNSAT in
-        isolation (would be NEVER without conditional presence) is demoted to
-        CONDITIONAL and is NOT reported as dead code — it is merely
-        selection-absent."""
+    def test_ae11_capped_member_with_an_impossible_gate_is_never(self):
+        """AE11, as #2856 reads it: a capped Group's member whose own gate no
+        answer satisfies is NEVER, because the draw asks only a member whose
+        gate holds. It is not accumulated dead code besides, and a member the
+        cap alone leaves out stays CONDITIONAL."""
         builder = _build_static_inline(CAPPED_GROUP_UNSAT_PRECOND_QML)
-        # The item is conditionally-present, so the classifier clamps NEVER to
-        # CONDITIONAL.
         self.assertTrue(builder.is_conditionally_present("q_beyond"))
-        classifier = ItemClassifier(builder)
-        status = classifier.classify_item("q_beyond")["precondition"]["status"]
-        self.assertEqual(
-            status,
-            "CONDITIONAL",
-            "a capped-Group beyond-count item must be CONDITIONAL, never NEVER",
-        )
+        classes = ItemClassifier(builder).classify_all_items()
+        self.assertEqual(classes["q_beyond"]["precondition"]["status"], "NEVER")
+        others = {
+            i["id"] for i in builder.state.get_all_items() if i.get("_group_block_id") and i["id"] != "q_beyond"
+        }
+        self.assertTrue(others)
+        self.assertEqual({classes[i]["precondition"]["status"] for i in others}, {"CONDITIONAL"})
         topology = QMLTopology(builder.state)
         dead = PathBasedValidator(builder, topology).validate().dead_code_items
         self.assertNotIn(
@@ -428,10 +423,7 @@ class TestGroupClassificationScoping(unittest.TestCase):
 
     def test_ae12_uncapped_group_dead_item_still_never(self):
         """AE12: the SAME UNSAT precondition inside an UNCAPPED Group still
-        classifies NEVER — proving the no-`count` path is NOT masked by
-        conditional presence (R13). The inverse of AE11: this item is NOT
-        conditionally-present, so the classifier does not demote NEVER to
-        CONDITIONAL.
+        classifies NEVER (R13), and its item is not conditionally present.
 
         NEVER (per-item, UNSAT(B ∧ P)) is the dead-code verdict at the
         per-item level; `PathBasedValidator.dead_code_items` is a *different*
@@ -439,8 +431,6 @@ class TestGroupClassificationScoping(unittest.TestCase):
         no NEVER items, so the per-item NEVER status is the decisive assertion
         here."""
         builder = _build_static_inline(UNCAPPED_GROUP_DEAD_ITEM_QML)
-        # The dead item is NOT conditionally-present (uncapped Group) — the
-        # exact mechanism by which it stays NEVER instead of being demoted.
         self.assertFalse(builder.is_conditionally_present("q_dead"))
         classifier = ItemClassifier(builder)
         status = classifier.classify_item("q_dead")["precondition"]["status"]

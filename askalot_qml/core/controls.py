@@ -62,8 +62,8 @@ DECIMAL_NOTATION = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", re.A
 def coerce_scalar(value: Any, control: str | None) -> Any:
     """Coerce a string ``value`` to int or float for non-text controls.
 
-    A whole-valued float becomes an int (#2776); other non-strings pass
-    through unchanged. Textarea (any-case) preserves its value.
+    A whole-valued float becomes an int (#2776), and so does a Switch's bool;
+    other non-strings pass through unchanged. Textarea (any-case) preserves its value.
     A string in plain ASCII decimal notation (``DECIMAL_NOTATION``: an optional
     sign, digits with an optional point, an optional exponent; surrounding
     whitespace ignored) becomes an int, else a float; anything else stays a
@@ -77,6 +77,10 @@ def coerce_scalar(value: Any, control: str | None) -> Any:
     """
     if isinstance(control, str) and control.lower() in _TEXT_CONTROLS:
         return value
+    if isinstance(value, bool) and control == "Switch":
+        # A Switch answers 1 or 0 (``SWITCH_CODES``). A client may send the bool,
+        # which a Roster's ``iterateOver`` refuses as a mask.
+        return int(value)
     if isinstance(value, float):
         # A whole-valued float (``1.0`` from a JSON client) is the int the
         # model holds every answer as (D90, #2776). A fraction stays a float,
@@ -253,6 +257,25 @@ def label_keys(input_spec: dict[str, Any]) -> list[int]:
                     keys.append(int(k))
                 except (TypeError, ValueError):
                     pass
+    return keys
+
+
+#: What a Switch answers, off and on. The schema gives it ``on`` / ``off``
+#: captions and no ``labels``, so this is the domain of nearly every Switch.
+SWITCH_CODES = (0, 1)
+
+
+def answer_codes(input_spec: dict[str, Any]) -> list[int]:
+    """The answer codes a choice control offers, as declared: its integer label
+    keys, or ``SWITCH_CODES`` for a Switch that declares none.
+
+    The one copy of the rule (#2787), read by the Z3 domain, the lints and the
+    external-input mapping. For a Checkbox these are its keys, whose sums it
+    answers (``checkbox_mask``). Empty for a control with no code set.
+    """
+    keys = label_keys(input_spec)
+    if not keys and input_spec.get("control") == "Switch":
+        return list(SWITCH_CODES)
     return keys
 
 

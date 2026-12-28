@@ -34,6 +34,10 @@ primitive:
 - Bit-guard keying: `present(item, K) ⇔ (E / K) % 2 == 1` (literal
   power-of-2 mask K — linear int, no BitVec).
 - Classification-safety: a bit-unset iteration is NOT NEVER / dead-code.
+- A mask the model cannot lower (``2 ** n - 1``, a comprehension whose length
+  depends on an answer, a variable a loop computes) claims no ALWAYS and gives
+  one warning naming the Roster (#2942); one it lowers gives none, and an
+  impossible inner gate stays NEVER under either.
 - Timing-shape: constraint count scales ~linearly with `len(labels)`.
 - A Range inner item binds its own ``[low, high]`` pair per iteration
   (``item_{id}@iter{K}@lo`` / ``@hi``, #1474): each iteration's ends are
@@ -48,8 +52,10 @@ import unittest
 from pathlib import Path
 
 import pytest
+import yaml
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_loader import QMLLoader
+from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.models.qml_state import QMLState
 from askalot_qml.z3.static_builder import StaticBuilder
 
@@ -435,3 +441,124 @@ class TestRosterRangeInnerItem(unittest.TestCase):
         s = Solver(ctx=builder.ctx)
         s.add(builder._present_var("q_span", 2), *constraints)
         self.assertEqual(s.check(), unsat)
+
+
+def _driven_by(
+    mask: str, driver: dict, *, gate: str | None = None, code: str | None = None, item: dict | None = None
+) -> ValidationProcessor:
+    """``n`` (its input ``driver``, or the whole ``item``), then a Roster ``people`` over ``mask`` with
+    one Radio ``q``, then ``z``."""
+    radio = {"control": "Radio", "labels": {1: "yes", 2: "no"}}
+    n = item or {"id": "n", "kind": "Question", "title": "n", "input": driver}
+    q = {"id": "q", "kind": "Question", "title": "q", "input": radio}
+    if code:
+        n["codeBlock"] = code
+    if gate:
+        q["precondition"] = [{"predicate": gate}]
+    questionnaire = {
+        "title": "t",
+        "codeInit": "m = 0",
+        "blocks": [
+            {"id": "b1", "kind": "Group", "title": "B", "items": [n]},
+            {"id": "people", "kind": "Roster", "title": "R", "iterateOver": mask,
+             "labels": {1: "one", 2: "two", 4: "three"}, "items": [q]},
+            {"id": "b2", "kind": "Group", "title": "E",
+             "items": [{"id": "z", "kind": "Question", "title": "z", "input": radio}]},
+        ],
+    }
+    source = yaml.safe_dump({"qmlVersion": "2.0", "questionnaire": questionnaire}, sort_keys=False)
+    return ValidationProcessor(QMLState(QMLLoader().load_from_string(source)))
+
+
+_COUNT = {"control": "Editbox", "min": 0, "max": 3}
+_FLAG = {"control": "Radio", "labels": {0: "no", 1: "yes"}}
+
+
+def _roster_warnings(processor: ValidationProcessor) -> list[tuple[str, str]]:
+    return [(i["type"], i["severity"]) for i in processor.to_issues() if i["item_id"] == "people"]
+
+
+@pytest.mark.unit
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("mask", "driver", "code", "construct"),
+    [
+        # One case per early exit of the unroll: an operator, and a
+        # comprehension whose length depends on an answer.
+        ("2 ** n.outcome - 1", _COUNT, None, "the operator '**'"),
+        ("sum([k for k in [1, 2, 4] if n.outcome == 1])", _FLAG, None, "a call (sum)"),
+        # Lowered as an Int, but no code form the model verifies made it.
+        ("m", _COUNT, "for i in range(3):\n    m += 1", "'m' (computed with a for loop)"),
+    ],
+)
+def test_a_mask_the_model_cannot_lower_claims_no_always(mask, driver, code, construct):
+    """#2942: a respondent may skip the whole Roster, so its ungated item is
+    CONDITIONAL, and one warning names the Roster and what it uses."""
+    processor = _driven_by(mask, driver, code=code)
+
+    assert processor.get_item_classifications()["q"]["precondition"]["status"] == "CONDITIONAL"
+    warnings = [i for i in processor.to_issues() if i["item_id"] == "people"]
+    assert [(w["type"], w["severity"]) for w in warnings] == [
+        ("inexact_condition" if code else "skipped_condition", "warning")
+    ]
+    assert "Roster 'people' has an iterateOver" in warnings[0]["message"]
+    assert construct in warnings[0]["message"]
+    assert processor.get_item_classifications()["z"]["precondition"]["status"] == "ALWAYS"
+
+
+@pytest.mark.unit
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("mask", "driver", "code"),
+    [
+        ("n.outcome", {"control": "Checkbox", "labels": {1: "a", 2: "b", 4: "c"}}, None),
+        ("n.outcome * 2 + 1", _COUNT, None),
+        ("m", _COUNT, "m = 1 if n.outcome == 1 else 3 if n.outcome == 2 else 7 if n.outcome == 3 else 0"),
+    ],
+)
+def test_a_mask_the_model_lowers_gives_no_warning(mask, driver, code):
+    """The last case is the rewrite the warning suggests for a count."""
+    processor = _driven_by(mask, driver, code=code)
+
+    # Lowered, not merely unreported.
+    assert processor.engine.static_builder._roster_presence["people"] is not None
+    assert _roster_warnings(processor) == []
+    assert processor.get_item_classifications()["q"]["precondition"]["status"] == "CONDITIONAL"
+
+
+@pytest.mark.unit
+@pytest.mark.z3
+def test_a_mask_is_tested_once_per_run_of_consecutive_keys():
+    """One test per key made a Roster of 20 keys and 20 checked items take 16 s, not 1 s."""
+    processor = _driven_by("n.outcome", {"control": "Checkbox", "labels": {1: "a", 2: "b", 4: "c"}})
+    presence = processor.engine.static_builder._roster_presence["people"]
+
+    assert str(presence).count("%") == 1
+
+
+@pytest.mark.unit
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    ("mask", "shape", "named"),
+    [
+        ("n.outcome[7]", {"kind": "QuestionGroup", "questions": ["a", "b"]}, "Subscript"),
+        ("n.outcome", {"kind": "QuestionGroup", "questions": ["a", "b"]}, "the QuestionGroup 'n'"),
+        ("n.outcome[0]", {"kind": "MatrixQuestion", "rows": ["a"], "columns": ["b"]}, "Subscript, the MatrixQuestion 'n'"),
+    ],
+)
+def test_a_mask_inside_the_grammar_names_what_did_not_lower(mask, shape, named):
+    """The warning names the cause as a condition's ``skipped_condition`` does."""
+    processor = _driven_by(mask, {}, item={"id": "n", "title": "n", "input": _FLAG, **shape})
+
+    (warning,) = [i for i in processor.to_issues() if i["item_id"] == "people"]
+    assert warning["type"] == "skipped_condition"
+    assert f"because it uses {named}, which" in warning["message"]
+
+
+@pytest.mark.unit
+@pytest.mark.z3
+@pytest.mark.parametrize("mask", ["2 ** n.outcome - 1", "n.outcome"])
+def test_an_impossible_inner_gate_is_never_under_any_mask(mask):
+    processor = _driven_by(mask, _COUNT, gate="n.outcome == 9")
+
+    assert processor.get_item_classifications()["q"]["precondition"]["status"] == "NEVER"

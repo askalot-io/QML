@@ -13,24 +13,8 @@ QML *content*, since Postgres is the canonical store.
 import logging
 from typing import Any
 
-from askalot_qml.core.controls import label_keys
+from askalot_qml.core.controls import answer_codes
 from askalot_qml.core.qml_loader import QMLLoader
-
-
-def _domain_codes(item: dict[str, Any]) -> list[Any]:
-    """The item's declared domain codes for the coercion editor.
-
-    Choice controls (Radio/Dropdown/Checkbox/Switch): the integer ``labels``
-    keys. Switch without labels: {0, 1}. Numeric / Textarea controls have no
-    discrete code set, so return an empty list (the editor then offers a free
-    value)."""
-    input_spec = item.get("input") or {}
-    codes = label_keys(input_spec)
-    if codes:
-        return codes
-    if input_spec.get("control", "") == "Switch":
-        return [0, 1]
-    return []
 
 
 def list_external_items(
@@ -59,7 +43,9 @@ def list_external_items(
                 "id": item.get("id"),
                 "title": item.get("title", item.get("id")),
                 "control": input_spec.get("control", ""),
-                "domain_codes": _domain_codes(item),
+                # Empty for a numeric or Textarea control, which has no code
+                # set: the mapping editor then offers a free value.
+                "domain_codes": answer_codes(input_spec),
                 "labels": input_spec.get("labels") or {},
             }
         )

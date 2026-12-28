@@ -43,7 +43,7 @@ from askalot_qml.core.asking_order import (
     code_read_names,
     proposed_order,
 )
-from askalot_qml.core.controls import label_keys
+from askalot_qml.core.controls import answer_codes, label_keys
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.models.qml_state import Condition, QMLState, QuestionnaireItem
 from askalot_qml.predicate_ast import (
@@ -666,17 +666,11 @@ def _admitted_outcomes(tree: ast.AST | None, item_id: str, values: list[int]) ->
 def _choice_domain(input_spec: dict[str, Any]) -> list[int]:
     """A single-choice control's outcome values; empty for any other control.
 
-    A Radio or Dropdown answers one of its integer label keys, as the Z3 domain
-    reads them. A Switch does too when it declares integer keys, and otherwise
-    answers 1 (on) or 0 (off) — the same fallback ``external_items`` uses.
+    The codes are ``controls.answer_codes``, as the Z3 domain reads them.
     """
-    control = input_spec.get("control")
-    if control not in ("Radio", "Dropdown", "Switch"):
+    if input_spec.get("control") not in ("Radio", "Dropdown", "Switch"):
         return []
-    keys = label_keys(input_spec)
-    if not keys and control == "Switch":
-        return [0, 1]
-    return sorted(keys)
+    return sorted(answer_codes(input_spec))
 
 
 #: Why a codeBlock read stays early, as the ``code_reads_later`` message
@@ -1293,10 +1287,7 @@ class ValidationProcessor:
                     # A block condition names the union of its members' reads,
                     # so one member's gap cannot hide another's.
                     reads = block_reads[block_key] if block_key else gap
-                    named = ", ".join(
-                        f"'{v}' (computed with {' and '.join(builder.unverified_constructs(v))})"
-                        for v in reads["unverified_reads"]
-                    )
+                    named = self._computed_values(reads["unverified_reads"])
                     emit(
                         {
                             "item_id": owner,
@@ -1406,6 +1397,10 @@ class ValidationProcessor:
                     )
 
         issues.extend(block_findings.values())
+        issues.extend(self._unmodelled_mask_issue(block, *why) for block, why in builder.unmodelled_masks.items())
+        # One warning per item says its conditions were left out, whatever the cause.
+        named = {i["item_id"] for i in issues if i["type"] in ("inexact_condition", "skipped_condition")}
+        issues.extend(self._unassumed_check_issue(i) for i in builder.unassumed_checks() if i not in named)
 
         # U3 hygiene lints (WARNING). Computed here — beside the severity-and-
         # message policy for every other issue type — from the builder's
@@ -1518,6 +1513,58 @@ class ValidationProcessor:
             )
         return issues
 
+    def _computed_values(self, names: list[str]) -> str:
+        """Each unverified value of ``names`` with what computed it, for an
+        ``inexact_condition`` message."""
+        constructs = self.engine.static_builder.unverified_constructs
+        return ", ".join(f"'{name}' (computed with {' and '.join(constructs(name))})" for name in names)
+
+    def _unmodelled_mask_issue(self, block_id: str, issue_type: str, named: list[str]) -> dict[str, Any]:
+        """The WARNING for a Roster whose ``iterateOver`` the model does not hold
+        (#2942): ``inexact_condition`` where it reads a value code computes in an
+        unverified form, else ``skipped_condition``, as for a condition
+        (``StaticBuilder.unmodelled_masks``)."""
+        if issue_type == "inexact_condition":
+            cause = f"it reads {self._computed_values(named)}, a form the static validator does not verify"
+        else:
+            cause = f"it uses {', '.join(named)}, which the static validator does not verify"
+        return {
+            "item_id": block_id,
+            "severity": "warning",
+            "type": issue_type,
+            "message": (
+                f"Roster '{block_id}' has an iterateOver that was left out of the checks because {cause}. "
+                f"When the Roster asks nobody is not known, so none of its items is claimed to be always "
+                f"asked, and a conflict between their postconditions and the rest of the questionnaire "
+                f"is not found. The interview still evaluates it."
+            ),
+            "suggestion": (
+                "Drive the Roster with a Checkbox answer ('iterateOver: q.outcome'), or with a variable a "
+                "codeBlock sets by plain assignments and arithmetic. For a count, write the mask of each "
+                "count out: 'mask = 1 if q.outcome == 1 else 3 if q.outcome == 2 else 0'."
+            ),
+        }
+
+    def _unassumed_check_issue(self, item_id: str) -> dict[str, Any]:
+        """The WARNING for a Roster item or capped-Group member whose check the
+        Global and Path-based formulas leave out because code writes its answer
+        (``StaticBuilder.unassumed_checks``, #2792)."""
+        return {
+            "item_id": item_id,
+            "severity": "warning",
+            "type": "inexact_condition",
+            "message": (
+                f"Item '{item_id}' has a postcondition on an answer that code writes ('{item_id}.outcome'), a "
+                f"form the static validator does not verify inside a Roster or a capped Group, so it leaves "
+                f"the postcondition out of its checks of the whole questionnaire: a conflict between it and "
+                f"the rest of the questionnaire is not found. The interview still checks it."
+            ),
+            "suggestion": (
+                f"Store the value in a variable instead of '{item_id}.outcome', and read that variable where "
+                f"the value is needed."
+            ),
+        }
+
     #: What each budgeted check decides, as named in an ``undecided_check``
     #: message (``SolverBudget.check``'s ``what``).
     _UNDECIDED_CHECK_WORDS: dict[str, str] = {
@@ -1525,6 +1572,7 @@ class ValidationProcessor:
         "postcondition": "whether its postcondition can pass",
         "code_answered": "whether code answers it before it is asked",
         "dead_code": "whether earlier answers make it unreachable",
+        "presented": "whether its Roster or its Group always asks it",
         "reference_safety": "whether the answers its precondition reads are given",
         "uninitialized_read": "whether a variable it reads is always set first",
     }
@@ -1818,7 +1866,7 @@ class ValidationProcessor:
             # ``informational``, and the whole roster pass is skipped — so
             # without this walk the escape is invisible to the publish gate.
             iterate_over = block.get("iterateOver")
-            if iterate_over:
+            if iterate_over is not None:
                 refusal = runner.validate_expr(iterate_over)
                 if refusal:
                     _refuse(block_id, f"block iterateOver '{iterate_over}'", refusal, iterate_over, "eval")

@@ -35,6 +35,9 @@ Tests:
   every answer, which the blocking ``file_order_conflict`` reports, and the
   model claims nothing it would have to take back.
 - A Textarea's codeBlock is lowered (#2003), so a check on what it sets passes.
+- The check of a Roster item or a capped-Group member (#2792) is assumed only
+  where the item is presented: no false ``global_unsat`` or dead code, and a
+  Roster every walk enters still has no completion.
 - A gate on a variable computed from a blank answer is CONDITIONAL, not ALWAYS
   (#1844), and a blank first answer ends the block counter, as the walk shows.
 
@@ -173,6 +176,12 @@ B390_VERDICTS: dict[str, tuple[str, str, str, set[str]]] = {
     "1989-later-writer-asked-first": ("r", "postcondition", "CONSTRAINING", set()),
     "2003-textarea-codeblock": ("r", "postcondition", "TAUTOLOGICAL", {"tautological_postcondition"}),
     "1044-tainted-variable-gate": ("r", "precondition", "CONDITIONAL", set()),
+    "2792-roster-check-unmade": (
+        "q", "postcondition", "INFEASIBLE", {"infeasible_postcondition", "globally_false_postcondition"},
+    ),
+    "2792-capped-check-unmade": (
+        "b", "postcondition", "INFEASIBLE", {"infeasible_postcondition", "globally_false_postcondition"},
+    ),
 }
 
 #: Open issues: (item, condition kind, the verdict the runtime says it should be, issue).
@@ -204,6 +213,9 @@ B390_WALKS: dict[str, tuple[dict, list[str]]] = {
     "2003-textarea-codeblock": ({"t": "fine", "r": 1}, ["t", "r"]),
     # A blank q_a marks flag unknown, so r's gate is undecided and r is skipped (#1844).
     "1044-tainted-variable-gate": ({"q_a": None, "r": 1}, ["q_a"]),
+    # The item whose check cannot pass is never presented, and the walk ends (#2792).
+    "2792-roster-check-unmade": ({"x": 0, "z": 1}, ["x", "z"]),
+    "2792-capped-check-unmade": ({"a": 1, "z": 1}, ["a", "z"]),
     # The runtime truth #1779's verdict (NEVER) rests on.
     "1779-raise-under-not": ({"q_a": 1, "q_age": 5, "r": None}, ["q_a", "q_age"]),
 }
@@ -307,6 +319,205 @@ class TestEachB390FixtureShowsItsEdgeCase:
         item = next(i for i in _b390_state("186-switch-yaml-booleans").get_all_items() if i["id"] == "s")
 
         assert {k: v for k, v in item["input"].items() if k != "control"} == {"on": "Agree", "off": "Disagree"}
+
+
+@pytest.mark.integration
+class TestACheckAppliesOnlyWhereItsItemIsPresented:
+    """#2792: Level 2 (``global_unsat``) and Level 4 (``accumulated_dead_code``)
+    assume the check of a Roster item or a capped-Group member only where the
+    item is presented. Where every walk presents it, its impossible check still
+    leaves no valid completion."""
+
+    def _types(self, stem: str, *swaps: tuple[str, str]) -> set[str]:
+        source = (B390_DIR / f"{stem}.qml").read_text(encoding="utf-8")
+        for old, new in swaps:
+            assert source.count(old) == 1, old
+            source = source.replace(old, new)
+        result = evaluate_publish_gate_content(source)
+        assert not result.ok
+        return {i["type"] for i in result.issues}
+
+    @pytest.mark.parametrize("stem", ["2792-roster-check-unmade", "2792-capped-check-unmade"])
+    def test_an_unmade_check_leaves_a_completion_and_no_dead_code(self, stem):
+        types = self._types(stem)
+
+        assert "infeasible_postcondition" in types
+        assert not types & {"global_unsat", "accumulated_dead_code", "skipped_condition"}, types
+
+    @pytest.mark.parametrize(
+        "swaps",
+        [
+            [("iterateOver: x.outcome", "iterateOver: '3'")],
+            # x refuses an empty answer, so the mask holds a key on every walk.
+            [("Who lives here?", "Who lives here?\n          postcondition: [{predicate: x.outcome > 0, hint: h}]")],
+            # The same through a variable, which the answers' domains leave free.
+            [("  blocks:", "  codeInit: m = 0\n  blocks:"), ("iterateOver: x.outcome", "iterateOver: m"),
+             ("Who lives here?", "Who lives here?\n          postcondition: [{predicate: x.outcome > 0, hint: h}]\n"
+                                 "          codeBlock: m = x.outcome")],
+            # The mask is read before the Roster's own code changes it.
+            [("  blocks:", "  codeInit: m = 1\n  blocks:"), ("iterateOver: x.outcome", "iterateOver: m"),
+             ("title: Works?", "title: Works?\n          codeBlock: m = 0")],
+        ],
+        ids=["constant", "checked-answer", "variable", "variable-its-code-writes"],
+    )
+    def test_a_roster_every_walk_enters_is_still_no_completion(self, swaps):
+        assert "global_unsat" in self._types("2792-roster-check-unmade", *swaps)
+
+    @pytest.mark.parametrize(
+        "swaps",
+        [
+            # A blank answer is no mask: the Roster asks nobody. Every number
+            # x can hold ticks a labelled key.
+            [("iterateOver: x.outcome", "iterateOver: x.outcome + 1"),
+             ("labels: {1: Ann, 2: Ben}\n      items", "labels: {1: Ann, 2: Ben, 4: Cy}\n      items")],
+            # The runtime refuses an empty expression.
+            [("iterateOver: x.outcome", "iterateOver: ''")],
+            # Only a key with a label is asked.
+            [("iterateOver: x.outcome", "iterateOver: '4'")],
+            # A key between two labelled ones is as undeclared.
+            [("iterateOver: x.outcome", "iterateOver: '2'"),
+             ("labels: {1: Ann, 2: Ben}\n      items", "labels: {1: Ann, 4: Ben}\n      items")],
+            # A negative mask is refused, though its low bits are set.
+            [("iterateOver: x.outcome", "iterateOver: '-1'")],
+            # A mask the model cannot lower says nothing of when it is empty.
+            [("iterateOver: x.outcome", "iterateOver: 2 ** x.outcome - 1")],
+        ],
+        ids=["blank", "empty", "undeclared-key", "undeclared-gap", "negative", "unlowered"],
+    )
+    def test_a_roster_some_walk_skips_has_a_completion(self, swaps):
+        assert "global_unsat" not in self._types("2792-roster-check-unmade", *swaps)
+
+    @pytest.mark.parametrize(
+        "swaps",
+        [
+            [("      count: 1\n", "      count: 2\n")],
+            [("title: First", "title: First\n          precondition: [{predicate: 1 == 2}]")],
+        ],
+        ids=["a-slot-for-each", "the-rival-is-never-asked"],
+    )
+    def test_a_member_every_walk_asks_is_still_no_completion(self, swaps):
+        assert "global_unsat" in self._types("2792-capped-check-unmade", *swaps)
+
+    def test_a_member_code_answers_first_has_no_check(self):
+        """The first item's codeBlock answers the second before the walk asks
+        it, so its impossible check is never made."""
+        source = (B390_DIR / "2792-roster-check-unmade.qml").read_text(encoding="utf-8")
+        source = source.replace("iterateOver: x.outcome", "iterateOver: '1'").replace(
+            "        - id: q\n",
+            "        - id: p\n          kind: Question\n          title: First\n          codeBlock: q.outcome = 2\n"
+            "          input: {control: Radio, labels: {1: 'Yes', 2: 'No'}}\n        - id: q\n",
+        )
+        state = QMLState(QMLLoader().load_from_string(source))
+        assert walk_and_answer(FlowProcessor(state), state, {"x": 0, "p": 1, "z": 1}) == ["x", "p", "z"]
+
+        issues = evaluate_publish_gate_content(source).issues
+        assert "global_unsat" not in {i["type"] for i in issues}
+        warned = [i for i in issues if i["type"] == "inexact_condition"]
+        assert [(i["item_id"], i["severity"]) for i in warned] == [("q", "warning")]
+        assert "'q.outcome'" in warned[0]["message"]
+
+    @pytest.mark.parametrize(
+        ("swaps", "warned"),
+        [
+            ([], []),
+            ([("title: Second", "title: Second\n          codeBlock: b.outcome = 2")], ["b"]),
+            # Written, but with no check there is nothing to leave out.
+            ([("title: First", "title: First\n          codeBlock: a.outcome = 2")], []),
+            # The item's own skipped condition already names it.
+            ([("title: Second", "title: Second\n          codeBlock: b.outcome = 2"),
+              ("predicate: b.outcome == 0", "predicate: abs(b.outcome) == 0")], ["b"]),
+        ],
+        ids=["unwritten", "written", "written-without-a-check", "already-named"],
+    )
+    def test_a_check_left_out_for_a_code_written_answer_is_named_once(self, swaps, warned):
+        source = (B390_DIR / "2792-capped-check-unmade.qml").read_text(encoding="utf-8")
+        for old, new in swaps:
+            assert source.count(old) == 1, old
+            source = source.replace(old, new)
+        issues = evaluate_publish_gate_content(source).issues
+
+        assert not {i["type"] for i in issues} & {"group_dependency"}, "the questionnaire must load and be analysed"
+        assert {i["item_id"] for i in issues} >= {"b"}
+        assert [i["item_id"] for i in issues if i["type"] in ("inexact_condition", "skipped_condition")] == warned
+
+    def test_a_roster_with_no_labels_asks_nobody(self):
+        types = self._types(
+            "2792-roster-check-unmade",
+            ("iterateOver: x.outcome", "iterateOver: '3'"),
+            ("labels: {1: Ann, 2: Ben}\n      items", "labels: {}\n      items"),
+        )
+
+        assert not types & {"global_unsat", "accumulated_dead_code"}
+
+    def test_an_empty_mask_is_an_unsafe_expression(self):
+        """Named once: the Roster asks nobody, which leaves nothing undecided."""
+        types = self._types("2792-roster-check-unmade", ("iterateOver: x.outcome", "iterateOver: ''"))
+
+        assert "unsafe_code" in types and "skipped_condition" not in types
+
+    def test_a_rival_a_variable_shuts_out_leaves_the_member_its_slot(self):
+        """``x`` must be answered 1, so ``m`` is 2, ``a``'s gate never holds and
+        every walk asks ``b``, whose check nobody passes."""
+        source = (B390_DIR / "2792-capped-check-unmade.qml").read_text(encoding="utf-8")
+        first = (
+            "  codeInit: m = 0\n  blocks:\n    - id: s\n      kind: Group\n      items:\n"
+            "        - {id: x, kind: Question, title: x, input: {control: Switch}, codeBlock: m = x.outcome + 1,\n"
+            "           postcondition: [{predicate: x.outcome == 1, hint: h}]}\n"
+        )
+        source = source.replace("  blocks:\n", first, 1)
+        gated = source.replace("title: First", "title: First\n          precondition: [{predicate: m == 1}]")
+        for text, unsat in ((gated, True), (gated.replace("m == 1", "m == 2"), False)):
+            assert ("global_unsat" in {i["type"] for i in evaluate_publish_gate_content(text).issues}) is unsat
+
+    def test_a_switch_answered_with_a_bool_drives_the_roster(self):
+        """The model reads a Switch as 1 or 0; a client may send ``True``."""
+        source = (B390_DIR / "2792-roster-check-unmade.qml").read_text(encoding="utf-8")
+        source = source.replace("            control: Checkbox\n            labels: {1: Ann, 2: Ben}", "            control: Switch")
+        state = QMLState(QMLLoader().load_from_string(source))
+        processor = FlowProcessor(state)
+
+        assert processor.get_current_item(state)["id"] == "x"
+        assert processor.process_item(state, "x", True, source=SOURCE_SYNTHETIC)["success"]
+        assert processor.get_current_item(state)["id"] == "q"
+
+    def test_a_gate_that_only_an_entered_roster_opens_counts_its_check(self):
+        """Some walk skips the Roster, but none that opens ``q``'s gate does,
+        through a mask in a variable: ``z``, behind the same condition, waits
+        for a check nobody passes."""
+        types = self._types(
+            "2792-roster-check-unmade",
+            ("  blocks:", "  codeInit: m = 0\n  blocks:"),
+            ("iterateOver: x.outcome", "iterateOver: m"),
+            ("Who lives here?", "Who lives here?\n          codeBlock: m = x.outcome"),
+            ("Works?", "Works?\n          precondition: [{predicate: x.outcome > 0}]"),
+            ("predicate: x.outcome == 0", "predicate: x.outcome > 0"),
+        )
+
+        assert "accumulated_dead_code" in types and "global_unsat" not in types
+
+    def test_a_store_into_a_roster_answer_keeps_the_proof_the_roster_is_entered(self):
+        """Two stores of different values into ``w`` contradict each other in the
+        model; the proof about ``q``'s Roster, over a mask in a variable, must
+        neither rest on that nor be given up for it."""
+        source = (B390_DIR / "2792-roster-check-unmade.qml").read_text(encoding="utf-8")
+        written = (
+            "        - id: w\n          kind: Question\n          title: Written\n"
+            "          codeBlock: |\n            w.outcome = 1\n            w.outcome = 2\n"
+            "          input: {control: Radio, labels: {1: 'Yes', 2: 'No'}}\n        - id: q\n"
+        )
+        source = source.replace("        - id: q\n", written).replace("  blocks:", "  codeInit: m = 0\n  blocks:")
+        source = source.replace("iterateOver: x.outcome", "iterateOver: m")
+        for mask, check, entered in (("m = x.outcome", "", False), ("m = x.outcome", "x.outcome > 0", True)):
+            extra = f"\n          codeBlock: {mask}"
+            if check:
+                extra += f"\n          postcondition: [{{predicate: {check}, hint: h}}]"
+            types = {
+                i["type"]
+                for i in evaluate_publish_gate_content(
+                    source.replace("Who lives here?", "Who lives here?" + extra)
+                ).issues
+            }
+            assert ("global_unsat" in types) is entered, (check, types)
 
 
 @pytest.mark.integration

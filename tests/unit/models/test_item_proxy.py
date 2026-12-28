@@ -78,7 +78,8 @@ class TestQuestionShape(unittest.TestCase):
     def test_bool_outcome_switch(self):
         item = {"id": "q1", "kind": "Question", "outcome": True, "input": {"control": "Switch"}}
         proxy = ItemProxy(item)
-        self.assertIs(proxy.outcome, True)
+        # A Switch's code, 1: a bool drives no Roster (``coerce_scalar``).
+        self.assertEqual((type(proxy.outcome), proxy.outcome), (int, 1))
 
     def test_checkbox_bitmask_int(self):
         """Checkbox arrives as bitmask int (already reduced upstream)."""

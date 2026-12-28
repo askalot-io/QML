@@ -89,6 +89,7 @@ _NUMERIC_CALLS = frozenset({"abs", "bool", "int", "len", "round", "sum"})
 _UNASSIGNED_NAME = "a name no codeInit or codeBlock assigns"
 _CONTAINER_VALUE = "a container or an object"
 _INIT_STORE = "a value codeInit stores"
+_SCOPED_STORE = "a codeBlock's store into an answer of a Roster or a capped Group"
 _UNHELD_VALUE = "an expression the static model does not hold"
 _COMMENT_ANSWER = "a Comment's answer, which is never given"
 _MAYBE_UNBOUND = "a name that may not be bound where it is read"
@@ -1826,6 +1827,12 @@ class StaticBuilder:
         # read item after the block's own (``_asked_after``,
         # ``_note_walk_order``, #2775; ``_build`` says when a build runs again).
         self._code_answer_reads: set[tuple[str, str]] = set()
+        # Per (Roster, variable), why a version its own codeBlocks write is no
+        # verified whole number: the next iteration's code may read it at its
+        # first statement (``_version_constructs``). Grows as those above do.
+        self._carried_constructs: dict[tuple[str, str], tuple[str, ...]] = {}
+        self._code_roster: str | None = None
+        self._entering_roster = False
         self._later_reads: set[tuple[str, str]] = set()
         self._possibly_none: frozenset[str] | None = None
         self._whole_number_items: frozenset[str] | None = None
@@ -2175,9 +2182,9 @@ class StaticBuilder:
         #
         # ``_present_vars`` is the lazily-populated cache of these Bools.
         # ``_conditionally_present`` is the classification-safety tag set:
-        # any (item_id, k) registered here is "absent because not drawn / bit
-        # unset" — ItemClassifier / PathBasedValidator MUST NOT report it
-        # NEVER / dead-code. With no registrations (every path off a capped Group /
+        # any (item_id, k) registered here may be "absent because not drawn / bit
+        # unset" — ItemClassifier MUST NOT call it ALWAYS, nor
+        # PathBasedValidator dead code. With no registrations (every path off a capped Group /
         # Roster, i.e. all of U2 standalone) the antecedent degrades to the
         # literal True and the primitive is a proven no-op.
         #
@@ -2192,6 +2199,24 @@ class StaticBuilder:
         # Fast O(1) item_id-only lookup for is_conditionally_present. Kept in
         # sync with _conditionally_present by mark_conditionally_present.
         self._conditionally_present_item_ids: set[str] = set()
+        # #2792: per Roster block, when its pass asks at least one iteration
+        # (``_lower_roster_masks``), ``None`` where the model does not hold its
+        # mask; per item, that or its capped Group's (``_presence``); per Roster
+        # block, whether every walk that reaches it enters it, and per item,
+        # whether every walk its gate lets through presents it
+        # (``_always_presented``); and how many items' implications the solver
+        # of that proof holds (``_entry_solver``).
+        self._roster_presence: dict[str, BoolRef | None] = {}
+        # Per Roster block whose mask the model does not hold, the finding that
+        # says so (#2942) and what it names: ``inexact_condition`` and the
+        # unverified values the mask reads, or ``skipped_condition`` and the
+        # constructs that did not lower. Apart from ``coverage_gaps``, whose block entries the
+        # classifier lists beside the items.
+        self.unmodelled_masks: dict[str, tuple[str, list[str]]] = {}
+        self._presences: dict[str, BoolRef | None] = {}
+        self._always_entered: dict[str, bool] = {}
+        self._entered: dict[str, bool] = {}
+        self._entry_prefix = 0
 
         # Per-item domain constraints, collected during pass-1 and flushed
         # (present-gated) into ``self.domain_constraints`` by the dedicated
@@ -2292,19 +2317,11 @@ class StaticBuilder:
         elif control in ("Radio", "Dropdown", "Switch"):
             # Enumeration constraint for choice controls
             # labels = {1: "Yes", 2: "No"} → valid values are integer keys
-            valid_values: list[int] = []
+            # and a Switch without labels answers 0 or 1 (#2787). Imported here
+            # for the cycle the Checkbox branch names.
+            from askalot_qml.core.controls import answer_codes
 
-            labels = input_spec.get("labels")
-            if isinstance(labels, dict):
-                for k in labels.keys():
-                    if isinstance(k, int):
-                        valid_values.append(k)
-                    else:
-                        try:
-                            valid_values.append(int(k))
-                        except (TypeError, ValueError):
-                            pass
-
+            valid_values = answer_codes(input_spec)
             if valid_values:
                 # D_i(S_i) = S_i ∈ {v1, v2, ...}
                 builders.append(
@@ -2598,9 +2615,10 @@ class StaticBuilder:
         1. ``_present_antecedent`` stops degrading to True for this key — the
            gating Bool becomes the real antecedent, so domain/pre/post
            constraints only bind when the item is actually drawn.
-        2. ``is_conditionally_present`` reports True, the classification-safety
-           tag that keeps ItemClassifier / PathBasedValidator from flagging a
-           reachable-but-not-drawn item as NEVER / dead-code.
+        2. ``is_conditionally_present`` reports True, the tag that keeps
+           ItemClassifier from claiming ALWAYS and PathBasedValidator from
+           flagging a not-drawn item as dead code. An item whose own gate no
+           answer satisfies stays NEVER (#2856).
         """
         self._conditionally_present.add((item_id, k))
         self._conditionally_present_item_ids.add(item_id)
@@ -2608,12 +2626,11 @@ class StaticBuilder:
     def is_conditionally_present(self, item_id: str) -> bool:
         """True iff ANY (item_id, k) was marked conditionally-present.
 
-        The classification-safety query. ItemClassifier and
-        PathBasedValidator call this to decide whether an unsatisfiable
-        precondition means "dead code" (normal item) or "merely not drawn in
-        this selection" (capped-Group/Roster item — must not be NEVER/dead-code).
-        Keyed on item_id only: an item that is conditionally-present for any
-        selection index is sampling-absent, never dead.
+        Such an item (a Roster's, a capped Group's) can be left out although its
+        gate holds, so ItemClassifier never calls it ALWAYS,
+        PathBasedValidator never calls it accumulated dead code, and its check
+        applies only where it is presented (``item_implication``). Keyed on
+        item_id only.
         """
         return item_id in self._conditionally_present_item_ids
 
@@ -2819,7 +2836,7 @@ class StaticBuilder:
             held = len(self._unverified_answers)
             order = self._lowered_order = self._lowering_order()
             self._build_internal(order)
-            later = self._note_walk_order()
+            later = self._note_walk_order() | self._note_carried_constructs()
             if len(self._unverified_answers) != held or later:
                 self._build_until_settled(order)
             if self._lowered_out_of_walk_order():
@@ -2839,7 +2856,7 @@ class StaticBuilder:
             held = len(self._unverified_answers)
             self._reset_build_state()
             self._build_internal(order)
-            later = self._note_walk_order()
+            later = self._note_walk_order() | self._note_carried_constructs()
             if len(self._unverified_answers) == held and not later:
                 return
 
@@ -2888,6 +2905,30 @@ class StaticBuilder:
             return False
         self._later_reads |= later
         return True
+
+    def _note_carried_constructs(self) -> bool:
+        """Record what each Roster's codeBlocks leave unverified in a variable
+        (``_carried_constructs``), and say whether any is new, which calls for
+        another build."""
+        grew = False
+        for name, history in self.version_history.items():
+            for version, context in history:
+                if (roster := self._roster_of(context)) is None:
+                    continue
+                known = self._carried_constructs.get((roster, name), ())
+                new = [c for c in self._unverified_versions.get(_ssa_key(name, version), ()) if c not in known]
+                if new:
+                    self._carried_constructs[roster, name] = (*known, *new)
+                    grew = True
+        return grew
+
+    def _version_constructs(self, name: str, version: int) -> tuple[str, ...]:
+        """Why ``version`` of variable ``name`` is no verified whole number, as
+        the code being lowered reads it: in a Roster, it may be what an earlier
+        iteration left instead."""
+        held = self._unverified_versions.get(_ssa_key(name, version), ())
+        carried = self._carried_constructs.get((self._code_roster, name), ()) if self._code_roster else ()
+        return tuple(dict.fromkeys((*held, *carried)))
 
     def _asked_after(self, item_id: str, context_id: str) -> bool:
         """Whether some build's walk asked ``item_id`` after ``context_id``,
@@ -3237,6 +3278,7 @@ class StaticBuilder:
         # (recorded per item in pass 2), so it runs once the build is done.
         self._built = True
         self._emit_blank_admissibility()
+        self._lower_roster_masks()
 
     def _roster_label_keys(self, raw_labels: Any) -> list[int]:
         """Return the sorted power-of-2 label-key universe for a Roster item.
@@ -3273,8 +3315,8 @@ class StaticBuilder:
         - For each label-key ``K`` (a compile-time literal power of 2) a
           per-iteration outcome var ``item_{id}@iter{K}`` is created and
           ``(item_id, K)`` is registered conditionally-present (U2 primitive
-          — keeps ItemClassifier / PathBasedValidator from flagging a
-          bit-unset iteration NEVER / dead-code).
+          — keeps ItemClassifier from calling the item ALWAYS and
+          PathBasedValidator from calling a bit-unset iteration dead code).
         - The presence Bool is *defined* by the *literal power-of-2 mask*
           bit-test ``present(item, K)  ⇔  (E / K) % 2 == 1``. ``K`` is a
           compile-time constant, so ``/`` and ``%`` are div/mod-by-constant —
@@ -3308,23 +3350,29 @@ class StaticBuilder:
                 continue
             block_id = item.get("_roster_block_id")
             iterate_over = item.get("_roster_iterate_over")
-            if not block_id or not iterate_over:
+            if not block_id:
                 continue
 
             label_keys = self._roster_label_keys(item.get("_roster_labels"))
             if not label_keys:
-                # No declared iteration universe → nothing to unroll. The
-                # canonical single-pass emission still covers the item.
+                # No key to ask an iteration under, so nobody is ever asked
+                # and there is nothing to unroll.
+                self.mark_conditionally_present(item_id, None)
                 continue
+
+            # Register every (item, k) presence gate before the mask is
+            # lowered (#2942): the mask can leave the item out whether or not
+            # the model holds it. This flips ``_present_antecedent`` from True
+            # to the real Bool for each key and tags the item, so ALWAYS is
+            # never claimed for it.
+            for k in label_keys:
+                self.mark_conditionally_present(item_id, k)
 
             # Lower the iterateOver expression to a Z3 int ONCE. ``E`` may be
             # a bare variable (``family_mask``) or an item outcome
-            # (``q_meals_eaten.outcome``); both lower via _ast_to_z3. A
-            # malformed / unsupported expression yields None — skip the
-            # unroll silently (the Pass-3 dependency walk + FlowProcessor's
-            # runtime eval already surface the author-facing error; emitting
-            # nothing here just falls back to the canonical single-pass
-            # model, never a crash).
+            # (``q_meals_eaten.outcome``); both lower via _ast_to_z3. One that
+            # does not lower gets no unroll; ``_lower_roster_masks`` names it
+            # in a warning.
             try:
                 expr_tree = parse_condition(iterate_over, self.fold_lengths, truth=False).tree
             except SyntaxError:
@@ -3356,11 +3404,6 @@ class StaticBuilder:
             effective_pre, effective_post = self._compose_effective_conditions(block, item)
 
             for k in label_keys:
-                # Register the (item, k) presence gate (U2 primitive). This
-                # flips ``_present_antecedent`` from True to the real Bool for
-                # this key and tags the item classification-safe.
-                self.mark_conditionally_present(item_id, k)
-
                 # Bit-guard definition via the LITERAL power-of-2 mask ``k``.
                 # ``(E / k) % 2 == 1`` is exactly "bit log2(k) of E is set":
                 # integer division by the constant ``k`` shifts that bit to
@@ -3387,6 +3430,75 @@ class StaticBuilder:
                 self._emit_pre_post_under_present(
                     item_id, k, effective_pre, effective_post, iter_outcome
                 )
+
+    def _lower_roster_masks(self) -> None:
+        """When each Roster asks at least one iteration (``_roster_presence``),
+        and ``unmodelled_masks`` for each one whose mask the model does not hold.
+
+        The mask is judged as the runtime judges it (``_enter_roster_pass``):
+        once, where the walk reaches the Roster's first item, whatever that
+        item's gate says, and a value that is no whole number from 0 up (a
+        ``None`` from an answer that was skipped or left blank) asks nobody. So
+        it is lowered as a condition of the first item at its place, under the
+        precondition rule, where a read that raises is not True. One outside
+        the condition grammar, or reading a value code computes in a form the
+        model does not verify, has no presence: the Roster is then reported
+        (#2942) and no implication of its items is assumed
+        (``item_implication``).
+        """
+        for item in self.state.get_all_items():
+            block_id, mask = item.get("_roster_block_id"), item.get("_roster_iterate_over")
+            if not item.get("id") or not block_id or not mask or block_id in self._roster_presence:
+                continue
+            keys = self._roster_label_keys(item.get("_roster_labels"))
+            if not keys:
+                self._roster_presence[block_id] = BoolVal(False, self.ctx)
+                continue
+            # One test per run of consecutive keys, not one per key: a disjunction
+            # over many keys costs the solver seconds an item.
+            runs: list[list[int]] = []
+            for key in keys:
+                if runs and key == runs[-1][1]:
+                    runs[-1][1] = key * 2
+                else:
+                    runs.append([key, key * 2])
+            ticked = " or ".join(f"({mask}) // {low} % {end // low} != 0" for low, end in runs)
+            predicate = f"({mask}) >= 0 and ({ticked})"
+            held = self._runtime_version_cache.pop(item["id"], None)
+            self._entering_roster = True
+            try:
+                presence, exact, gaps = self._lower_conditions_at(
+                    item["id"], (predicate,), "precondition", True, late=False
+                )
+            finally:
+                self._entering_roster = False
+                self._runtime_version_cache.pop(item["id"], None)
+                if held is not None:
+                    self._runtime_version_cache[item["id"]] = held
+            self._roster_presence[block_id] = presence if exact else None
+            if exact:
+                continue
+            if unverified := [name for _, _, reads in gaps for name in reads or []]:
+                self.unmodelled_masks[block_id] = ("inexact_condition", unverified)
+            else:
+                self.unmodelled_masks[block_id] = ("skipped_condition", self._unlowered_mask_constructs(predicate))
+
+    def _unlowered_mask_constructs(self, predicate: str) -> list[str]:
+        """What kept a Roster's mask, tested by ``predicate``, out of the model:
+        the construct outside the grammar, else the causes a condition's
+        coverage gap names (``_unlowered_causes``)."""
+        tree = self.condition_tree(predicate)
+        if tree is None:
+            return [UNMODELLED_FORM]
+        if (construct := self._outside_grammar(predicate)) is not None:
+            return [construct]
+        nodes, ranges, groups, matrices = self._unlowered_causes(tree.body)
+        return [
+            *nodes,
+            *(f"the Range answer of '{item_id}'" for item_id in ranges),
+            *(f"the QuestionGroup '{item_id}'" for item_id in groups),
+            *(f"the MatrixQuestion '{item_id}'" for item_id in matrices),
+        ]
 
     def _capped_group_blocks(self) -> dict[str, list[dict[str, Any]]]:
         """Group ``count``-capped Group inner items by their block, in stable
@@ -3419,8 +3531,8 @@ class StaticBuilder:
         A capped Group asks at most ``count`` of its inner items in canonical
         order; any inner item can be left undrawn (precondition-skipped, or
         beyond the cap). Each inner item is therefore modeled as
-        **conditionally present**: classification-safe (a not-drawn item is not
-        NEVER / dead-code) and its domain/pre/post bind only when it is drawn.
+        **conditionally present**: never ALWAYS and never dead code (a not-drawn
+        item is neither), and its domain/pre/post bind only when it is drawn.
 
         There is exactly ONE presence variable per inner item (``k = 0``): the
         item is marked conditionally-present once, and its domain/pre/post bind
@@ -3454,8 +3566,8 @@ class StaticBuilder:
 
                 # Register (item, 0) conditionally-present: flips the U2
                 # antecedent from True to the real present Bool AND tags the
-                # item classification-safe (a beyond-count / not-drawn item is
-                # not NEVER / dead-code). Called exactly once per inner item.
+                # item as one the cap may leave out (never ALWAYS, never dead
+                # code). Called exactly once per inner item.
                 self.mark_conditionally_present(item_id, 0)
 
                 effective_pre, effective_post = self._compose_effective_conditions(block, item)
@@ -3733,7 +3845,11 @@ class StaticBuilder:
         (#1843), its value read through ``reads`` (#1776)."""
         outer, self._block_unheld = self._block_unheld, False
         try:
-            self._lower_code_statements(tree.body, None, context_id, parent_map, reads, ())
+            self._code_roster = self._roster_of(context_id)
+            try:
+                self._lower_code_statements(tree.body, None, context_id, parent_map, reads, ())
+            finally:
+                self._code_roster = None
         finally:
             self._block_unheld = outer
 
@@ -4796,7 +4912,7 @@ class StaticBuilder:
         runs = context_id == "__init__" or (self._plain_writer(context_id) and is_true(self._writer_ran(context_id)))
         if (keeps_old or not runs) and before_version is not None:
             constructs.extend(
-                c for c in self._unverified_versions.get(_ssa_key(var_name, before_version), ()) if c not in constructs
+                c for c in self._version_constructs(var_name, before_version) if c not in constructs
             )
         for dep in sorted(deps):
             if not dep.startswith("var:"):
@@ -4804,7 +4920,7 @@ class StaticBuilder:
             name = dep[4:]
             version = before_version if name == var_name else self.version_map.get(name)
             if version is not None:
-                inherited = self._unverified_versions.get(_ssa_key(name, version), ())
+                inherited = self._version_constructs(name, version)
                 if none_from is not None and name not in none_from:
                     inherited = tuple(c for c in inherited if c != NONE_VALUE)
                 constructs.extend(c for c in inherited if c not in constructs)
@@ -4887,8 +5003,8 @@ class StaticBuilder:
         (``_version_answer``, #2257): a scalar's holds the value, a Range
         Question's is free (``_register_range_outcome_assignment``), a non-Range
         matrix's holds each cell it reaches
-        (``_register_cell_assignment``). Any other write is equated with the
-        submitted answer where an item's codeBlock makes it. Any other write
+        (``_register_cell_assignment``). Any other write leaves the answer
+        unverified (``_unfollowed_answer_stores``). Any other write
         to a Range item (another RHS shape, a Range matrix or QuestionGroup
         target) is recorded as a ``codeBlock`` coverage gap naming the Range
         item — the runtime still writes the pair, so dropping it silently
@@ -4922,10 +5038,6 @@ class StaticBuilder:
         z3_value = reads.guarded(statement, lowered, target, variable=False)
         if self._versions_answer(item_id, context_id):
             self._version_answer(item_id, z3_value, context_id, path, store=(statement, reads, value_node))
-        elif z3_value is not None and self._item_code(context_id):
-            self.codeblock_constraints.append(
-                Implies(self._code_ran(context_id, path), self.item_vars[item_id] == z3_value)
-            )
 
     def _versions_answer(self, item_id: str, context_id: str) -> bool:
         """Whether a write of ``context_id``'s codeBlock into ``item_id``'s
@@ -5345,7 +5457,7 @@ class StaticBuilder:
                 found.extend(c for c in self._unverified_versions.get(_ssa_key(var_name, version), ()) if c not in found)
             return tuple(found)
         version = self.version_map.get(var_name)
-        return () if version is None else self._unverified_versions.get(_ssa_key(var_name, version), ())
+        return () if version is None else self._version_constructs(var_name, version)
 
     def _assigned_names(self) -> frozenset[str]:
         """Every name some codeInit or codeBlock binds
@@ -5421,7 +5533,11 @@ class StaticBuilder:
           object), a method called on it, its id rebound;
         - any store into its answer by codeInit, whose value is the baseline
           the walk reads until the item is asked, held by no version
-          (``_versions_answer``).
+          (``_versions_answer``);
+        - any store into the answer of a Roster item or a capped-Group member
+          (#3088): the item has one Int for every iteration, and no version
+          follows what a codeBlock leaves in one. Its own postconditions, checked
+          on the answer as submitted, stay verified.
 
         A statement outside the grammar may also answer an item before the
         walk asks it, which no pre-store of the lowering records
@@ -5451,10 +5567,9 @@ class StaticBuilder:
                 direct.setdefault(context, set()).update(reached)
                 if self._may_store_through_an_alias(part):
                     through_alias.add(context)
-            if context == "__init__":
-                for item_id in self._stored_outcomes(tree):
-                    if item_id in items:
-                        found.setdefault(item_id, _INIT_STORE)
+            for item_id in self._stored_outcomes(tree):
+                if item_id in items and (context == "__init__" or self._is_scoped(item_id)):
+                    found.setdefault(item_id, _INIT_STORE if context == "__init__" else _SCOPED_STORE)
         for context in through_alias:
             direct.setdefault(context, set()).update(aliased)
         self._aliased_items = frozenset(aliased)
@@ -5472,7 +5587,10 @@ class StaticBuilder:
         number of their answer: ``X.outcome`` loaded, under as many literal indices as reach
         one answer of X, then ``.low`` / ``.high`` for a Range. Any other
         use may change the answer where no version holds it (a store, a
-        method, an alias of the item or of a list it holds). A
+        method, an alias of the item or of a list it holds). Loading
+        ``X.outcomes``, a Roster item's answers by iteration, reaches nothing
+        either (#2864): the proxy builds that dict for the block from its own
+        copies, so no use of it writes ``X.outcome``. A
         comprehension's own variable is no item, whatever its name."""
         items, _, _, ranges, cells = self._grammar_item_kinds()
         reached: set[str] = set()
@@ -5485,12 +5603,10 @@ class StaticBuilder:
             ):
                 continue
             read = parents.get(node)
-            whole = (
-                isinstance(read, ast.Attribute)
-                and read.value is node
-                and read.attr == "outcome"
-                and isinstance(read.ctx, ast.Load)
-            )
+            loaded = isinstance(read, ast.Attribute) and read.value is node and isinstance(read.ctx, ast.Load)
+            if loaded and read.attr == "outcomes":
+                continue
+            whole = loaded and read.attr == "outcome"
             for _ in range(cells.get(node.id, 0) if whole else 0):
                 holder = parents.get(read)
                 whole = (
@@ -5573,13 +5689,19 @@ class StaticBuilder:
         tree = self.condition_tree(predicate)
         if tree is None or self._outside_grammar(predicate) is not None or self._reported_unsafe(predicate):
             return
-        unsupported = self._unsupported_node_kinds(tree.body)
-        range_items = self._unlowered_range_reads(tree.body)
-        group_items = self._unlowered_group_reads(tree.body)
-        matrix_items = self._unlowered_matrix_reads(tree.body)
-        if not (unsupported or range_items or group_items or matrix_items):
-            unsupported = [UNMODELLED_FORM]
-        self._record_coverage_gap(item_id, kind, condition_idx, unsupported, range_items, group_items, matrix_items)
+        self._record_coverage_gap(item_id, kind, condition_idx, *self._unlowered_causes(tree.body))
+
+    def _unlowered_causes(self, tree: ast.AST) -> tuple[list[str], list[str], list[str], list[str]]:
+        """Why ``tree``, inside the verified grammar, did not lower: ``(node
+        kinds, Range items, QuestionGroups, matrices)`` it reads in a form the
+        model does not hold, ``UNMODELLED_FORM`` when none explains it."""
+        kinds = self._unsupported_node_kinds(tree)
+        ranges = self._unlowered_range_reads(tree)
+        groups = self._unlowered_group_reads(tree)
+        matrices = self._unlowered_matrix_reads(tree)
+        if not (kinds or ranges or groups or matrices):
+            kinds = [UNMODELLED_FORM]
+        return kinds, ranges, groups, matrices
 
     def _record_coverage_gap(
         self,
@@ -7862,8 +7984,9 @@ class StaticBuilder:
 
     def _may_be_skipped(self, item_id: str, context: str) -> bool:
         if item_id == self._own_none and item_id == context:
-            # Admitting a blank (``_blank_acceptance``): the item's own reads see
-            # its ``None`` the Python way, unless its None guard decides them.
+            # Admitting a blank (``_blank_acceptance``), or the item's own gate
+            # (``_lower_conditions_at``): the item's own reads see its ``None`` the
+            # Python way, unless its None guard decides them.
             return item_id not in self._none_guarded
         # A Range Question's pair is skipped as a scalar's Int is: its only
         # verified read, a named end, raises on None (``_skippable_reads``).
@@ -8282,7 +8405,9 @@ class StaticBuilder:
         before ``item_id`` in navigation order; never its own codeBlock) all
         run first, in the same order as they run on the walk. A variable whose earlier writers are not such a prefix
         (some run after ``item_id``, a later one before it; only a build
-        lowered out of the walk's order, which the guard refuses, leaves one)
+        lowered out of the walk's order, which the guard refuses, leaves one),
+        or that a codeBlock of ``item_id``'s own Roster writes at or after it, so
+        that a later iteration finds what an earlier one left (#3089),
         has no version that is its value there, and reads a fresh
         unconstrained Int: wider,
         never a wrong constant. Before the build is complete the snapshot is
@@ -8295,6 +8420,8 @@ class StaticBuilder:
             # No place on the walk to read a written answer's version at: any.
             answers = {key: self._fresh_answer(key, "open") for key in self._answer_versions}
             return versions, open_reads, answers
+        # A Roster's mask is read once, before any of its codeBlocks runs.
+        roster = None if self._entering_roster else self._roster_of(item_id)
         for var_name, history in self.version_history.items():
             ran = [
                 context == "__init__" or (context != item_id and position.get(context, here) < here)
@@ -8304,7 +8431,8 @@ class StaticBuilder:
             # The chain is the build's order; it is the value only if those
             # writers also run in that order on the walk.
             walked = [position.get(context, -1) for _, context in history[:prefix] if context != "__init__"]
-            if any(ran[prefix:]) or walked != sorted(walked):
+            repeated = roster and any(self._roster_of(context) == roster for _, context in history[prefix:])
+            if any(ran[prefix:]) or walked != sorted(walked) or repeated:
                 self._code_raise_count += 1
                 # ``@`` cannot occur in an item id, so no item or variable shares the name.
                 open_reads[var_name] = Int(f"open@{var_name}#{self._code_raise_count}", self.ctx)
@@ -8312,10 +8440,14 @@ class StaticBuilder:
                 versions[var_name] = history[prefix - 1][0]
             else:
                 versions.pop(var_name, None)
-        return versions, open_reads, self._runtime_answers(item_id, position, here)
+        return versions, open_reads, self._runtime_answers(item_id, position, here, roster)
+
+    def _roster_of(self, item_id: str) -> str | None:
+        """The Roster block ``item_id`` is asked in, or ``None``."""
+        return (self.state.get_item(item_id) or {}).get("_roster_block_id")
 
     def _runtime_answers(
-        self, item_id: str, position: dict[str, int], here: int
+        self, item_id: str, position: dict[str, int], here: int, roster: str | None
     ) -> dict[_AnswerKey, ExprRef | tuple[ExprRef, ExprRef]]:
         """Each code-written answer (``_version_answer``) as ``item_id``'s
         conditions read it, by the rule ``_runtime_versions`` reads a variable
@@ -8323,7 +8455,8 @@ class StaticBuilder:
         run before ``item_id`` on the walk, in the order they run there; the
         submitted answer when no write has run (``item_id``'s own conditions
         always: they run before its codeBlock); a fresh unconstrained value
-        when no prefix is the value there. Every written item has an entry, so
+        when no prefix is the value there, or when a codeBlock of the item's own
+        ``roster`` writes it at or after the item. Every written item has an entry, so
         the final version never leaks into an own-condition compile."""
         answers: dict[_AnswerKey, ExprRef | tuple[ExprRef, ExprRef]] = {}
         for target, history in self._answer_versions.items():
@@ -8335,7 +8468,11 @@ class StaticBuilder:
                 # the answer submitted (a store before it means it is never
                 # asked, #2259).
                 answers[target] = self._submitted_answer(target)
-            elif any(ran[prefix:]) or walked != sorted(walked):
+            elif (
+                any(ran[prefix:])
+                or walked != sorted(walked)
+                or (roster and any(self._roster_of(context) == roster for _, context in history[prefix:]))
+            ):
                 answers[target] = self._fresh_answer(target, "open")
             elif prefix:
                 answers[target] = history[prefix - 1][0]
@@ -8529,8 +8666,7 @@ class StaticBuilder:
         models (``_answer_list_reads``): a QuestionGroup's where its reads
         lower (``_group_cells``); a MatrixQuestion's in a condition (not a
         codeBlock ``if`` guard or assigned value, whose cell lowers in-domain:
-        there ``_CodeReads`` places what an unanswered cell does, #2315),
-        outside a Roster or capped Group, when no
+        there ``_CodeReads`` places what an unanswered cell does, #2315), when no
         codeBlock writes it or some of its cells no store may reach
         (``_unwritten_cells``; only those take an unanswered choice,
         ``_slot_choice``). Anywhere else a matrix cell lowers in-domain, with
@@ -8547,12 +8683,12 @@ class StaticBuilder:
         return self.item_cells.get(item_id)
 
     def _matrix_has_choices(self, item_id: str) -> bool:
-        """A matrix outside a Roster or capped Group that no codeBlock writes:
-        one cell variable stands for its answer everywhere, so its ``None``
-        states are modelled. A scoped matrix has no cells per iteration
-        or draw, and a written one can change between two conditions (only
-        its cells no store reaches keep the choice, ``_unwritten_cells``)."""
-        return not self._is_scoped(item_id) and item_id not in self._code_written_items()
+        """A matrix that no codeBlock writes: one cell variable stands for its
+        answer everywhere (in a Roster, for one iteration's, as a scalar item's
+        Int does), so its ``None`` states are modelled. A written one can
+        change between two conditions (only its cells no store reaches keep
+        the choice, ``_unwritten_cells``)."""
+        return item_id not in self._code_written_items()
 
     def _cell_has_choice(self, item_id: str, row: int, col: int) -> bool:
         """Whether cell ``(row, col)`` of matrix ``item_id`` takes an
@@ -9669,6 +9805,16 @@ class StaticBuilder:
         compiled_conditions = []
         gaps: list[_ConditionGap] = []
         exact = True
+        outer_none = self._own_none
+        if (
+            blank
+            and kind == "precondition"
+            and not self._lowering_truth
+            and predicates == self._gate_predicates(item_id)
+        ):
+            # The gate runs before its item is answered, so a read of the
+            # item's own answer in it is ``None`` for certain.
+            self._own_none = item_id
         at_submission = self._built and item_id in self._submission_versions
         outer_versions = self._enter_submission(item_id, late=late) if at_submission else None
         outer_late, self._lowering_late = self._lowering_late, late
@@ -9691,6 +9837,7 @@ class StaticBuilder:
                         # recorded (``_record_unlowered``).
                         gaps.append((idx, False, None))
         finally:
+            self._own_none = outer_none
             self._lowering_late = outer_late
             if outer_versions is not None:
                 self._leave_submission(outer_versions)
@@ -9707,12 +9854,137 @@ class StaticBuilder:
         Q_i where the real gate is false: a STRONGER assumption, and a false
         conflict. Leaving it out only weakens the assumption, so every UNSAT
         verdict stays sound (#1164). An inexact Q_i is wider and needs no guard.
+
+        A Roster item or a capped-Group member can be left out though P_i holds,
+        and its check is then never made (#2792): the implication also assumes
+        that it is presented (``_presence``), and is left out when the model
+        does not hold when that is.
         """
         details = self.item_details[item_id]
         P_i, P_exact = self.compile_conditions_exactly(item_id, details["preconditions"], kind="precondition")
         if not P_exact:
             return BoolVal(True, self.ctx)
-        return Implies(P_i, self.compile_conditions(item_id, details["postconditions"], kind="postcondition"))
+        Q_i = self.compile_conditions(item_id, details["postconditions"], kind="postcondition")
+        if not self.is_conditionally_present(item_id) or not details["postconditions"]:
+            return Implies(P_i, Q_i)
+        presence = self._presence(item_id)
+        if presence is None or item_id in self._scoped_written_items:
+            # Reported by ``unmodelled_masks`` and by ``unassumed_checks``.
+            return BoolVal(True, self.ctx)
+        if self._always_presented(item_id, P_i, presence):
+            return Implies(P_i, Q_i)
+        return Implies(And(presence, P_i), Q_i)
+
+    def unassumed_checks(self) -> list[str]:
+        """The Roster items and capped-Group members whose postconditions
+        ``item_implication`` leaves out because code writes their answer, in
+        file order: each is reported by name (``inexact_condition``)."""
+        return [
+            item_id
+            for item_id in self.item_order
+            if item_id in self._scoped_written_items and self.item_details[item_id]["postconditions"]
+        ]
+
+    @functools.cached_property
+    def _scoped_written_items(self) -> frozenset[str]:
+        """The Roster items and capped-Group members whose answer code writes.
+        Code that answers one first leaves its check unmade, and no version of
+        a scoped answer says when (``_versions_answer``). Read once the build
+        is done, like the two cached properties below."""
+        return frozenset(filter(self.is_conditionally_present, self._code_written_items()))
+
+    def _presence(self, item_id: str) -> BoolRef | None:
+        """When a conditionally present item whose gate holds is presented:
+        its Roster asks an iteration (``_lower_roster_masks``), or its Group's
+        cap still has a slot. ``None`` when the model does not hold it.
+
+        A Group asks the first ``count`` members whose gate holds, in file order
+        (``FlowProcessor._group_reach_decision``), so a member is certain of its
+        slot while fewer than ``count`` of its rivals' gates hold. Each rival's
+        gate is taken at its widest (one that did not lower whole, or that code
+        may have answered first), which only counts more rivals and so claims
+        the slot less often."""
+        if item_id not in self._presences:
+            block_id = (self.state.get_item(item_id) or {}).get("_roster_block_id")
+            self._presences[item_id] = (
+                self._roster_presence.get(block_id) if block_id else self._drawn_within_cap(item_id)
+            )
+        return self._presences[item_id]
+
+    def _drawn_within_cap(self, item_id: str) -> BoolRef | None:
+        """``_presence`` of a capped-Group member; ``None`` for any other item."""
+        if item_id not in self._cap_rivals:
+            return None
+        rivals, cap = self._cap_rivals[item_id]
+        if len(rivals) < cap:
+            return BoolVal(True, self.ctx)
+        one, none = IntVal(1, self.ctx), IntVal(0, self.ctx)
+        taken = []
+        for rival in rivals:
+            gate = self.compile_conditions(rival, self.item_details[rival]["preconditions"], kind="precondition")
+            taken.append(If(Or(gate, self._uncoded_gates.get(rival, gate)), one, none))
+        return Sum(taken) < cap
+
+    @functools.cached_property
+    def _cap_rivals(self) -> dict[str, tuple[list[str], int]]:
+        """Per capped-Group member, the others that may take a slot of the cap
+        before it, and the cap. A member whose gate may open later is drawn
+        after the ones that follow it, so every other member is its rival."""
+        rivals: dict[str, tuple[list[str], int]] = {}
+        for members in self._capped_group_blocks().values():
+            ids = [member["id"] for member in members]
+            for index, member in enumerate(members):
+                late = self._re_askable(member["id"]) or any(self._late_written(member["id"]))
+                others = ids[:index] + (ids[index + 1 :] if late else [])
+                rivals[member["id"]] = (others, member.get("_group_count") or 0)
+        return rivals
+
+    @functools.cached_property
+    def _entry_solver(self) -> Solver:
+        """The solver of ``_always_presented``: the full base, to which it adds the
+        items' implications in file order, each once."""
+        solver = Solver(ctx=self.ctx)
+        solver.add(self.get_full_base())
+        return solver
+
+    def _always_presented(self, item_id: str, gate: BoolRef, presence: BoolRef) -> bool:
+        """Whether every walk that passes the checks before ``item_id`` and its
+        ``gate`` presents it. The Global and Path-based formulas hold the
+        answers' domains only, so a variable the Roster's mask or a rival's gate
+        reads (``m = x.outcome + 1``) is free there and could always leave the
+        item out; proven here over the full base, the item's check applies as an
+        ordinary item's does (#2792). Undecided claims nothing.
+
+        A Roster is asked about first, without a gate, and once: the checks
+        of its own items add nothing, since none is made where the Roster is
+        empty. Only where some walk skips it is each item's gate tried.
+        """
+        if is_true(presence):
+            return True
+        block_id = self.state.get_item(item_id).get("_roster_block_id")
+        if item_id not in self._entered:
+            solver = self._entry_solver
+            # The implications of the items before this one. Building one may
+            # ask this of an earlier item, whose prefix is then already held.
+            while (earlier := self.item_order[self._entry_prefix]) != item_id:
+                implication = self.item_implication(earlier)
+                solver.add(implication)
+                self._entry_prefix += 1
+
+            def skipped(*conditions: BoolRef) -> bool:
+                solver.push()
+                try:
+                    solver.add(Not(presence), *conditions)
+                    return self.solver_budget.check(solver, item_id=item_id, what="presented") != unsat
+                finally:
+                    solver.pop()
+
+            if block_id and block_id not in self._always_entered:
+                self._always_entered[block_id] = not skipped()
+            self._entered[item_id] = self._always_entered.get(block_id, False) or not (
+                (block_id and is_true(gate)) or skipped(gate)
+            )
+        return self._entered[item_id]
 
     def _lower_predicate(
         self, tree: ast.AST, context: str, kind: ConditionKind, *, blank: bool = True

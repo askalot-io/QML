@@ -8,15 +8,17 @@ otherwise only surface indirectly via unrelated test files. These direct tests
 pin their edge behavior:
 
 - coerce_scalar: string→int/float for non-text controls, a whole-valued float
-  →int, Textarea preserves strings, other non-strings pass through,
+  →int, a Switch's bool →int, Textarea preserves strings, other non-strings pass through,
   unparseable strings stay strings.
 - label_keys: int keys kept, string keys coerced, bool keys skipped, missing /
   non-dict labels yield [].
+- answer_codes: the label keys, {0, 1} for a Switch without any, none for a
+  Radio without any or a numeric control (#2787).
 - checkbox_mask: ORs the declared keys (string keys coerced); 0 with no keys.
 """
 
 import pytest
-from askalot_qml.core.controls import checkbox_mask, coerce_scalar, label_keys
+from askalot_qml.core.controls import answer_codes, checkbox_mask, coerce_scalar, label_keys
 
 
 @pytest.mark.unit
@@ -35,7 +37,7 @@ class TestCoerceScalar:
 
     def test_non_string_passes_through(self):
         assert coerce_scalar(7, "Radio") == 7
-        assert coerce_scalar(True, "Switch") is True
+        assert coerce_scalar(True, "Radio") is True
         assert coerce_scalar(None, "Radio") is None
 
     def test_a_whole_valued_float_answer_is_stored_as_an_int(self):
@@ -64,6 +66,11 @@ class TestCoerceScalar:
         assert coerce_scalar("42", None) == 42
 
 
+    def test_a_switch_bool_is_its_code(self):
+        assert [type(coerce_scalar(value, "Switch")) for value in (True, False)] == [int, int]
+        assert (coerce_scalar(True, "Switch"), coerce_scalar(False, "Switch")) == (1, 0)
+
+
 @pytest.mark.unit
 class TestLabelKeys:
     def test_int_keys(self):
@@ -85,6 +92,24 @@ class TestLabelKeys:
         assert label_keys({}) == []
         assert label_keys({"labels": None}) == []
         assert label_keys({"labels": "notadict"}) == []
+
+
+@pytest.mark.unit
+class TestAnswerCodes:
+    @pytest.mark.parametrize(
+        ("input_spec", "codes"),
+        [
+            ({"control": "Switch"}, [0, 1]),
+            ({"control": "Switch", "on": "Yes", "off": "No"}, [0, 1]),
+            ({"control": "Switch", "labels": {3: "a", 4: "b"}}, [3, 4]),
+            ({"control": "Radio", "labels": {2: "b", "1": "a"}}, [2, 1]),
+            ({"control": "Radio"}, []),
+            ({"control": "Slider", "min": 0, "max": 1}, []),
+            ({}, []),
+        ],
+    )
+    def test_the_codes_a_control_answers(self, input_spec, codes):
+        assert answer_codes(input_spec) == codes
 
 
 @pytest.mark.unit

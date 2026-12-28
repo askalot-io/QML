@@ -43,7 +43,12 @@ codeBlocks write variables and answers in verified and unverified forms:
   asked and answered from outside the interview, and items gated by a fold
   no rewrite unfolds, which is outside the grammar and claims nothing
 - a repeated-block lane: a Roster walked once per ticked key and a Group
-  that asks at most ``count`` of its members, read by a later gate
+  that asks at most ``count`` of its members, read by a later gate, the Roster
+  driven on some seeds by a mask the model cannot lower
+- a presence lane: checks and gates, many impossible, on Roster items and
+  capped-Group members a walk may never present, with code between iterations
+- a scoped-answer lane: what a condition reads of a Radio, a matrix cell or a
+  QuestionGroup answer given in a Roster or a capped Group, empty or stored by code
 - accumulated dead code (on questionnaires of at most ``DEEP_ITEMS`` items)
   and "no valid completion" are held against the walks, and the seeds draw both
 - a blank lane: every scalar may be left blank, codeBlocks share variables,
@@ -66,6 +71,7 @@ counterexample is also written out as a named test in
 
 import ast
 import copy
+import functools
 import json
 import os
 import re
@@ -107,8 +113,10 @@ from tests.helpers.soundness_fuzz import (
     outside_case,
     outside_claims,
     precision,
+    presence_case,
     qml_source,
     roster_case,
+    scoped_answer_case,
     unreported,
     unverified_conditions,
     violations,
@@ -130,12 +138,6 @@ _SEEDS = sorted(set(range(_CASES)) | set(_FOUND))
 #: The seeds of the lanes added for #2566: half the main lane's in CI (each
 #: lane's mutants die below seed 20), the widened range on a local run.
 _LANE_CASES = _CASES if "QML_SOUNDNESS_FUZZ_CASES" in os.environ else 100
-
-#: #2792: Level 2 and Level 4 take a Roster item's check as always applied.
-_KNOWN_ROSTER_CHECK = re.compile(
-    r"^(a walk completed, but the validator says the questionnaire has no valid completion"
-    r"|[a-z]: reached, but the validator says the checks before it leave no way there \(dead code\))$"
-)
 
 _LANE_DIGESTS = Path(__file__).resolve().parent.parent / "fixtures" / "soundness_known" / "lane_digests.json"
 
@@ -379,21 +381,90 @@ def test_the_verdicts_hold_on_a_roster_and_a_capped_group(seed):
     """Every verdict on repeated-block case ``seed`` holds on every walk: an
     item asked once per ticked key, or left out by its Group's cap, is never
     called ALWAYS, and a gate reading one claims nothing a walk refutes."""
-    found = check_lane(roster_case, seed, max_runs=4000)
-    # #2792: a Roster item's check no answer passes is read as no valid
-    # completion, and as dead code after it, though ticking nothing skips it.
-    # Only such a seed is excused: one whose Roster item the validator calls
-    # INFEASIBLE, a verdict ``check_lane`` has just held against the walks.
-    if found:
-        c = roster_case(seed)
-        classes = ValidationProcessor(QMLState(copy.deepcopy(c.doc))).get_item_classifications()
-        if any(
-            item.get("_roster_block_id")
-            and (classes[item["id"]].get("postcondition") or {}).get("invariant") == "INFEASIBLE"
-            for item in c.doc["items"]
-        ):
-            found = [violation for violation in found if not _KNOWN_ROSTER_CHECK.search(violation)]
-    assert found == []
+    assert check_lane(roster_case, seed, max_runs=8000) == []
+
+
+@pytest.mark.parametrize("seed", range(_LANE_CASES))
+def test_the_verdicts_hold_on_answers_given_in_a_roster_or_a_capped_group(seed):
+    """Every verdict on scoped-answer case ``seed`` holds on every walk: an empty
+    answer or cell, and a value code stored into an answer (#3088), are what
+    the next condition reads."""
+    assert check_lane(scoped_answer_case, seed, max_runs=20000) == []
+
+
+def test_the_scoped_answer_lane_draws_the_forms_it_holds():
+    """The CI seeds draw every shape of answer in a Roster and in a capped
+    Group, a store into an item's own answer that a later gate reads, and a
+    gate on its own item's answer; a reader of a stored answer is named, and
+    gates still get tight verdicts."""
+    drawn: Counter[str] = Counter()
+    for seed in range(100):
+        c = scoped_answer_case(seed)
+        processor = ValidationProcessor(QMLState(copy.deepcopy(c.doc)))
+        named = {i["item_id"] for i in processor.to_issues() if i["type"] == "inexact_condition"}
+        classes = processor.get_item_classifications()
+        stored = {i["id"] for i in c.doc["items"] if (i.get("codeBlock") or "").startswith(f"{i['id']}.") and i["id"] != "z"}
+        for item in c.doc["items"]:
+            gate = "".join(p["predicate"] for p in item.get("precondition") or [])
+            scope = "roster" if item.get("_roster_block_id") else "capped" if item.get("_group_block_id") else "plain"
+            drawn[f"{scope} {item['kind']}"] += 1
+            drawn["own gate"] += f"{item['id']}.outcome" in gate
+            drawn["tight"] += classes[item["id"]]["precondition"]["status"] == "NEVER"
+            if any(f"{name}.outcome" in gate for name in stored):
+                drawn["reads a stored answer"] += 1
+                assert item["id"] in named, (seed, item["id"])
+    forms = {f"{scope} {kind}" for scope in ("roster", "capped") for kind in ("Question", "MatrixQuestion", "QuestionGroup")}
+    assert min(drawn[form] for form in forms | {"own gate", "tight", "reads a stored answer"}) >= 5, drawn
+
+
+class _ValidatedOnce(ValidationProcessor):
+    """A validator that keeps its deep findings, which two tests read."""
+
+    @functools.cached_property
+    def _deep_issues(self) -> list[dict]:
+        return super().to_issues(deep=True)
+
+    def to_issues(self, *, deep: bool = False) -> list[dict]:
+        return self._deep_issues if deep else super().to_issues()
+
+
+@functools.cache
+def _presence_validator(seed: int) -> _ValidatedOnce:
+    return _ValidatedOnce(QMLState(copy.deepcopy(presence_case(seed).doc)))
+
+
+@pytest.mark.parametrize("seed", range(_LANE_CASES))
+def test_the_verdicts_hold_on_checks_an_item_may_never_make(seed):
+    """Every verdict on presence case ``seed`` holds on every walk: a check of a
+    Roster item or a capped-Group member counts against the questionnaire only
+    where the item is presented (#2792), and its gate is called NEVER only
+    where no iteration and no draw presents it (#2856)."""
+    # Code that reopens a gate inside a pass can send the runtime back to a
+    # place it answered: the oracle ends that walk, and it refutes no verdict.
+    found = check_lane(presence_case, seed, max_runs=8000, processor=_presence_validator(seed))
+    assert [f for f in found if f != "a walk was presented a place it had already answered"] == []
+
+
+def test_the_presence_lane_draws_the_verdicts_it_holds():
+    """The CI seeds draw what the lane exists for, on questionnaires the deep
+    pass takes: Roster items and capped members called NEVER and INFEASIBLE,
+    questionnaires with an impossible check of one that still complete, and
+    ones no walk completes, which stay ``global_unsat``."""
+    drawn: Counter[str] = Counter()
+    for seed in range(100):
+        c = presence_case(seed)
+        assert len(c.doc["items"]) <= DEEP_ITEMS
+        processor = _presence_validator(seed)
+        unsat = any(issue["type"] == "global_unsat" for issue in processor.to_issues(deep=True))
+        drawn["global_unsat"] += unsat
+        classes = processor.get_item_classifications()
+        for item in c.doc["items"]:
+            scope = "roster" if item.get("_roster_block_id") else "capped" if item.get("_group_block_id") else None
+            if scope:
+                infeasible = classes[item["id"]]["postcondition"]["invariant"] == "INFEASIBLE"
+                drawn[f"{scope} NEVER"] += classes[item["id"]]["precondition"]["status"] == "NEVER"
+                drawn[f"{scope} INFEASIBLE, completes"] += infeasible and not unsat
+    assert len(drawn) == 5 and min(drawn.values()) >= 5, drawn
 
 
 def test_the_roster_lane_walks_iterations_and_a_cap():
@@ -402,15 +473,24 @@ def test_the_roster_lane_walks_iterations_and_a_cap():
     once when two keys are, a cap leaves a member out, and none of them is
     ALWAYS. No condition is skipped or inexact, but for #2784: a None test of
     a Roster item's or a capped member's answer is inside the grammar and
-    skipped. Once none is, the allowance goes."""
+    skipped. Once none is, the allowance goes. A Roster driven by a mask the
+    model cannot lower (#2942) is reported by name, and only such a one."""
     known = re.compile(r"\b[pqcdf]\.outcome is (not )?None\b")
     drawn: set[str] = set()
     unexplained = {}
-    allowed = unticked = repeated = capped = 0
+    allowed = unticked = repeated = capped = driven = 0
+    masks: Counter[str] = Counter()
     for seed in range(100):
         c = roster_case(seed)
         drawn |= census(c.doc)
-        for entry in unverified_conditions(c):
+        left_out = unverified_conditions(c)
+        unlowered = "unlowered_mask" in c.drawn
+        assert ("r1 iterateOver: skipped_condition" in left_out) == unlowered, (seed, left_out)
+        if unlowered:
+            masks[c.doc["blocks"][1]["iterateOver"]] += 1
+        for entry in left_out:
+            if entry.startswith("r1 "):
+                continue
             item_id, _, rest = entry.partition(" ")
             kind = rest.split(":")[0]
             item = next(i for i in c.doc["items"] if i["id"] == item_id)
@@ -423,7 +503,8 @@ def test_the_roster_lane_walks_iterations_and_a_cap():
         classes = processor.get_item_classifications()
         scoped = [i["id"] for i in c.doc["items"] if i.get("_roster_block_id") or i.get("_group_block_id")]
         assert scoped and not [i for i in scoped if (classes[i].get("precondition") or {}).get("status") == "ALWAYS"]
-        if seed < 30:
+        if seed < 30 and not unlowered:
+            driven += 1
             # An ungated member a walk skips was left out by the cap alone.
             members = [i["id"] for i in c.doc["items"] if i.get("_group_block_id") and not i.get("precondition")]
             unticked += "p" in explore(Case(seed, c.doc, {**c.answers, "x": [0]}), 4000).skipped
@@ -434,7 +515,8 @@ def test_the_roster_lane_walks_iterations_and_a_cap():
     assert unexplained == {}
     assert allowed, "#2784 no longer reproduces for Roster items and capped members: drop the allowance"
     assert drawn >= {"roster", "capped_group", "control:Checkbox"}
-    assert unticked == 30 and repeated >= 20 and capped >= 8
+    assert len(masks) == 2 and min(masks.values()) >= 10, masks
+    assert unticked == driven and repeated >= 12 and capped >= 5, (driven, unticked, repeated, capped)
 
 
 #: The blank lane's seeds below 2,000 that show an open defect, by issue. The
@@ -519,6 +601,8 @@ _PRECISION_LANES = {
     "block_case": (block_case, 2000),
     "controls_case": (controls_case, 400),
     "roster_case": (roster_case, 4000),
+    "presence_case": (presence_case, 8000),
+    "scoped_answer_case": (scoped_answer_case, 20000),
     "blank_case": (blank_case, 600),
 }
 _PRECISION_FLOORS = json.loads((_LANE_DIGESTS.parent / "precision.json").read_text())
@@ -667,7 +751,7 @@ def test_the_compound_lane_draws_ends_and_members_inside_the_grammar():
 
 @pytest.mark.parametrize(
     "lane",
-    [case, outside_case, code_value_case, checkbox_case, compound_case, fold_case, block_case, controls_case, roster_case, blank_case],
+    [case, outside_case, code_value_case, checkbox_case, compound_case, fold_case, block_case, controls_case, roster_case, presence_case, scoped_answer_case, blank_case],
     ids=lambda lane: lane.__name__,
 )
 def test_a_lane_draws_the_questionnaires_its_digest_records(lane):

@@ -1242,6 +1242,15 @@ def check_controls(seed: int) -> list[str]:
         logging.disable(previous)
 
 
+#: Roster masks the model cannot lower (#2942): the expression over ``n``, the
+#: control of ``n`` and the answers tried. The first counts people; the
+#: comprehension's length depends on an answer, so no fold writes it out.
+_UNLOWERED_MASKS: list[tuple[str, dict[str, Any], list[Any]]] = [
+    ("2 ** n.outcome - 1", {"control": "Editbox", "min": 0, "max": 2}, [0, 2]),
+    ("sum([k for k in [1, 2, 4] if n.outcome == 1])", {"control": "Radio", "labels": {0: "no", 1: "yes"}}, [0, 1]),
+]
+
+
 def roster_case(seed: int) -> Case:
     """The repeated-block questionnaire of ``seed``: a Checkbox ``x`` and
     maybe a Radio ``a``; a Roster over the keys ticked in ``x`` with one or
@@ -1249,7 +1258,13 @@ def roster_case(seed: int) -> Case:
     answer; a Group that asks at most ``count`` of its two or three Radio
     members, each maybe gated; and a last Radio ``z``, maybe gated on what
     was ticked and on the Group's members, one of which the cap may have left
-    out. The oracle ticks nothing, one key and each of two pairs of keys."""
+    out. The oracle ticks nothing, one key and each of two pairs of keys.
+
+    On about a third of the seeds the Roster is driven by a number ``n``
+    instead, through a mask the model cannot lower (``_UNLOWERED_MASKS``,
+    #2942), which 0 makes empty: ``Case.drawn`` then holds ``unlowered_mask``.
+    The form comes from a generator of its own, so the rest of a seed's
+    questionnaire is the one it draws without it."""
     rng = random.Random(f"roster:{seed}")
     draw = _Draw(rng, dict.fromkeys(["x", "a", "p", "q", "c", "d", "f", "z"], "radio"))
     doc: dict[str, Any] = {
@@ -1310,9 +1325,156 @@ def roster_case(seed: int) -> Case:
         )
         extra["precondition"] = [{"predicate": gate}]
     add("z", "b4", "radio", **extra)
+    masks = random.Random(f"roster-mask:{seed}")
+    drawn: set[str] = set()
+    if masks.random() < 0.35:
+        mask, control, domain = masks.choice(_UNLOWERED_MASKS)
+        doc["blocks"][1]["iterateOver"] = mask
+        doc["items"].insert(
+            1, {"id": "n", "blockId": "b1", "kind": "Question", "title": "n", "input": copy.deepcopy(control)}
+        )
+        answers["n"], answers["x"] = list(domain), [0, 6]
+        drawn.add("unlowered_mask")
     # The loader stamps a Roster's and a capped Group's items with their
     # block's iteration and cap: only a loaded document walks as one.
+    return Case(seed, _loaded(doc), answers, drawn=drawn)
+
+
+#: The masks of the presence lane, with ``x`` a Checkbox and ``m`` the variable
+#: its codeBlock may set.
+_PRESENCE_MASKS = ["x.outcome", "x.outcome", "x.outcome & 1", "x.outcome + 1", "m", "m"]
+
+
+def presence_case(seed: int) -> Case:
+    """The presence questionnaire of ``seed``: when a Roster item or a member
+    of a capped Group is presented, and what its check then says about the
+    rest (#2792, #2856). A Checkbox ``x``, maybe left blank, maybe checked to
+    hold a key, whose codeBlock may set the mask ``m``; a Roster over ``x`` or
+    ``m`` with two Radios, maybe gated, maybe checked (often by a check no
+    answer passes), whose codeBlocks may count, copy an answer or change ``x``, so
+    a later iteration reads what an earlier one wrote; a Group that asks at
+    most ``count`` of its two Radios, each maybe gated and maybe checked the
+    same way; and a last Radio ``z``, maybe gated, whose codeBlock may write a
+    variable an earlier gate reads. A condition may lie outside the grammar.
+    Six items, so the accumulated dead code pass runs too (``DEEP_ITEMS``)."""
+    rng = random.Random(f"presence:{seed}")
+    draw = _Draw(rng, dict.fromkeys(["x", "p", "q", "c", "d", "z"], "radio"))
+    doc: dict[str, Any] = {
+        "title": f"presence fuzz {seed}",
+        "codeInit": "\n".join(f"{var} = {draw.pick(_NUMBERS)}" for var in [*_VARIABLES, "m"]),
+        "blocks": [
+            {"id": "b1", "kind": "Group", "title": "B"},
+            {
+                "id": "r1",
+                "kind": "Roster",
+                "title": "R",
+                "iterateOver": draw.pick(_PRESENCE_MASKS),
+                "labels": {1: "one", 2: "two"},
+            },
+            {"id": "g1", "kind": "Group", "title": "G", "count": rng.choice([1, 1, 2])},
+            {"id": "b4", "kind": "Group", "title": "E"},
+        ],
+        "items": [],
+    }
+
+    def add(item: str, block: str, *, gate: list[str], check: list[str], code: list[str], odds: float) -> None:
+        control = _CONTROLS["radio"][0] if item != "x" else {"control": "Checkbox", "labels": {1: "one", 2: "two"}}
+        entry: dict[str, Any] = {
+            "id": item, "blockId": block, "kind": "Question", "title": item, "input": copy.deepcopy(control),
+        }
+        if gate and rng.random() < 0.5:
+            entry["precondition"] = [{"predicate": draw.pick(gate)}]
+        if check and rng.random() < odds:
+            entry["postcondition"] = [{"predicate": draw.pick(check), "hint": "h"}]
+        if code and rng.random() < 0.5:
+            entry["codeBlock"] = draw.pick(code)
+        doc["items"].append(entry)
+
+    def judged(visible: list[str]) -> list[str]:
+        return [draw.condition(visible, text=False) for _ in range(3)]
+
+    # Code that writes a variable an earlier condition reads is a file-order
+    # conflict, which withholds every verdict, so most seeds keep to one writer.
+    several = rng.random() < 0.25
+    add("x", "b1", gate=[], check=["x.outcome > 0", "x.outcome != 0", "x.outcome == 1"], odds=0.5,
+        code=["m = x.outcome", "m = x.outcome + 1", "m = x.outcome * 2", "m = 3"])
+    for item, seen in (("p", ["x"]), ("q", ["x", "p"])):
+        add(item, "r1", gate=[*judged(seen), "v == 1", "v >= 2", "x.outcome == 3"], odds=0.5,
+            check=[f"{item}.outcome == 0", f"{item}.outcome == 1", "v == 0", "v <= 1", *judged([*seen, item])],
+            code=["v = v + 1", f"v = {item}.outcome", "w = v", "x.outcome = x.outcome + 1",
+                  f"w = w + {item}.outcome", "m = 0"] if item == "p" or several else [])
+    for item in ("c", "d"):
+        add(item, "g1", gate=[*judged(["x"]), "x.outcome == 0", "x.outcome == 1", "v == 1"], odds=0.4,
+            check=[f"{item}.outcome == 0", f"{item}.outcome == 0", *judged(["x", item])],
+            code=["v = v + 1", f"w = {item}.outcome"] if several else [])
+    add("z", "b4", gate=[*judged(["x"]), "x.outcome == 0", "c.outcome == 1", "d.outcome == 1"], odds=0.2,
+        check=["z.outcome == 0", *judged(["x", "z"])], code=["v = 1", "w = 2", "v = z.outcome"] if several else [])
+    answers: dict[str, list[Any]] = {item["id"]: list(_CONTROLS["radio"][1]) for item in doc["items"]}
+    answers["x"] = [0, 1, 3, None] if rng.random() < 0.4 else [0, 1, 3]
     return Case(seed, _loaded(doc), answers)
+
+
+#: The answers of the scoped-answer lane: the item's shape, one answer of it
+#: as a condition reads it, and what the oracle answers. A list answer holds an
+#: empty cell on some walk, and the whole answer may be left blank.
+_SCOPED_ANSWERS: dict[str, tuple[dict[str, Any], str, list[Any]]] = {
+    "radio": ({"kind": "Question"}, "{i}.outcome", [1, 2, None]),
+    "matrix": ({"kind": "MatrixQuestion", "rows": ["A"], "columns": ["B"]}, "{i}.outcome[0][0]", [[[1]], [[None]], None]),
+    "group": ({"kind": "QuestionGroup", "questions": ["A"]}, "{i}.outcome[0]", [[2], [None], None]),
+}
+
+
+def scoped_answer_case(seed: int) -> Case:
+    """The scoped-answer questionnaire of ``seed``: what a condition reads of an
+    answer given in a Roster or a capped Group when it is empty, or when code
+    stored into it (#3088). A Roster over one or two keys with ``p`` (a Radio, or a
+    one-cell matrix or QuestionGroup) and a Radio ``q``; a Group that asks one
+    or two of ``c`` and ``d``, of the same shapes; and a Radio ``z``. A gate or a
+    check reads an answer given before it, or its own item's, which a gate
+    finds empty. A codeBlock stores a number, inside the domain or outside it,
+    into its own item's answer or a later one's."""
+    rng = random.Random(f"scoped-answer:{seed}")
+    radio = {"control": "Radio", "labels": {1: "one", 2: "two"}}
+    shapes = {item: rng.choice(["radio", "radio", "matrix", "group"]) for item in "pcd"} | {"q": "radio", "z": "radio"}
+    doc: dict[str, Any] = {
+        "title": f"scoped answer fuzz {seed}",
+        "blocks": [
+            {"id": "r1", "kind": "Roster", "title": "R", "iterateOver": rng.choice(["1", "3"]), "labels": {1: "one", 2: "two"}},
+            {"id": "g1", "kind": "Group", "title": "G", "count": rng.choice([1, 1, 2])},
+            {"id": "b1", "kind": "Group", "title": "E"},
+        ],
+        "items": [],
+    }
+
+    def condition(item: str, *, own_check: bool = False) -> str:
+        read = _SCOPED_ANSWERS[shapes[item]][1].format(i=item)
+        if own_check:
+            # Forms an empty answer fails: an item's own check is judged on
+            # filled-in answers (#1839), in a Roster or out of one.
+            return rng.choice([f"{read} == 1", f"{read} == 2", f"{read} == 3", f"{read} > 1"])
+        return rng.choice(
+            [
+                f"{read} not in [1, 2]", f"{read} not in [1, 2]", f"{read} in [1, 2]", f"{read} == 1", f"{read} == 2",
+                f"{read} == 3", f"{read} != 1", f"not {read}", f"{read} > 1", f"{item}.outcome is None",
+            ]
+        )
+
+    # A member of a capped Group may read no sibling: the loader refuses it.
+    order = {"p": ("r1", ""), "q": ("r1", "p"), "c": ("g1", "pq"), "d": ("g1", "pq"), "z": ("b1", "pqcd")}
+    for item, (block, before) in order.items():
+        entry: dict[str, Any] = {
+            "id": item, "blockId": block, "title": item, "input": copy.deepcopy(radio), **_SCOPED_ANSWERS[shapes[item]][0],
+        }
+        if rng.random() < 0.6:
+            entry["precondition"] = [{"predicate": condition(rng.choice([*before, item]))}]
+        if rng.random() < 0.4:
+            checked = rng.choice([*before, item, item])
+            entry["postcondition"] = [{"predicate": condition(checked, own_check=checked == item), "hint": "h"}]
+        stored = rng.choice({"p": "ppqc", "q": "qqcd", "c": "cz", "d": "dz", "z": "z"}[item])
+        if shapes[stored] == "radio" and rng.random() < 0.35:
+            entry["codeBlock"] = f"{stored}.outcome = {rng.choice([1, 2, 3])}"
+        doc["items"].append(entry)
+    return Case(seed, _loaded(doc), {item: list(_SCOPED_ANSWERS[shapes[item]][2]) for item in order})
 
 
 def _loaded(doc: dict[str, Any]) -> dict[str, Any]:
@@ -1575,16 +1737,18 @@ def known_blank(c: Case, violation: str) -> int | None:
     return None
 
 
-def check_lane(lane: Any, seed: int, max_runs: int = 400) -> list[str]:
+def check_lane(
+    lane: Any, seed: int, max_runs: int = 400, processor: ValidationProcessor | None = None
+) -> list[str]:
     """The violations of ``lane(seed)`` (logging silenced while it runs), and
     a walk cut off at ``max_runs``: a lane's answers are meant to be walked
-    whole."""
+    whole. ``processor`` is the seed's validator where the caller has one."""
     previous = logging.root.manager.disable
     logging.disable(logging.CRITICAL)
     try:
         c = lane(seed)
         facts = explore(c, max_runs)
-        found = violations(c, facts)
+        found = violations(c, facts, processor)
         if facts.truncated:
             found.append(f"the walks were cut off at {max_runs} runs")
         if facts.looped:
@@ -1597,7 +1761,8 @@ def check_lane(lane: Any, seed: int, max_runs: int = 400) -> list[str]:
 def unverified_conditions(c: Case) -> list[str]:
     """The conditions of ``c`` the validator left out or read inexactly
     (``skipped_condition``, ``inexact_condition``), as ``item kind: type``
-    (``a precondition: skipped_condition``; the kind is the one the finding's
+    (``a precondition: skipped_condition``, or a Roster's ``r1 iterateOver:
+    skipped_condition``; the kind is the one the finding's
     message names, so a gate left out is told from a check left out): a lane
     drawn inside the grammar expects none, or its verdict checks pass on
     conditions nothing verified."""
@@ -1611,7 +1776,11 @@ def unverified_conditions(c: Case) -> list[str]:
     for issue in issues:
         if issue["type"] in ("skipped_condition", "inexact_condition"):
             kind = next(
-                (k for k in ("precondition", "postcondition", "codeBlock") if f"has a {k} that" in issue["message"]),
+                (
+                    k
+                    for k in ("precondition", "postcondition", "codeBlock", "iterateOver")
+                    if f"has a {k} that" in issue["message"] or f"has an {k} that" in issue["message"]
+                ),
                 "condition",
             )
             found.append(f"{issue.get('item_id')} {kind}: {issue['type']}")
@@ -1842,8 +2011,8 @@ def precision(lane: Any, seeds: Any, max_runs: int = 400, processor_of: Any = No
     What the walks cannot decide is left out of both numbers: a case in
     which some walk did not complete (cut off, crashed, looped, or stopped
     at an item that refuses every answer, after which what is asked is
-    unknown); a Roster or capped-Group member, which the classifier must
-    call CONDITIONAL whatever the walks drew; and an external item, which a
+    unknown); a Roster or capped-Group member, which the classifier never
+    calls ALWAYS even where every walk asks it; and an external item, which a
     prefill may answer. ``processor_of(doc)`` builds the validator (the
     mutation proof swaps it)."""
     tight = total = 0

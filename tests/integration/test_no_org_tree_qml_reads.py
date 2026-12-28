@@ -11,8 +11,6 @@ anyone (R13).
 Tests that, across the whole monorepo's non-test Python:
 
 - no module scans the organizations tree for ``*.qml`` (``rglob``/``glob``)
-- no module constructs a ``QMLLoader`` bound to an ``ORGANIZATIONS_DIR``-derived
-  directory
 - no module WRITES a ``.qml`` path — ``write_text``/``os.replace``/``shutil.move``
   onto a QML target, or the retired ``create_questionnaire_file`` family
 - the allowlist itself stays honest — every entry names a file that exists and
@@ -33,10 +31,9 @@ from pathlib import Path
 
 import pytest
 
-#: Signatures of a filesystem QML read. Both are on the org tree today only via
-#: the allowlisted files below.
+#: The signature of a filesystem QML read. No other module may root itself on the
+#: organizations volume at all: scripts/tests/test_org_volume_paths_go_through_the_store.py.
 _QML_GLOB = re.compile(r"r?glob\(\s*[\"']\*\.qml[\"']\s*\)")
-_ORG_DIR_LOADER = re.compile(r"ORGANIZATIONS_DIR")
 
 #: Signatures of a filesystem QML WRITE (U7). Three shapes, because that is how
 #: many ways the pre-document code had of landing bytes: a direct ``write_text``
@@ -137,17 +134,6 @@ class TestNoOrgTreeQMLReads:
             f"(RepositoryQMLSource / load_qml_content): {offenders}"
         )
 
-    def test_no_unallowlisted_organizations_dir_use(self, sources):
-        offenders = sorted(
-            rel for rel, text in sources if _ORG_DIR_LOADER.search(text) and rel not in ALLOWLIST
-        )
-
-        assert offenders == [], (
-            "These modules reach into ORGANIZATIONS_DIR. If this is a QML read, "
-            "resolve it from the document store instead; if it is a dataset / "
-            f"upload / brief path, add it to the allowlist with a reason: {offenders}"
-        )
-
     def test_no_unallowlisted_qml_writes(self, sources):
         """U7: the filesystem is not a QML write target any more."""
         offenders = sorted(
@@ -222,8 +208,7 @@ class TestNoOrgTreeQMLReads:
         unnecessary = sorted(
             rel
             for rel in ALLOWLIST
-            if rel in by_path
-            and not (_QML_GLOB.search(by_path[rel]) or _ORG_DIR_LOADER.search(by_path[rel]))
+            if rel in by_path and not _QML_GLOB.search(by_path[rel])
         )
 
         assert unnecessary == [], (
