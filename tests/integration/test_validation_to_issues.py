@@ -224,6 +224,7 @@ from askalot_qml.z3.static_builder import StaticBuilder
 from z3 import Int
 
 from tests.helpers.flow_walker import walk_and_answer
+from tests.helpers.refused_fixtures import REFUSED_AT_LOAD
 from tests.helpers.soundness_fuzz import unsound
 
 FIXTURES_DIR = Path(__file__).parent.parent / "fixtures"
@@ -300,8 +301,7 @@ class TestToIssuesScenarios:
             produced += [
                 i for i in _processor(fixture).to_issues() if i["type"] == "unreachable_item"
             ]
-        if not produced:
-            pytest.skip("no NEVER-reachable item in the available fixtures")
+        assert produced, "no NEVER-reachable item in the fixtures"
         for issue in produced:
             assert issue["severity"] == "error"
             assert "unreachable" in issue["message"]
@@ -315,8 +315,7 @@ class TestToIssuesScenarios:
                 for i in _processor(fixture).to_issues()
                 if i["type"] == "tautological_postcondition"
             ]
-        if not produced:
-            pytest.skip("no tautological postcondition in the available fixtures")
+        assert produced, "no tautological postcondition in the fixtures"
         for issue in produced:
             assert issue["severity"] == "warning"
 
@@ -3597,13 +3596,10 @@ class TestEveryInexactConditionIsVisible:
         assert self._inexact(predicate) == []
 
     @pytest.mark.parametrize(
-        "filename", sorted(str(p.relative_to(FIXTURES_DIR)) for p in FIXTURES_DIR.rglob("*.qml"))
+        "filename", sorted({str(p.relative_to(FIXTURES_DIR)) for p in FIXTURES_DIR.rglob("*.qml")} - REFUSED_AT_LOAD)
     )
     def test_every_inexact_condition_in_a_fixture_is_reported(self, filename):
-        try:
-            processor = _processor(filename)
-        except Exception:
-            pytest.skip(f"{filename} does not load (a load-failure fixture)")
+        processor = _processor(filename)
         # Only a finding that speaks to the condition's verification counts:
         # another warning on the same item (none_unsafe_reference) must not
         # stand in for the missing one.

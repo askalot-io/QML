@@ -58,6 +58,7 @@ from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.models.qml_state import SOURCE_SYNTHETIC, QMLState
 
 from tests.helpers.flow_walker import walk_and_answer
+from tests.helpers.refused_fixtures import FRACTIONAL
 
 FIXTURE_DIR = Path(__file__).resolve().parent.parent / "fixtures"
 
@@ -188,7 +189,7 @@ B390_VERDICTS: dict[str, tuple[str, str, str, set[str]]] = {
 B390_OPEN: dict[str, tuple[str, str, str, str]] = {}
 
 #: Fixtures the loader refuses since #1813 (QML arithmetic is whole numbers).
-B390_REFUSED = ("1767-true-division", "1771-fractional-outcome", "1811-per-name-fraction")
+B390_REFUSED = sorted(Path(name).stem for name in FRACTIONAL)
 
 #: Fixtures whose claim is about the walk, not a verdict: the answer to each
 #: item the walk may present (None leaves it blank) -> the items shown, in order.

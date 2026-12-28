@@ -52,6 +52,8 @@ from askalot_qml.schema import QML_SCHEMA_VERSION, SCHEMA_PATH
 from jsonschema import ValidationError
 from jsonschema.validators import validator_for
 
+from tests.helpers.refused_fixtures import NOT_YAML
+
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 
 #: The module's own fixture corpus — the closest thing to a real-document corpus
@@ -369,27 +371,10 @@ _FIXTURES_THAT_DO_NOT_VALIDATE = frozenset(
     }
 )
 
-#: Fixtures that are not YAML at all, on purpose. These are not gaps and will
-#: never be fixed: each one exists so a surface can be shown a document that
-#: never becomes a questionnaire — the QML Explorer's dev harness renders this
-#: corpus to prove the diagram reports the failure itself when there is no
-#: graph, no Z3 pass and no item to colour.
-#:
-#: They are excluded EARLIER than ``_FIXTURES_THAT_DO_NOT_VALIDATE``, and that
-#: is the whole reason they are a separate set rather than more names in it.
-#: That list holds documents that parse and then fail the schema, so every
-#: sweep below can still load them and ask what the schema says. These raise in
-#: ``yaml.safe_load``, before a schema is ever consulted — so a sweep that
-#: merely skipped its assertion for them would still explode building the
-#: document. Folding them together would also invert that list's obligation:
-#: it is a shrinking allowance whose rot guard fails when someone repairs an
-#: entry, which is a standing invitation to "fix" the file whose brokenness is
-#: the point.
-_FIXTURES_THAT_DO_NOT_PARSE = frozenset(
-    {
-        "defect_syntax_error.qml",
-    }
-)
+# ``NOT_YAML`` is a set apart from the one above, not more names in it: those
+# documents parse and then fail the schema, so the sweep can load them, and that
+# list shrinks when someone repairs an entry. A document that never parses is
+# meant to stay broken.
 
 
 @pytest.mark.unit
@@ -408,7 +393,7 @@ class TestFixtureCorpusValidatesAgainstSchema:
     today and why none of it is about `coding`.
     """
 
-    _PATHS = _fixture_paths()
+    _PARSED = [p for p in _fixture_paths() if p.name not in NOT_YAML]
 
     @staticmethod
     def _document(path: Path) -> dict:
@@ -428,31 +413,24 @@ class TestFixtureCorpusValidatesAgainstSchema:
 
         return list(jsonschema.Draft202012Validator(_load_schema()).iter_errors(self._document(path)))
 
-    @pytest.mark.parametrize("path", _PATHS, ids=lambda p: p.name)
-    def test_fixture_validates(self, path):
-        if path.name in _FIXTURES_THAT_DO_NOT_VALIDATE:
-            pytest.skip("known pre-existing gap — pinned by the next test")
-        if path.name in _FIXTURES_THAT_DO_NOT_PARSE:
-            pytest.skip("unparseable on purpose — pinned by its own guard below")
-        assert self._errors(path) == []
-
-    @pytest.mark.parametrize("path", _PATHS, ids=lambda p: p.name)
-    def test_the_known_bad_list_has_not_rotted(self, path):
+    @pytest.mark.parametrize("path", _PARSED, ids=lambda p: p.name)
+    def test_fixture_validates_unless_it_is_a_listed_gap(self, path):
         """The allowance must shrink when someone fixes a fixture.
 
         A stale entry would silently exempt a document that validates fine,
-        quietly shrinking the sweep above. Fixing a listed fixture is supposed
+        quietly shrinking the sweep. Fixing a listed fixture is supposed
         to fail here until its name is removed from the list.
         """
         if path.name not in _FIXTURES_THAT_DO_NOT_VALIDATE:
-            pytest.skip("not a listed fixture — covered by the sweep above")
+            assert self._errors(path) == []
+            return
         assert self._errors(path), (
             f"{path.name} now validates — remove it from "
             f"_FIXTURES_THAT_DO_NOT_VALIDATE so the sweep covers it"
         )
 
-    @pytest.mark.parametrize("path", _PATHS, ids=lambda p: p.name)
-    def test_an_unparseable_fixture_is_still_unparseable(self, path):
+    @pytest.mark.parametrize("name", sorted(NOT_YAML))
+    def test_an_unparseable_fixture_is_still_unparseable(self, name):
         """A fixture that exists to be refused must still be refused.
 
         The consumer is the QML Explorer's dev harness, which renders this
@@ -465,12 +443,10 @@ class TestFixtureCorpusValidatesAgainstSchema:
         because that is where the refusal actually happens — asserting an empty
         schema-error list would pass for a file that loads fine.
         """
-        if path.name not in _FIXTURES_THAT_DO_NOT_PARSE:
-            pytest.skip("not an unparseable fixture")
         with pytest.raises(yaml.YAMLError):
-            yaml.safe_load(path.read_text(encoding="utf-8"))
+            yaml.safe_load((FIXTURES_DIR / name).read_text(encoding="utf-8"))
 
-    @pytest.mark.parametrize("path", _PATHS, ids=lambda p: p.name)
+    @pytest.mark.parametrize("path", _PARSED, ids=lambda p: p.name)
     def test_no_fixture_fails_because_of_the_retired_coding_key(self, path):
         """The assertion this unit actually owns.
 
@@ -479,8 +455,6 @@ class TestFixtureCorpusValidatesAgainstSchema:
         branch damaged while the seven `coding` blocks were cut out of the
         schema.
         """
-        if path.name in _FIXTURES_THAT_DO_NOT_PARSE:
-            pytest.skip("unparseable on purpose — there is no document to sweep")
         offending = [e for e in self._errors(path) if "coding" in str(e.message).lower()]
         assert not offending, f"{path.name}: {[e.message for e in offending]}"
 

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Integration tests for Z3 thread safety under concurrent GC pressure.
 
-Reproduces the Z3 assertion violation at ast.cpp:388 that occurs in production
-when background threads (watchdog Observer, IPC threads) trigger Python's garbage
+Holds the isolation that prevents the Z3 assertion violation at ast.cpp:388, which
+occurs when background threads (watchdog Observer, IPC threads) trigger Python's garbage
 collector while the main thread is running Z3 analysis.
 
 The root cause: Z3's global context (main_ctx()) is not thread-safe. When Python's
@@ -47,30 +47,7 @@ def load_qml_fixture(filename: str) -> QMLState:
 
 
 # ---------------------------------------------------------------------------
-# Helpers: GC pressure using the GLOBAL context (reproduces the crash)
-# ---------------------------------------------------------------------------
-
-
-def _create_and_discard_z3_objects_global(count: int = 100):
-    """Create Z3 objects on the GLOBAL context and let them become garbage."""
-    for i in range(count):
-        x = Int(f"_gc_pressure_{i}")
-        y = Int(f"_gc_pressure_{i}_b")
-        _ = And(x > 0, y < 100, x + y == 50)
-        s = Solver()
-        s.add(x >= 0, y >= 0)
-
-
-def _gc_pressure_thread_global(stop_event: threading.Event, intensity: int = 50):
-    """Background thread creating GC pressure on the GLOBAL Z3 context."""
-    while not stop_event.is_set():
-        _create_and_discard_z3_objects_global(intensity)
-        gc.collect()
-        time.sleep(0.001)
-
-
-# ---------------------------------------------------------------------------
-# Helpers: GC pressure using a DEDICATED context (the fix)
+# Helpers: GC pressure using a DEDICATED context
 # ---------------------------------------------------------------------------
 
 
@@ -94,77 +71,7 @@ def _gc_pressure_thread_isolated(stop_event: threading.Event, intensity: int = 5
 
 
 # ===========================================================================
-# SECTION A: Known-broken tests (global context, expected to crash/fail)
-# ===========================================================================
-
-
-@pytest.mark.integration
-@pytest.mark.z3
-class TestZ3GlobalContextRace(unittest.TestCase):
-    """Demonstrate that the GLOBAL Z3 context is NOT thread-safe.
-
-    These tests are expected to fail (segfault or assertion violation)
-    when Z3 objects on the global context are accessed from multiple threads.
-    """
-
-    @pytest.mark.skip(
-        reason="Z3 global context is not thread-safe — segfault kills the process (not catchable)"
-    )
-    def test_concurrent_solvers_global_context_crashes(self):
-        """Z3 solver ops on global context + background GC thread → crash.
-
-        This reproduces the production ast.cpp:388 assertion violation.
-        """
-        stop_event = threading.Event()
-        gc_thread = threading.Thread(
-            target=_gc_pressure_thread_global,
-            args=(stop_event, 100),
-            daemon=True,
-        )
-        gc_thread.start()
-
-        errors = []
-        try:
-            for iteration in range(50):
-                try:
-                    items = [Int(f"item_{j}_{iteration}") for j in range(10)]
-                    domain = And(*[And(v >= 1, v <= 5) for v in items])
-
-                    P = items[0] == 1
-                    s1 = Solver()
-                    s1.add(domain, P)
-                    result1 = s1.check()
-                    self.assertEqual(result1, sat)
-
-                    s2 = Solver()
-                    s2.add(domain, Not(P))
-                    s2.check()
-
-                    Q = items[1] <= items[0]
-                    s3 = Solver()
-                    s3.add(domain, P, Not(Q))
-                    s3.check()
-
-                    F = And(domain, Implies(P, Q))
-                    s4 = Solver()
-                    s4.add(F)
-                    s4.check()
-                except Exception as e:
-                    errors.append((iteration, str(e)))
-        finally:
-            stop_event.set()
-            gc_thread.join(timeout=5)
-
-        if errors:
-            self.fail(
-                f"Z3 crashed under GC pressure in {len(errors)}/{50} iterations "
-                f"(expected — global context is not thread-safe).\n"
-                + "\n".join(f"  iteration {i}: {e}" for i, e in errors[:3])
-            )
-
-
-# ===========================================================================
-# SECTION B: Fixed tests — explicit z3.Context() per analysis
+# Explicit z3.Context() per analysis
 # ===========================================================================
 
 
@@ -181,8 +88,7 @@ class TestZ3ExplicitContextIsolation(unittest.TestCase):
     def test_solvers_with_explicit_context_under_gc_pressure(self):
         """Z3 solver ops on a dedicated context + background GC thread → safe.
 
-        Same workload as test_concurrent_solvers_global_context_crashes,
-        but using explicit z3.Context() per iteration.
+        On the global context the same workload ends the process, so no test shows that.
         """
         stop_event = threading.Event()
         gc_thread = threading.Thread(
@@ -320,7 +226,7 @@ class TestZ3ExplicitContextIsolation(unittest.TestCase):
 
 
 # ===========================================================================
-# SECTION C: Baseline (single-threaded, no GC pressure)
+# Baseline (single-threaded, no GC pressure)
 # ===========================================================================
 
 
