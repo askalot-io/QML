@@ -28,6 +28,40 @@ from askalot_qml.core.scales import ScaleError, name_codes, parse_scale
 from askalot_qml.schema import schema_refusal
 
 
+class _Reader(yaml.SafeLoader):
+    """``yaml.SafeLoader`` that names the place of a value its tag cannot hold.
+
+    PyYAML converts a tagged value with the bare ``int()``, ``datetime()`` and the
+    like, whose errors quote the value and carry no line: ``!!int private``, or
+    a date in a thirteenth month.
+    """
+
+    def construct_object(self, node: yaml.Node, deep: bool = False) -> Any:
+        try:
+            return super().construct_object(node, deep=deep)
+        except (ArithmeticError, AttributeError, LookupError, TypeError, ValueError):
+            kind = node.tag.rpartition(":")[2]
+            raise yaml.constructor.ConstructorError(
+                None, None, f"this value cannot be read as {kind}", node.start_mark
+            ) from None
+
+
+def read_yaml(text: str) -> Any:
+    """``yaml.safe_load`` whose every fault is a ``MarkedYAMLError`` (``load_refusal`` words it).
+
+    A control character the YAML reader refuses is reported with an offset alone,
+    which is a line and a column only here, beside the text.
+    """
+    try:
+        return yaml.load(text, Loader=_Reader)
+    except yaml.reader.ReaderError as fault:
+        before = text[: fault.position]
+        column = fault.position - (before.rfind("\n") + 1)
+        mark = yaml.Mark("<unicode string>", fault.position, before.count("\n"), column, None, None)
+        problem = f"unacceptable character #x{fault.character:04x}: {fault.reason}"
+        raise yaml.scanner.ScannerError(None, None, problem, mark) from None
+
+
 def _is_power_of_two(value: Any) -> bool:
     """
     True iff value is a positive integer that is a power of 2 (1, 2, 4, 8, …).
@@ -331,7 +365,7 @@ class QMLLoader:
         self.logger.info(f"Loaded QML file: {file_path}")
 
         # Parse YAML, then run the shared post-parse pipeline.
-        self.parsed_yaml = yaml.safe_load(self.qml_content)
+        self.parsed_yaml = read_yaml(self.qml_content)
         return self._process_parsed(missing_section_label="QML file")
 
     def load_from_string(self, qml_content: str) -> dict[str, Any]:
@@ -348,7 +382,7 @@ class QMLLoader:
             ValidationError: If QML doesn't match schema
         """
         self.qml_content = qml_content
-        self.parsed_yaml = yaml.safe_load(qml_content)
+        self.parsed_yaml = read_yaml(qml_content)
         return self._process_parsed(missing_section_label="QML content")
 
     def _process_parsed(self, missing_section_label: str) -> dict[str, Any]:

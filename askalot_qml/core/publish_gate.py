@@ -33,6 +33,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
+from askalot_qml.core.load_refusal import load_refusal
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.messages import N_
@@ -172,12 +173,13 @@ def _analyze(
         # infrequent action where soundness matters more than latency; the
         # interactive validate_qml_file tool keeps the default fast path.
         issues = processor.to_issues(deep=True)
-    except Exception as e:
-        # Fail closed: an analysis crash means soundness is unproven.
-        log.error(f"Publish-gate Z3 analysis failed for {source_label}: {e}")
+    except Exception:
+        # Fail closed: an analysis crash means soundness is unproven. Its text
+        # is for the log: the issue is stored, and shown to whoever publishes.
+        log.exception("Publish-gate Z3 analysis failed for %s", source_label)
         return _load_failure(
             "validation_error",
-            f"Static validation of '{source_label}' failed: {e}",
+            f"Static validation of '{source_label}' could not be completed.",
             "Check the file structure; run validate_qml_file for details.",
         )
 
@@ -251,9 +253,13 @@ def evaluate_publish_gate_content(
     except Exception as e:
         # YAML syntax, JSON-schema, and qmlVersion failures all land here — a
         # structurally broken document is saveable but never publishable.
+        problem = load_refusal(e)
+        if problem is None:
+            log.exception("%s failed to load", source_label)
+            problem = "an unexpected fault, not one of the document's"
         return _load_failure(
             "load_error",
-            f"{source_label} failed to load: {e}",
+            f"{source_label} failed to load: {problem}",
             "Fix the YAML/schema errors, then run validate_qml_file until clean.",
         )
 

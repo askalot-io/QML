@@ -304,6 +304,14 @@ class TestAParseFailureNamesWhereItBroke:
         assert resp.get_json()["parse_error"]["problem"] == "found undefined alias '…'"
         assert "SECRET-MARKER" not in resp.get_data(as_text=True)
 
+    def test_a_value_its_tag_cannot_hold_is_located_not_quoted(self):
+        """PyYAML converts it with a bare ``int()``, whose error is a ``ValueError`` quoting the value."""
+        resp = _post("qmlVersion: '2.0'\nquestionnaire: !!int SECRET-MARKER\n", name="tagged.qml")
+
+        assert resp.status_code == 400, resp.get_data(as_text=True)
+        assert resp.get_json()["parse_error"] == {"problem": "this value cannot be read as int", "line": 2, "column": 16}
+        assert "SECRET-MARKER" not in resp.get_data(as_text=True)
+
     def test_a_stray_tab_is_named(self):
         """A one-character fragment is the diagnosis, not author text, so it stays."""
         resp = _post("qmlVersion: '2.0'\nquestionnaire:\n\ttitle: T\n", name="tab.qml")

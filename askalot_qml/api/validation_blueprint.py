@@ -35,9 +35,7 @@ editor's diagram and that page are fed by one pipeline and one load-fault
 ladder.
 """
 
-import ast
 import logging
-import re
 import threading
 import time
 from collections.abc import Callable
@@ -48,6 +46,7 @@ from jsonschema import ValidationError
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from askalot_qml.core import QMLLoader
+from askalot_qml.core.load_refusal import load_refusal, yaml_problem
 from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.models.qml_state import QMLState
 
@@ -66,38 +65,17 @@ def _within(deadline: float | None) -> None:
         raise ValidationOverTime
 
 
-#: A quoted fragment of a PyYAML problem that is not a ``<token class>``: text
-#: the parser copied out of the file (an alias name, a tag, a stray character).
-_QUOTED_FILE_TEXT = re.compile(r"'(?!<)[^']*'|\"[^\"]*\"")
-
-
-def _blank_file_text(match: re.Match[str]) -> str:
-    """Blank one quoted fragment unless it is a single character.
-
-    A lone character (``'\\t'``, ``'@'``) carries none of the file's content
-    and is the whole diagnosis — "found character '\\t' that cannot start any
-    token" is how an author learns the line is indented with a tab. Anything
-    longer (an alias or tag name) is author text and is replaced.
-    """
-    fragment = match.group(0)
-    try:
-        value = ast.literal_eval(fragment)
-    except ValueError, SyntaxError:
-        return "'…'"
-    return fragment if isinstance(value, str) and len(value) == 1 else "'…'"
-
-
 logger = logging.getLogger(__name__)
 
 
-def _fault(qml_name: str, e: Exception, loader, origin: str) -> tuple[dict, int]:
+def _fault(qml_name: str, e: Exception, origin: str) -> tuple[dict, int]:
     """The one answer to a load fault (#1136). ``origin`` is the copy that
     was being validated when it faulted."""
-    if isinstance(e, (yaml.MarkedYAMLError, yaml.reader.ReaderError)):
-        return _parse_error(qml_name, e, loader.qml_content if loader else None, origin)
+    if isinstance(e, yaml.MarkedYAMLError):
+        return _parse_error(qml_name, e, origin)
     if isinstance(e, ValidationError):
         return _schema_invalid(qml_name, e, origin)
-    if isinstance(e, ValueError):
+    if isinstance(e, ValueError) and load_refusal(e) is not None:
         return _author_facing(e)
     return _load_fault(e)
 
@@ -134,36 +112,17 @@ def _load_fault(e: Exception) -> tuple[dict, int]:
 
 def _parse_error(
     qml_name: str,
-    e: yaml.MarkedYAMLError | yaml.reader.ReaderError,
-    content: str | None,
+    e: yaml.MarkedYAMLError,
     origin: str,
 ) -> tuple[dict, int]:
     """The refusal for content that is not YAML, naming where it broke (#759).
 
-    Carries the parser's own ``problem`` and the 1-based line and column of
-    its mark, and nothing else. ``context`` and the snippet PyYAML prints
-    under ``str(e)`` quote the content, which is why the catch-all returns
-    no text at all. The problem text mostly names a token
-    class ("expected <block end>, but found '<scalar>'"), but some problems
-    quote what they found (``found undefined alias 'x'``, a stray
-    character), so every quoted fragment except a ``<token class>`` or a
-    single character is blanked before it leaves. A ``ReaderError`` (a
-    control character the YAML reader refuses) carries no mark, only an
-    offset into ``content``, which is turned into the same line and column.
-    It is a 400 because the author can fix it, and the QML Explorer shows
-    it in place of a bare status.
+    Carries what ``load_refusal.yaml_problem`` answers and nothing else: the
+    text PyYAML prints under ``str(e)`` quotes the content, which is why the
+    catch-all returns no text at all. It is a 400 because the author can fix it,
+    and the QML Explorer shows it in place of a bare status.
     """
-    if isinstance(e, yaml.reader.ReaderError):
-        problem = f"unacceptable character #x{e.character:04x}: {e.reason}"
-        line = column = None
-        if content is not None:
-            line = content.count("\n", 0, e.position) + 1
-            column = e.position - (content.rfind("\n", 0, e.position) + 1) + 1
-    else:
-        mark = e.problem_mark
-        problem = _QUOTED_FILE_TEXT.sub(_blank_file_text, e.problem or "could not parse")
-        line = mark.line + 1 if mark else None
-        column = mark.column + 1 if mark else None
+    problem, line, column = yaml_problem(e)
     logger.warning("QML is not parseable YAML (%s): %s", qml_name, problem)
     return {
         "qml_name": qml_name,
@@ -308,7 +267,7 @@ def guard_tree_answer(content: str, name: str, *, content_origin: str) -> tuple[
             "guard_tree": processor.get_guard_tree(),
         }, 200
     except Exception as e:
-        return _fault(name, e, loader, content_origin)
+        return _fault(name, e, content_origin)
 
 
 def validation_answer(
@@ -349,7 +308,7 @@ def validation_answer(
     except ValidationOverTime:
         raise
     except Exception as e:
-        return _fault(name, e, loader, content_origin)
+        return _fault(name, e, content_origin)
 
 
 def validation_and_guard_tree_answer(
@@ -378,7 +337,7 @@ def validation_and_guard_tree_answer(
             name, questionnaire_data, content_origin, language, processor=processor
         )
     except Exception as e:
-        body, status = _fault(name, e, loader, content_origin)
+        body, status = _fault(name, e, content_origin)
         return body, status, None
     return body, 200, processor.get_guard_tree()
 
