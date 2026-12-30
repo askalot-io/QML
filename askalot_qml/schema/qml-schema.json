@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Questionnaire Markup Language",
-  "version": "2.11.0",
+  "version": "2.12.0",
   "type": "object",
   "required": [
     "qmlVersion",
@@ -467,6 +467,14 @@
               "default": {
                 "type": "integer",
                 "description": "Suggested option for the radio control: marked, not selected. Must be one of the keys defined in the labels object. A hint shown to the respondent, never an answer: nothing is recorded for the item until they interact with the control."
+              },
+              "layout": {
+                "type": "string",
+                "enum": [
+                  "horizontal",
+                  "vertical"
+                ],
+                "description": "How the options are arranged (2.12.0+): `horizontal` in one row, `vertical` one per line. Left out, an item that declares a `scale` and has at most 7 labels is shown in a row and any other is stacked. A row that would not be readable at the screen's width is stacked. Presentation only: the walk, Z3, extraction and analysis ignore it. Not accepted on a MatrixQuestion, which is already a grid."
               }
             },
             "required": [

@@ -6,7 +6,7 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
 - `version` is valid three-part semver
 - `QML_SCHEMA_VERSION` is read from (never hardcoded apart from) the schema
   file — the single-source-of-truth / no-drift guarantee
-- the current contract version is 2.11.0 (the 2.0.0 breaking collapse of block
+- the current contract version is 2.12.0 (the 2.0.0 breaking collapse of block
   kinds to Group + Roster, the 2.1.0 backward-compatible addition of the optional
   Roster `subjectFrom` key, the 2.1.1 PATCH tightening that closes the
   Item and Condition objects with `unevaluatedProperties: false`, the 2.2.0
@@ -21,12 +21,15 @@ Tests the decoupled Major.Minor.Patch schema-version signal:
   condition that can change an answer, the 2.9.2 PATCH asking order
   computed from the text alone, the 2.9.3 PATCH file-order asking with
   its blocking file-order conflict, the 2.10.0 backward-compatible
-  `{{expression}}` in displayed text, and the 2.11.0 backward-compatible
-  `subjectFrom` of an earlier Roster)
+  `{{expression}}` in displayed text, the 2.11.0 backward-compatible
+  `subjectFrom` of an earlier Roster, and the 2.12.0 backward-compatible
+  optional `layout` on a Radio)
 - the schema version is independent of the askalot_qml package version
 - `$defs.Input` is closed (2.6.0): a misspelt or retired key is refused, while
   the keys stored documents carry (Textarea `minLength`, Switch `left` /
   `right`) load
+- a Radio's `layout` is `horizontal` or `vertical` and reaches the loaded item
+  as written; another value, another control and a MatrixQuestion refuse it
 - every committed QML fixture still validates against the schema
 - the EBNF grammar rendering carries no `Coding` production
 - the EBNF `Questionnaire` production declares no `precondition`/`postcondition`
@@ -96,7 +99,7 @@ class TestSchemaVersionContract:
         # sourced from the schema and cannot drift from a hardcoded copy.
         assert QML_SCHEMA_VERSION == self._schema()["version"]
 
-    def test_current_contract_version_is_2_10_0(self):
+    def test_current_contract_version_is_2_12_0(self):
         # 2.0.0 was the first breaking (MAJOR) change: block kinds collapse to
         # Group + Roster (Sequence/Sample removed, is_random dropped, kind made
         # optional). 2.1.0 is a backward-compatible (MINOR) addition: the
@@ -231,7 +234,10 @@ class TestSchemaVersionContract:
         # `subjectFrom` may name an item of an earlier Roster that has all its
         # label keys. The syntax was accepted before; it showed the static
         # label and drew a warning, so a stored document gains the names.
-        assert QML_SCHEMA_VERSION == "2.11.0"
+        # 2.12.0 is a backward-compatible (MINOR) addition (#2499): the optional
+        # `layout` (horizontal or vertical) on a Radio input. Presentation only:
+        # the walk, Z3 and extraction ignore it.
+        assert QML_SCHEMA_VERSION == "2.12.0"
 
     def test_schema_version_decoupled_from_package_version(self):
         # Decoupled by policy: a code-only release moves the package version
@@ -337,6 +343,58 @@ questionnaire:
     )
     def test_the_declared_keys_stored_documents_carry_load(self, input_lines):
         self._load(input_lines)
+
+
+@pytest.mark.unit
+class TestRadioLayout:
+    """A Radio may say how its options are arranged (2.12.0, #2499)."""
+
+    @staticmethod
+    def _load(input_spec: dict, **item):
+        document = {
+            "qmlVersion": "2.12.0",
+            "questionnaire": {
+                "title": "Layout",
+                "blocks": [
+                    {
+                        "id": "b",
+                        "items": [
+                            {"id": "q", "kind": "Question", "title": "Q", "input": input_spec, **item}
+                        ],
+                    }
+                ],
+            },
+        }
+        return QMLLoader().load_from_string(yaml.safe_dump(document))
+
+    @pytest.mark.parametrize("layout", ["horizontal", "vertical"])
+    @pytest.mark.parametrize(
+        "item", [{}, {"kind": "QuestionGroup", "questions": ["a", "b"]}], ids=["question", "group"]
+    )
+    def test_a_layout_loads_as_written(self, layout, item):
+        loaded = self._load({"control": "Radio", "labels": {1: "A", 2: "B"}, "layout": layout}, **item)
+        assert loaded["items"][0]["input"]["layout"] == layout
+
+    @pytest.mark.parametrize(
+        "input_spec",
+        [
+            {"control": "Radio", "labels": {1: "A"}, "layout": "diagonal"},
+            {"control": "Checkbox", "labels": {1: "A"}, "layout": "horizontal"},
+            {"control": "Dropdown", "labels": {1: "A"}, "layout": "horizontal"},
+        ],
+        ids=["unknown-value", "checkbox", "dropdown"],
+    )
+    def test_another_value_or_control_is_refused(self, input_spec):
+        with pytest.raises(ValidationError):
+            self._load(input_spec)
+
+    def test_a_matrix_refuses_it_by_name(self):
+        """The matrix is a grid: a layout there would load and do nothing."""
+        radio = {"control": "Radio", "labels": {1: "A", 2: "B"}}
+        matrix = {"kind": "MatrixQuestion", "rows": ["r"], "columns": ["c"]}
+        self._load(radio, **matrix)
+        with pytest.raises(ValueError, match="Item 'q': `layout` arranges .* already a grid"):
+            self._load({**radio, "layout": "vertical"}, **matrix)
 
 
 #: Fixtures that do NOT validate against the bundled schema, and have not for as

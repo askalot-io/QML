@@ -1,6 +1,6 @@
 /* QML (Questionnaire Markup Language) — W3C-EBNF for railroad-diagram tools
    (e.g. https://www.bottlecaps.de/rr/ui). Derived from qml-schema.json,
-   schema version 2.11.0. Start symbol: QMLDocument.
+   schema version 2.12.0. Start symbol: QMLDocument.
    How to read this, the visualize/validate tools, the schema-vs-grammar
    gaps, and the value constraints are documented in README.md (this folder). */
 
@@ -67,9 +67,12 @@ SwitchInput   ::= "control" "Switch"
                   ( "right" DisplayText )?
                   ( "default" SwitchDefault )?
 
+/* layout (2.12.0): presentation only; not on a MatrixQuestion (enforced by
+   the loader). */
 RadioInput    ::= "control" "Radio"
                   "labels" Labels
                   ( "default" Integer )?
+                  ( "layout" ( "horizontal" | "vertical" ) )?
 
 CheckboxInput ::= "control" "Checkbox"
                   "labels" Labels

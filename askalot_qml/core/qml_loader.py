@@ -416,7 +416,8 @@ class QMLLoader:
         6. Roster/Checkbox power-of-2 label keys + Group ``count`` positivity +
            iterateOver self-cycle, then every declared rating scale checked
            against its item's labels and lowered into ``input.options``, then
-           every control ``default`` inside its answer domain (#1823)
+           every control ``default`` inside its answer domain (#1823) and no
+           Radio ``layout`` on a MatrixQuestion
         7. capped-Group inner-item independence (direct sibling references)
         8. flatten the nested structure
 
@@ -459,6 +460,7 @@ class QMLLoader:
         self._validate_roster_and_checkbox_constraints(self.parsed_yaml["questionnaire"])
         self._lower_declared_scales(self.parsed_yaml["questionnaire"])
         self._validate_defaults_in_domain(self.parsed_yaml["questionnaire"])
+        self._validate_radio_layout(self.parsed_yaml["questionnaire"])
         self._validate_group_independence(self.parsed_yaml["questionnaire"])
 
         # 8. Flatten the structure before returning.
@@ -723,6 +725,28 @@ class QMLLoader:
                     for code, out_of_scale in scale.display_order(labels)
                 ]
                 item["scale"] = scale.as_dict()
+
+    def _validate_radio_layout(self, questionnaire: dict[str, Any]) -> None:
+        """Refuse a Radio ``layout`` on a MatrixQuestion.
+
+        The matrix is already a grid, so no renderer honours the key there, and
+        a key that loads and does nothing would mislead its author.
+
+        Raises:
+            ValueError: naming the item.
+        """
+        for block in questionnaire.get("blocks", []):
+            for item in block.get("items", []):
+                input_spec = item.get("input")
+                if (
+                    item.get("kind") == "MatrixQuestion"
+                    and isinstance(input_spec, dict)
+                    and "layout" in input_spec
+                ):
+                    raise ValueError(
+                        f"Item {item.get('id')!r}: `layout` arranges the options of a Question or "
+                        f"QuestionGroup. A MatrixQuestion is already a grid; remove the key."
+                    )
 
     def _validate_defaults_in_domain(self, questionnaire: dict[str, Any]) -> None:
         """Refuse a control ``default`` no answer to the item could match (#1823).
