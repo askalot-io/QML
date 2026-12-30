@@ -64,7 +64,13 @@ severity (error/warning), machine type, human message, and suggestion:
   is false stays an error, one code answers on some walks only is CONDITIONAL
   with no finding, and the diagram draws it as a warning), a ``None`` store
   answers nothing, nor does one of the value codeInit set or one a later
-  store in the block undoes (#2259); an item skipped at its place is
+  store in the block undoes (#2259), and text stored for certain answers its
+  item as a number does, while a text store that may not stand claims nothing
+  (#2764); a variable a codeBlock stores under a None test, a copy the test
+  guards included, is verified (#2786), and so is a None test of a Range's
+  whole answer (#2784); answers arrive in the walk's order, and a gated
+  Roster item the last iteration skips is missing after the pass whatever its
+  own check refuses; an item skipped at its place is
   reachable once a later codeBlock makes its gate true, through a variable or
   a written answer, bounded by what later writers write, and a verdict only
   that later state withholds is reported (#2260).
@@ -474,6 +480,32 @@ class TestNoneUnsafeReferenceLint:
         assert "q_guarded" not in flagged
         assert "q_always" not in flagged
 
+    @pytest.mark.parametrize("scope", ["", "kind: Roster, iterateOver: start.outcome, labels: {1: one, 2: two, 8: eight}, "])
+    def test_a_guard_in_a_condition_of_its_own_is_silent(self, scope):
+        """A gate that finds ``q`` answered is reached only where ``q`` was asked,
+        so an ordering beside it is safe; an unguarded one is flagged."""
+        for guard, flagged in (("q.outcome is not None", []), ("start.outcome == 2", ["reader"])):
+            qml = (
+                "questionnaire:\n  title: t\n  blocks:\n    - id: main\n      items:\n"
+                + _item("start")
+                + f"    - {{id: s, {scope}title: s, items: [{{id: q, kind: Question, title: q, "
+                "precondition: [{predicate: start.outcome == 9}], input: {control: Editbox, min: 0, max: 3}}]}\n"
+                + "    - id: later\n      items:\n"
+                + _item("reader", _gate(guard) + '          postcondition:\n            - predicate: "q.outcome > 1"\n              hint: h\n')
+            )
+            issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+            assert [i["item_id"] for i in issues if i["type"] == "none_unsafe_reference"] == flagged, guard
+
+    def test_a_guard_after_the_read_guards_nothing(self):
+        """The gate's conditions run in order: the ordering raises before a later
+        None test is reached, and an earlier one keeps it from running."""
+        read, guard = "q.outcome > 0", "q.outcome is not None"
+        for order, flagged in (((read, guard), ["reader"]), ((guard, read), [])):
+            gate = "          precondition:\n" + "".join(f'            - predicate: "{p}"\n' for p in order)
+            qml = _main_block(_item("start"), _item("q", _gate("1 == 2")), _item("reader", gate))
+            issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+            assert [i["item_id"] for i in issues if i["type"] == "none_unsafe_reference"] == flagged, order
+
     def test_the_suggested_guard_does_not_re_trip_the_lint(self):
         """A remedy that reproduces the finding is not a remedy.
 
@@ -733,6 +765,180 @@ class TestUninitializedVariableRead:
         assert "skipped (recorded degraded)" in pre["message"]
         assert "accepted unchecked (recorded critical" in post["message"]
         assert "its own codeBlock" in post["message"]
+
+    @pytest.mark.parametrize(
+        ("blocks", "answer"),
+        [
+            ("    - id: s\n      items:\n" + _item("w", _gate("start.outcome == 9") + _code("x = 1")), "w"),
+            (
+                "    - id: s\n      items:\n"
+                + _item("w", _gate("start.outcome == 9") + _code("x = 1")).replace(
+                    "control: Radio\n            labels:\n              2: Low\n              9: High", "control: Range\n            min: 0\n            max: 3"
+                ),
+                "w",
+            ),
+            ("    - id: s\n      count: 1\n      items:\n" + _item("first") + _item("w", _code("x = 1")), "w"),
+            (
+                "    - id: s\n      kind: Roster\n      iterateOver: \"start.outcome\"\n      labels: {1: one, 2: two, 8: eight}\n"
+                "      items:\n" + _item("w", _gate("start.outcome == 9") + _code("x = 1")),
+                "w",
+            ),
+        ],
+        ids=["gated", "range", "capped_member", "roster_item"],
+    )
+    def test_a_read_behind_a_none_test_of_its_assigner_is_silent(self, blocks, answer):
+        """An answered item was asked, so its codeBlock ran: a reader gated on
+        its answer being there finds the variable set. One gated on its
+        answer missing does not."""
+        for test, flagged in (("is not None", []), ("is None", ["reader"])):
+            issues = _uninitialized_read_issues(
+                _item("start"),
+                blocks=blocks + "    - id: later\n      items:\n" + _item("reader", _gate(f"{answer}.outcome {test}") + _code("y = x + 1")),
+            )
+            assert [i["item_id"] for i in issues] == flagged, test
+
+    @pytest.mark.parametrize(
+        ("code", "flagged"),
+        [
+            ("x = 1", []),
+            ("k = 2\nx = w.outcome + 1", []),
+            ("x = start.outcome", []),
+            ("if w.outcome is None:\n    x = 1", ["reader"]),
+            ("if w.outcome == 2:\n    x = 1", ["reader"]),
+            ("x = start.outcome + 1", ["reader"]),
+        ],
+        ids=["constant", "own_answer", "copy", "none_tested_branch", "branch", "may_raise"],
+    )
+    def test_an_answered_assigner_binds_only_what_its_code_certainly_binds(self, code, flagged):
+        """A gate that finds ``w`` answered says its codeBlock ran, not that a
+        branch was taken or that no statement raised (``start`` may be blank)."""
+        issues = _uninitialized_read_issues(
+            _item("start"),
+            _item("w", _gate("start.outcome == 9") + _code(code)),
+            _item("reader", _gate("w.outcome is not None") + _code("y = x")),
+        )
+        assert [i["item_id"] for i in issues] == flagged
+
+    def test_a_guard_on_the_assigner_counts_only_before_the_read(self):
+        read, guard = "x == 1", "w.outcome is not None"
+        for order, flagged in (((f"{guard} and {read}",), []), ((guard, read), []), ((read, guard), ["reader"])):
+            gate = "          precondition:\n" + "".join(f'            - predicate: "{p}"\n' for p in order)
+            issues = _uninitialized_read_issues(
+                _item("start"), _item("w", _gate("start.outcome == 9") + _code("x = 1")), _item("reader", gate)
+            )
+            assert [i["item_id"] for i in issues] == flagged, order
+
+    @pytest.mark.parametrize(
+        "scope", ["", "      count: 1\n", "      kind: Roster\n      iterateOver: \"start.outcome\"\n      labels: {1: one, 2: two, 8: eight}\n"]
+    )
+    def test_an_assigner_asked_where_another_is_unanswered_covers_it(self, scope):
+        """``other`` sets the variable wherever ``w`` was left unasked, so one of
+        the two always ran; asked on some other answer, it does not."""
+        for gate, flagged in (("w.outcome is None", []), ("start.outcome == 2", ["reader"])):
+            issues = _uninitialized_read_issues(
+                _item("start"),
+                blocks=f"    - id: s\n{scope}      items:\n" + _item("w", _gate("start.outcome == 9") + _code("x = 1")) + _item("w2")
+                + "    - id: later\n      items:\n" + _item("other", _gate(gate) + _code("x = 5")) + _item("reader", _gate("x == 1")),
+            )
+            assert [i["item_id"] for i in issues] == flagged, gate
+
+    @pytest.mark.parametrize(
+        ("more", "code"),
+        [
+            ("", "x = u.outcome + 1"),
+            ("", "x = other.outcome + 1"),
+            ("", "if u.outcome is None:\n    x = 5"),
+            ("            - predicate: \"str(u.outcome) == '1'\"\n", "x = 5"),
+        ],
+        ids=["blank_answer", "own_blank", "none_tested_branch", "unverified_gate"],
+    )
+    def test_an_assigner_that_may_not_bind_covers_nothing(self, more, code):
+        """``other`` is asked where ``w`` was left unasked, but its codeBlock may
+        stop at a blank answer or take no branch, or its gate asks for more than
+        the model holds: the read raises."""
+        issues = _uninitialized_read_issues(
+            _item("start"),
+            _item("u"),
+            _item("w", _gate("start.outcome == 9") + _code("x = 1")),
+            _item("other", '          precondition:\n            - predicate: "w.outcome is None"\n' + more + _code(code)),
+            _item("reader", _gate("x == 1")),
+        )
+        assert [i["item_id"] for i in issues] == ["reader"]
+
+    @pytest.mark.parametrize("kind", ["precondition", "postcondition"])
+    @pytest.mark.parametrize(
+        ("predicates", "flagged"),
+        [
+            (["w.outcome is None or x == 1"], []),
+            (["start.outcome == 2 or w.outcome is None or x == 1"], []),
+            (["w.outcome is not None and x == 1"], []),
+            (["w.outcome is None or x == 1", "x != 2"], ["reader"]),
+            # A blank ``start`` decides nothing, and the read runs.
+            (["start.outcome != 9 or x == 1"], ["reader"]),
+        ],
+    )
+    def test_a_none_test_beside_the_read_guards_it(self, kind, predicates, flagged):
+        """``or`` reads on only where ``w`` was found answered, so its codeBlock
+        ran; each condition of a list is judged on its own guard."""
+        conditions = f"          {kind}:\n" + "".join(f'            - predicate: "{p}"\n              hint: h\n' for p in predicates)
+        issues = _uninitialized_read_issues(
+            _item("start"), _item("w", _gate("start.outcome == 9") + _code("x = 1")), _item("reader", conditions)
+        )
+        assert [i["item_id"] for i in issues] == flagged
+
+    _ON_NONE = "if start.outcome is None:\n    x = 5"
+
+    @pytest.mark.parametrize(
+        ("code", "later", "init", "flagged"),
+        [
+            (_ON_NONE, "", "", True),
+            (_ON_NONE + "\nelse:\n    x = 6", "", "", False),
+            (_ON_NONE + "\nelif start.outcome == 2:\n    x = 6", "", "", True),
+            ("if start.outcome is not None:\n    x = 5", "", "", True),
+            (_ON_NONE + "\nif start.outcome is not None:\n    x = 6", "", "", False),
+            (_ON_NONE, "x = 1", "", False),
+            (_ON_NONE, "", "x = 0", False),
+            ("x = 2 ** start.outcome", "", "", True),
+        ],
+        ids=["is_none", "else_sets", "elif_leaves", "is_not_none", "both_tests", "later_assigner", "code_init", "power_of_a_blank"],
+    )
+    @pytest.mark.parametrize("site", ["precondition", "postcondition", "codeBlock"])
+    def test_a_branch_a_none_test_skips_leaves_the_variable_unset(self, site, code, later, init, flagged):
+        """The None test and the power are verified, so no ``inexact_condition``
+        stands on the reader: it is told that a walk leaves ``x`` unset."""
+        reads = _code("y = x") if site == "codeBlock" else f'          {site}:\n            - predicate: "x == 5"\n              hint: h\n'
+        issues = _uninitialized_read_issues(
+            _item("start"), _item("other", _code(code)), _item("last", _code(later) if later else ""), _item("reader", reads), init=init
+        )
+        assert [i["item_id"] for i in issues] == (["reader"] if flagged else [])
+
+    @pytest.mark.parametrize(
+        ("gate", "flagged"),
+        [("start.outcome is None and x == 5", False), ("start.outcome is not None and x == 5", True), ("start.outcome == 2 and x == 5", True)],
+    )
+    def test_a_read_on_the_branch_of_the_none_test_is_silent(self, gate, flagged):
+        issues = _uninitialized_read_issues(_item("start"), _item("other", _code(self._ON_NONE)), _item("reader", _gate(gate)))
+        assert [i["item_id"] for i in issues] == (["reader"] if flagged else [])
+
+    def test_a_skipped_item_is_tied_to_its_gate(self):
+        """``w`` is unanswered only where it was skipped, and there ``other`` sets ``x``."""
+        for gate, flagged in (("start.outcome == 2 and x == 5", []), ("x == 5", ["reader"])):
+            issues = _uninitialized_read_issues(
+                _item("start"),
+                _item("w", _gate("start.outcome == 9")),
+                _item("other", _code("if w.outcome is None:\n    x = 5")),
+                _item("reader", _gate(gate)),
+            )
+            assert [i["item_id"] for i in issues] == flagged, gate
+
+    @pytest.mark.parametrize("read", ["2 ** start.outcome > 3 or x == 1", "k == 1 and x == 1"])
+    def test_a_condition_verified_by_its_own_new_form_is_judged_too(self, read):
+        """``x += 1`` never sets an unset variable; the power, or the variable a
+        None test sets, no longer leaves the reading condition out."""
+        issues = _uninitialized_read_issues(
+            _item("start", _code("x += 1")), _item("other", _code("k = 1 if start.outcome is None else 0")), _item("reader", _gate(read))
+        )
+        assert "reader" in [i["item_id"] for i in issues]
 
     def test_the_finding_is_a_warning(self):
         finding = _uninitialized_read_issues(
@@ -1138,14 +1344,12 @@ questionnaire:
         issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
         assert [i for i in issues if i["type"] == "write_only_variable"] == []
 
-    def test_the_household_showcase_has_one_finding_its_mask(self):
-        """The Roster showcase the guide and the story draw from has no error,
-        and one warning: the model does not lower its mask, ``2 ** n - 1`` (#2942)."""
-        issues = _processor("roster_household_showcase.qml").to_issues()
-
-        assert [(i["item_id"], i["type"], i["severity"]) for i in issues] == [
-            ("members", "skipped_condition", "warning")
-        ]
+    @pytest.mark.parametrize("fixture", ["roster_household_showcase.qml", "roster_numeric.qml"])
+    def test_a_roster_counted_by_a_power_has_no_finding(self, fixture):
+        """#3090: the showcase the guide and the story draw from, its mask
+        ``2 ** n - 1`` read off the answer, and the guide's own example, the
+        same mask in a variable a codeBlock sets."""
+        assert _processor(fixture).to_issues() == []
 
     def test_duplicate_input_bound_warns(self):
         """q_pct's postcondition restates the Slider's exact min/max → WARN."""
@@ -3015,6 +3219,137 @@ class TestTheWalkIsTheSpecification:
             ("code_answered_item", "warning")
         ]
 
+    _TEXT = {"control": "Textarea"}
+
+    def _answered(self, specs, answers, init=None):
+        """The state after ``answers`` (item, value) were submitted in the order
+        given and every one was accepted, else ``None``."""
+        from askalot_qml.core.flow_processor import FlowProcessor
+        from askalot_qml.models.qml_state import SOURCE_RESPONDENT
+
+        state = QMLState(TestTextCodeWrites._doc(*specs, init=init))
+        FlowProcessor(state)
+        for item, value in answers:
+            if not FlowProcessor.from_cached_state(state).process_item(state, item, value, source=SOURCE_RESPONDENT)["success"]:
+                return None
+        return state
+
+    def _shown_after(self, specs, answer, init=None):
+        """The id of the item the walk shows after ``a`` is answered."""
+        from askalot_qml.core.flow_processor import FlowProcessor
+
+        state = self._answered(specs, [("a", answer)], init=init)
+        assert state is not None
+        return FlowProcessor.from_cached_state(state).get_current_item(state, backward=False)["id"]
+
+    @pytest.mark.parametrize("control", ["_TEXT", "_RADIO"])
+    @pytest.mark.parametrize(
+        "code",
+        ['t.outcome = "hi"', 'v = 1\nt.outcome = "hi"\nw = a.outcome + 1'],
+        ids=["alone", "beside_statements_that_cannot_undo_it"],
+    )
+    def test_a_text_question_code_answers_first_is_never_asked(self, code, control):
+        """#2764: ``a``'s codeBlock stores text into ``t`` whenever it runs, so
+        no walk asks ``t``, as for a stored number: NEVER, a warning. What
+        follows the store may stop the block (``a`` left blank); the text stays."""
+        specs = (
+            {"id": "a", "input": self._RADIO, "codeBlock": code},
+            {"id": "t", "input": getattr(self, control)},
+            {"id": "z", "input": self._RADIO},
+        )
+        assert [self._shown_after(specs, answer) for answer in (1, 2, None)] == ["z"] * 3
+
+        classes, issues = self._judge(*specs)
+
+        assert classes["t"]["precondition"]["status"] == "NEVER"
+        assert [(i["type"], i["severity"]) for i in issues if i["item_id"] == "t"] == [("code_answered_item", "warning")]
+        assert classes["z"]["precondition"]["status"] == "ALWAYS"
+
+    @pytest.mark.parametrize(
+        ("code", "answer"),
+        [
+            ('if a.outcome == 1:\n    t.outcome = "hi"', 2),
+            ('w = a.outcome + 1\nt.outcome = "hi"', None),
+            ('w = 1 // (a.outcome - 1)\nt.outcome = "hi"', 1),
+            ('t.outcome = "hi"\nt.outcome = None', 1),
+            ('t.outcome = "hi"\nt.from_outcome(None)', 1),
+            ('al = t\nt.outcome = "hi"\nal.outcome = None', 1),
+            ('t.outcome = "hi"\nimport os', 1),
+        ],
+        ids=["under_a_test", "after_a_raise", "after_a_division", "undone", "undone_by_a_call", "undone_by_an_alias", "refused_block"],
+    )
+    def test_a_text_store_that_may_not_stand_claims_nothing(self, code, answer):
+        """#2764: on some walk each of these leaves ``t`` unanswered, so the
+        walk asks it: a wrong NEVER would be an error-grade verdict."""
+        specs = (
+            {"id": "a", "input": self._RADIO, "codeBlock": code},
+            {"id": "t", "input": self._TEXT},
+            {"id": "z", "input": self._RADIO},
+        )
+        assert self._shown_after(specs, answer) == "t"
+
+        processor = ValidationProcessor(QMLState(TestTextCodeWrites._doc(*specs)))
+
+        assert processor.get_item_classifications()["t"]["precondition"]["status"] == "CONDITIONAL"
+        assert "code_answered_item" not in {i["type"] for i in processor.to_issues()}
+
+    def test_a_text_store_a_later_copy_may_empty_claims_nothing(self):
+        """#2764: ``t`` takes text, then a copy of ``a``, which a blank ``a``
+        makes ``None``: the walk then asks ``t``."""
+        code = 't.outcome = "hi"\nt.outcome = a.outcome'
+        specs = ({"id": "a", "input": self._RADIO, "codeBlock": code}, {"id": "t", "input": self._RADIO})
+        assert self._shown_after(specs, None) == "t"
+
+        classes, _ = self._judge(*specs)
+
+        assert classes["t"]["precondition"]["status"] == "CONDITIONAL"
+
+    def test_a_power_by_an_answer_code_writes_claims_nothing(self):
+        """#3090: code leaves 5 in ``n``, whose answers end at 3, so
+        ``2 ** n.outcome > 8`` holds: no case of the power stands for it, and
+        the gate is reported as left out."""
+        specs = (
+            {"id": "n", "input": {"control": "Editbox", "min": 0, "max": 3}},
+            {"id": "a", "input": self._RADIO, "codeBlock": "n.outcome = 5"},
+            {"id": "b", "input": self._RADIO, "precondition": [{"predicate": "2 ** n.outcome > 8"}]},
+        )
+
+        classes, issues = self._judge(*specs)
+
+        assert classes["b"]["precondition"]["status"] == "CONDITIONAL"
+        (left_out,) = [i["message"] for i in issues if i["item_id"] == "b" and i["type"] == "skipped_condition"]
+        # The power is a form the grammar holds; what did not lower is this answer.
+        assert "'**'" not in left_out and "could not lower it" in left_out
+
+    def test_a_text_store_of_a_gated_writer_or_over_codeinits_claims_nothing(self):
+        """#2764: a writer some walks skip answers ``t`` on the others only,
+        and codeInit's text is the baseline the store may repeat."""
+        gated = {"id": "b", "input": self._RADIO, "precondition": [{"predicate": "a.outcome == 1"}], "codeBlock": 't.outcome = "hi"'}
+        classes, _ = self._judge({"id": "a", "input": self._RADIO}, gated, {"id": "t", "input": self._TEXT})
+        assert classes["t"]["precondition"]["status"] == "CONDITIONAL"
+
+        classes, _ = self._judge(
+            {"id": "a", "input": self._RADIO, "codeBlock": 't.outcome = "hi"'},
+            {"id": "t", "input": self._TEXT},
+            init='t.outcome = "hi"',
+        )
+        assert classes["t"]["precondition"]["status"] == "CONDITIONAL"
+
+    @pytest.mark.parametrize("init", ['t.from_outcome("hi")', 'al = t\nal.from_outcome("hi")'], ids=["method", "alias"])
+    def test_a_text_codeinit_already_put_there_answers_nothing(self, init):
+        """codeInit's method call sets the same text, so the store changes
+        nothing and the walk asks ``t``: not NEVER, no finding."""
+        specs = (
+            {"id": "a", "input": self._RADIO, "codeBlock": 't.outcome = "hi"'},
+            {"id": "t", "input": self._TEXT},
+        )
+        assert self._shown_after(specs, 1, init=init) == "t"
+
+        classes, issues = self._judge(*specs, init=init)
+
+        assert classes["t"]["precondition"]["status"] == "CONDITIONAL"
+        assert "code_answered_item" not in {i["type"] for i in issues}
+
     def test_a_code_answered_item_whose_gate_is_false_is_still_unreachable(self):
         """#2259: ``b``'s own gate never holds (``a.outcome == 3`` on codes 1
         and 2), so it is NEVER whatever code stores: ``unreachable_item``,
@@ -3115,6 +3450,196 @@ class TestTheWalkIsTheSpecification:
 
         assert classes["b"]["precondition"]["status"] != "NEVER"
         assert [i["type"] for i in issues if i["item_id"] == "b"] == []
+
+    @pytest.mark.parametrize(
+        ("code", "check"),
+        [
+            ("if not (g.outcome is None):\n    v = g.outcome", "v > 2"),
+            ("if g.outcome is None:\n    v = 5\nelse:\n    v = 6", "v == 7"),
+            ("v = g.outcome if g.outcome is not None else 0", "v > 2"),
+            ("if g.outcome is not None and g.outcome > 1:\n    v = g.outcome", "v == 1"),
+            ("v = int(g.outcome is None)", "v > 1"),
+        ],
+        ids=["guarded_copy", "both_branches", "guarded_ternary", "guarded_ordering", "as_a_number"],
+    )
+    def test_a_variable_stored_under_a_none_test_is_verified(self, code, check):
+        """#2786: ``g`` is asked on some walks only; what a codeBlock stores
+        where it tested that is a number either way, so an impossible check
+        reading it is found and nothing is left out. (``g`` is required: a
+        blank one would mark a copy of it unknown, which waives the check.)"""
+        gate, required = [{"predicate": "a.outcome == 1"}], [{"predicate": "g.outcome is not None"}]
+        classes, issues = self._judge(
+            {"id": "a", "input": self._RADIO},
+            {"id": "g", "input": self._RADIO, "precondition": gate, "postcondition": required},
+            {"id": "h", "input": self._RADIO, "codeBlock": code},
+            {"id": "z", "input": self._RADIO, "postcondition": [{"predicate": check}]},
+            init="v = 0",
+        )
+
+        assert classes["z"]["postcondition"]["invariant"] == "INFEASIBLE"
+        assert not {i["type"] for i in issues} & {"inexact_condition", "skipped_condition"}
+
+    def test_a_copy_no_none_test_guards_stays_unverified(self):
+        """#2786's other side: the test must say the answer is there. A copy
+        in the branch where it is missing, or beside the test, may be ``None``."""
+        for code in (
+            "if g.outcome is None:\n    v = g.outcome",
+            "if g.outcome is not None or a.outcome == 2:\n    v = g.outcome",
+            "if g.outcome is not None:\n    pass\nv = g.outcome",
+        ):
+            classes, issues = self._judge(
+                {"id": "a", "input": self._RADIO},
+                {"id": "g", "input": self._RADIO, "precondition": [{"predicate": "a.outcome == 1"}]},
+                {"id": "h", "input": self._RADIO, "codeBlock": code},
+                {"id": "z", "input": self._RADIO, "postcondition": [{"predicate": "v > 2"}]},
+                init="v = 0",
+            )
+
+            assert classes["z"]["postcondition"]["invariant"] == "CONSTRAINING", code
+            assert "inexact_condition" in {i["type"] for i in issues if i["item_id"] == "z"}, code
+
+    def test_a_none_test_after_a_store_reads_what_the_store_left(self):
+        """#2786: a blank ``a`` is filled by its own codeBlock, so the second
+        test finds an answer where the first found none, and ``v == 1`` holds:
+        not INFEASIBLE."""
+        code = (
+            "u = 0\nif a.outcome is None:\n    a.outcome = 1\n    u = 1\n"
+            "if a.outcome is not None:\n    v = u"
+        )
+        classes, issues = self._judge(
+            {"id": "a", "input": self._RADIO, "codeBlock": code},
+            {"id": "z", "input": self._RADIO, "postcondition": [{"predicate": "v == 1"}]},
+            init="v = 0",
+        )
+
+        assert classes["z"]["postcondition"]["invariant"] == "CONSTRAINING"
+        # Verified, not left out: the verdict is the model's own.
+        assert not {i["type"] for i in issues if i["item_id"] == "z"}
+        specs = (
+            {"id": "a", "input": self._RADIO, "codeBlock": code},
+            {"id": "z", "input": self._RADIO, "postcondition": [{"predicate": "v == 1"}]},
+        )
+        assert self._answered(specs, [("a", None), ("z", 1)], init="v = 0")
+
+    def test_a_blank_an_expression_tests_and_hands_on_is_a_plain_none(self):
+        """``v = a.outcome if a.outcome is None else 0`` stores the blank itself,
+        and the runtime marks no variable unknown whose own expression tests
+        the answer: ``not v and v != 0`` opens, so it is not NEVER, and the
+        gate is reported as left out."""
+        code = "v = a.outcome if a.outcome is None else 0"
+        gate = [{"predicate": "not v and v != 0"}]
+        specs = ({"id": "a", "input": self._RADIO, "codeBlock": code}, {"id": "z", "input": self._RADIO, "precondition": gate})
+        assert self._shown_after(specs, None, init="v = 1") == "z"
+
+        classes, issues = self._judge(*specs, init="v = 1")
+
+        assert classes["z"]["precondition"]["status"] == "CONDITIONAL"
+        assert "inexact_condition" in {i["type"] for i in issues if i["item_id"] == "z"}
+
+    @pytest.mark.parametrize("missing", ["a.outcome is None", "a.outcome is None and not a.outcome"])
+    def test_a_none_test_reads_an_answer_in_the_order_the_walk_asks(self, missing):
+        """``a`` refuses a blank: a codeBlock after it never finds it missing, one
+        written before it always does. Every way to answer keeps that order
+        (docs/validation.md, "The order of the answers")."""
+        a = {"id": "a", "input": self._RADIO, "postcondition": [{"predicate": "a.outcome is not None"}]}
+        b = {"id": "b", "input": self._RADIO, "codeBlock": f"v = 1 if {missing} else 0"}
+        z = {"id": "z", "input": self._RADIO, "postcondition": [{"predicate": "v == 1"}]}
+        for specs, verdict in (((a, b, z), "INFEASIBLE"), ((b, a, z), "CONSTRAINING")):
+            classes, _ = self._judge(*specs, init="v = 0")
+            assert classes["z"]["postcondition"]["invariant"] == verdict
+            walked = self._answered(specs, [(s["id"], 1) for s in specs], init="v = 0")
+            assert (walked is None) == (verdict == "INFEASIBLE")
+
+    def test_a_power_no_exponent_gives_is_impossible(self):
+        """``n`` refuses a blank and is asked first, so ``(-2) ** n`` is -2 or 4 at ``z``."""
+        specs = (
+            {"id": "n", "input": self._RADIO, "postcondition": [{"predicate": "n.outcome is not None"}]},
+            {"id": "z", "input": self._RADIO, "postcondition": [{"predicate": "(-2) ** n.outcome == 3"}]},
+        )
+        classes, _ = self._judge(*specs)
+
+        assert classes["z"]["postcondition"]["invariant"] == "INFEASIBLE"
+        assert self._answered(specs, [("n", 1), ("z", 1)]) is None
+
+    @pytest.mark.parametrize("check", ["(-2) ** n.outcome != 0", "n.outcome + 1 != 0"])
+    def test_an_own_power_is_judged_on_real_answers_as_a_sum_is(self, check):
+        """TAUTOLOGICAL speaks of the answers given: both checks hold for each
+        of them, and both refuse a blank."""
+        specs = ({"id": "n", "input": self._RADIO, "postcondition": [{"predicate": check}]},)
+        classes = ValidationProcessor(QMLState(TestTextCodeWrites._doc(*specs))).get_item_classifications()
+
+        assert classes["n"]["postcondition"]["invariant"] == "TAUTOLOGICAL"
+        assert self._answered(specs, [("n", 1)]) is not None
+        assert self._answered(specs, [("n", None)]) is None
+
+    @pytest.mark.parametrize("check", ["(-2) ** p.outcome == -2", "p.outcome + 1 == 2", "p.outcome is not None"])
+    def test_a_roster_answer_the_last_iteration_skips_is_missing_after_the_pass(self, check):
+        """``p`` is asked in the first iteration and skipped in the second, so ``z``
+        reads it as a blank although its own check refuses one, and its check
+        is waived: not INFEASIBLE."""
+        from askalot_qml.core.flow_processor import FlowProcessor
+        from askalot_qml.models.qml_state import SOURCE_RESPONDENT
+
+        def question(item_id, **more):
+            return {"id": item_id, "kind": "Question", "title": item_id, "input": self._RADIO, **more}
+
+        p = question("p", precondition=[{"predicate": "a.outcome == 1"}], postcondition=[{"predicate": check, "hint": "h"}])
+        z = question("z", postcondition=[{"predicate": "p.outcome == 9", "hint": "h"}])
+        roster = {"id": "r", "kind": "Roster", "title": "R", "iterateOver": "3", "labels": {1: "x", 2: "y"}}
+        blocks = [{**roster, "items": [question("a"), p]}, {"id": "last", "kind": "Group", "title": "L", "items": [z]}]
+        qml = _dump_yaml({"qmlVersion": "2.0", "questionnaire": {"title": "t", "blocks": blocks}})
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+
+        assert processor.get_item_classifications()["z"]["postcondition"]["invariant"] == "CONSTRAINING"
+        assert "global_unsat" not in [i["type"] for i in processor.to_issues()]
+        state = QMLState(QMLLoader(schema_path=None).load_from_string(qml))
+        FlowProcessor(state)
+        for item, value in (("a", 1), ("p", 1), ("a", 2), ("z", 1)):
+            step = FlowProcessor.from_cached_state(state)
+            assert step.get_current_item(state, backward=False)["id"] == item
+            assert step.process_item(state, item, value, source=SOURCE_RESPONDENT)["success"]
+
+    @pytest.mark.parametrize(
+        "code",
+        ["v = " + "1" + "0" * 100 + " ** n.outcome", "v = 0x" + "f" * 5000, "v = n.outcome + 0x" + "f" * 5000],
+        ids=["base", "literal", "operand"],
+    )
+    def test_a_number_too_long_to_write_out_stops_no_analysis(self, code):
+        """Python refuses to turn a number of over 4,300 digits into the text a
+        solver constant is made from: such a value is left out, not a crash."""
+        specs = (
+            {"id": "n", "input": {"control": "Editbox", "min": 49, "max": 64}, "codeBlock": code},
+            {"id": "z", "input": self._RADIO, "precondition": [{"predicate": "v > 1"}]},
+        )
+        classes = ValidationProcessor(QMLState(TestTextCodeWrites._doc(*specs, init="v = 0"))).get_item_classifications()
+
+        assert classes["z"]["precondition"]["status"] == "CONDITIONAL"
+
+    @pytest.mark.parametrize(
+        ("predicate", "gate", "check"),
+        [
+            ("r.outcome is not None and r.outcome.low >= 9", "NEVER", "INFEASIBLE"),
+            ("r.outcome is None or r.outcome.low >= 0", "ALWAYS", "TAUTOLOGICAL"),
+            ("r.outcome is None or r.outcome.low >= 9", "CONDITIONAL", "CONSTRAINING"),
+        ],
+    )
+    def test_a_none_test_of_a_range_answer_is_verified(self, predicate, gate, check):
+        """#2784: as a later item's gate and as the Range's own check. The last
+        one accepts a blank, as the same check of a scalar does. (The fuzzer's
+        compound lane walks these forms; ``unsound`` draws no Range answer.)"""
+        span = {"id": "r", "input": {"control": "Range", "min": 0, "max": 2}}
+
+        def judge(*specs):
+            processor = ValidationProcessor(QMLState(TestTextCodeWrites._doc(*specs)))
+            return processor.get_item_classifications(), processor.to_issues()
+
+        classes, issues = judge(span, {"id": "b", "input": self._RADIO, "precondition": [{"predicate": predicate}]})
+        assert classes["b"]["precondition"]["status"] == gate
+        assert "skipped_condition" not in {i["type"] for i in issues}
+
+        classes, issues = judge({**span, "postcondition": [{"predicate": predicate}]})
+        assert classes["r"]["postcondition"]["invariant"] == check
+        assert "skipped_condition" not in {i["type"] for i in issues}
 
     def test_a_comprehension_local_does_not_hide_the_outer_variable(self):
         """#2258 (Codex on #2303): the ``v`` a comprehension binds is its own;

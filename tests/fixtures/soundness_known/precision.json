@@ -3,12 +3,13 @@
   "outside_case": {"tight": 95, "total": 191},
   "code_value_case": {"tight": 156, "total": 201},
   "checkbox_case": {"tight": 140, "total": 164},
-  "compound_case": {"tight": 152, "total": 169},
+  "compound_case": {"tight": 155, "total": 169},
   "fold_case": {"tight": 128, "total": 142},
   "block_case": {"tight": 99, "total": 162},
   "controls_case": {"tight": 121, "total": 157},
   "roster_case": {"tight": 174, "total": 185},
   "presence_case": {"tight": 51, "total": 62},
   "blank_case": {"tight": 139, "total": 171},
-  "scoped_answer_case": {"tight": 17, "total": 39}
+  "scoped_answer_case": {"tight": 17, "total": 39},
+  "idiom_case": {"tight": 226, "total": 260}
 }

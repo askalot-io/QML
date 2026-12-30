@@ -7,12 +7,13 @@ when a codeBlock computes ``v`` with each construct:
 - each form of the verified code grammar (arithmetic, ``//`` / ``%`` by a
   literal, the updates, a chained assignment, ``abs()``, a ternary, ``if`` /
   ``elif`` / ``else``, ``int(<comparison>)``, comparisons, ``in`` a literal
-  list and ``and`` / ``or`` / ``not`` as a test, ``sum([...])`` over listed values, ``sum``
+  list, a None test and ``and`` / ``or`` / ``not`` as a test, a literal to the
+  power of an answer with few values, ``sum([...])`` over listed values, ``sum``
   over a comprehension on ``range()`` with literal bounds) is refused as
   ``infeasible_postcondition``
 - each form outside it (``bool()``, ``while``, ``for``, ``match``, ``try``,
   tuple unpacking, ``len()``, a comprehension it cannot unroll, ``min()`` /
-  ``max()`` / ``round()``, a method call, a keyword argument, ``**``, ``&``,
+  ``max()`` / ``round()``, a method call, a keyword argument, any other ``**``, ``&``,
   ``//`` by a variable, a comparison or ``and`` / ``or`` stored as a value, a
   text value, ``None``, a boolean literal, a list, a
   dict, an annotated assignment, a walrus, a sandbox name, an item read
@@ -151,6 +152,11 @@ VERIFIED: dict[str, str] = {
     "condition_as_a_test": "v = 1 if k in [1, 2] and not k > 3 or k == 5 else 0",
     "int_of_a_condition": "v = int(k in [1, 2] or not k)",
     "pass": "pass\nv = k",
+    "none_test_as_a_branch_test": "if q_a.outcome is not None:\n    v = q_a.outcome\nelse:\n    v = 0",
+    "none_test_in_a_ternary": "v = 0 if q_a.outcome is None else k",
+    "none_test_that_never_holds": "v = 200 if q_a.outcome is None else 0",
+    "power_by_an_answer": "v = 2 ** q_a.outcome",
+    "power_of_a_negative_number": "v = (-2) ** q_a.outcome",
 }
 
 #: codeBlock lines computing ``v`` that run but that the static model does
@@ -1400,6 +1406,9 @@ PREDICATE_VERIFIED: dict[str, str] = {
     "floor_division_and_modulo_by_a_literal": "q_a.outcome // 2 > 2 or q_a.outcome % 3 > 2",
     "none_test_first": "q_a.outcome is not None and q_a.outcome > 5",
     "range_end": "r.outcome.low > 5",
+    "range_none_test": "r.outcome is not None and r.outcome.low > 5",
+    "power_by_an_answer": "2 ** q_a.outcome - 1 > 31",
+    "power_of_a_negative_number": "(-2) ** q_a.outcome > 31",
     "matrix_cell": "m.outcome[0][1] > 3",
     "cell_none_test": "m.outcome[0][1] is not None and m.outcome[0][1] > 3",
     "checkbox_mask": "c1.outcome & 8 == 8",
@@ -1473,8 +1482,7 @@ def _predicate_document(predicate: str | None, *, kind: str = "postcondition") -
     ``None``); every item it may read is always answered (an Editbox ``q_a``
     0 to 5, a MatrixQuestion ``m`` coded 1 to 3, Checkboxes ``c1`` (1, 2, 4),
     ``c2`` (8, 16) and ``c3`` (1, 2), a Textarea ``t``) but the Range ``r``
-    (0 to 5), whose whole answer is no verified read, and codeInit binds
-    ``v = 0``."""
+    (0 to 5), which may be left blank, and codeInit binds ``v = 0``."""
     condition = (
         ""
         if predicate is None

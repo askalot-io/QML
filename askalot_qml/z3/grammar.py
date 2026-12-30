@@ -24,7 +24,10 @@ when it is built from these forms:
 - ``+``, ``-``, ``*``; ``//`` and ``%`` by a positive whole-number literal; ``&``
   by a non-negative literal mask, or between two Checkbox answers. The ticks
   of a Checkbox are counted with these alone:
-  ``(x & 1) + (x & 2) // 2 + (x & 4) // 4 <= 2``.
+  ``(x & 1) + (x & 2) // 2 + (x & 4) // 4 <= 2``;
+- a whole-number literal to the power of an answer with few known values
+  (``2 ** n.outcome``, the mask of the first n keys of a Roster is one less;
+  ``exponent_values``), which the lowering writes out as one case per value.
 
 A chain of comparisons holds only ``==``, ``!=`` and orderings, so every
 clause of it lowers and a read that raises on ``None`` in it raises at a
@@ -57,7 +60,7 @@ Checkboxes and Ranges. A form inside the grammar can still be one the lowering
 refuses for its item's kind (a whole MatrixQuestion answer read as a number, a
 positional Range read, a None test on a cell where the model holds no
 unanswered choice for it or on an index the group or matrix does not hold, a
-Checkbox some code writes in an ``&``); the lowering reports those itself,
+Checkbox some code writes in an ``&``, a power by an answer some code writes); the lowering reports those itself,
 named by their cause, and any other condition the grammar admits that does not
 lower as "a form the static validator could not model"
 (``StaticBuilder._record_unlowered``), so none is left out silently. A
@@ -84,7 +87,8 @@ the code grammar:
 - numbers: whole-number literals, variables, one whole number of an answer
   (a scalar's ``X.outcome``, a MatrixQuestion's cell by two literal indices,
   then ``.low`` / ``.high`` iff X is a Range), ``+``, ``-``, ``*``, ``//`` and
-  ``%`` by a positive whole-number literal, unary minus, a ternary,
+  ``%`` by a positive whole-number literal, ``**`` as in a condition, unary
+  minus, a ternary,
   ``abs(x)``, ``int(<condition>)``, and ``sum()`` over listed numbers or over
   a list comprehension on ``range()`` of one or two whole-number literals (no
   step); every call takes one positional argument, and none is a call of a
@@ -97,7 +101,7 @@ Everything else is outside: any other statement (a loop, ``match``, ``try``,
 ``with``, a definition, ``del``, an annotated assignment, an expression
 statement), tuple unpacking, a walrus, any other call or argument form, a
 comprehension anywhere else, a generator expression (its body runs in a scope
-the sandbox gives no variable), ``**``, ``&``, text, ``None``, a boolean, a
+the sandbox gives no variable), any other ``**``, ``&``, text, ``None``, a boolean, a
 container, a truth value stored as a number, a Textarea's answer, one answer
 of a QuestionGroup (the codeBlock lowering holds none), a row or a whole list
 of an answer (a mutable object a later statement may write through), an item
@@ -118,6 +122,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Collection, Mapping
+from typing import Any
 
 from askalot_qml.predicate_ast import (
     MAX_UNFOLDED_VALUES,
@@ -135,6 +140,15 @@ from askalot_qml.predicate_ast import (
 #: writes out is named to an author.
 FOLD_TOO_LONG = f"a fold over more than {MAX_UNFOLDED_VALUES} values"
 COMPREHENSION_TOO_LONG = f"a comprehension over more than {MAX_UNFOLDED_VALUES} values"
+
+#: How many values an exponent may take, and the largest one: each value is one
+#: case of the lowered power, holding the power itself.
+MAX_EXPONENT_VALUES = 16
+MAX_EXPONENT = 64
+
+#: The largest base of such a power, by magnitude: Python refuses to write out a
+#: number of more than 4,300 digits, which the solver's constants need.
+MAX_POWER_BASE = 2**32
 
 #: The operators a chain of more than one comparison may hold.
 _CHAINABLE = (ast.Eq, ast.NotEq, ast.Lt, ast.LtE, ast.Gt, ast.GtE)
@@ -170,6 +184,39 @@ _CONTAINER_NAMES: dict[type[ast.AST], str] = {
 }
 
 
+def exponent_values(item: Mapping[str, Any]) -> tuple[int, ...]:
+    """The values the answer of ``item`` may take where a power by it is
+    written out case by case (#3090): a Radio's or Dropdown's codes, or every
+    whole number between an Editbox's or Slider's bounds. Empty for any other
+    item, and where the values are not known, more than
+    ``MAX_EXPONENT_VALUES``, negative (the power is then a fraction) or above
+    ``MAX_EXPONENT``."""
+    # Imported here: ``askalot_qml.core`` imports the engine, which imports this package.
+    from askalot_qml.core.controls import answer_codes
+
+    given = item.get("input") or {}
+    if item.get("kind") != "Question":
+        return ()
+    values: Collection[int] = ()
+    if given.get("control") in ("Radio", "Dropdown"):
+        values = answer_codes(given)
+    elif given.get("control") in ("Editbox", "Slider"):
+        low, high = given.get("min"), given.get("max")
+        # Judged by its bounds first: ``len()`` of a range past ``sys.maxsize`` raises.
+        if type(low) is int and type(high) is int and 0 <= low and high <= MAX_EXPONENT:
+            values = range(low, high + 1)
+    if not 0 < len(values) <= MAX_EXPONENT_VALUES or min(values) < 0 or max(values) > MAX_EXPONENT:
+        return ()
+    return tuple(values)
+
+
+def power_base(node: ast.AST) -> int | None:
+    """The base of a power that is written out: a whole-number literal, a
+    negated one included, of at most ``MAX_POWER_BASE``; else ``None``."""
+    base = _int_literal(node)
+    return base if base is not None and abs(base) <= MAX_POWER_BASE else None
+
+
 def outside_grammar(
     tree: ast.AST,
     *,
@@ -177,6 +224,7 @@ def outside_grammar(
     textareas: Collection[str],
     checkboxes: Collection[str],
     ranges: Collection[str],
+    exponents: Collection[str] = (),
 ) -> str | None:
     """The first construct of a parsed condition outside the verified grammar,
     named for an author ("a text comparison", "a call (sum)", "a ternary"), or
@@ -185,13 +233,14 @@ def outside_grammar(
     ``tree`` is ``ast.parse(predicate, mode="eval")`` or its body; ``items``
     are the ids of every item of the questionnaire, and ``textareas``,
     ``checkboxes`` and ``ranges`` those of its Textarea, Checkbox and Range
-    items. Constructs are met in reading order (a node before its operands,
+    items, ``exponents`` those a power may be raised to (``exponent_values``;
+    with none given, every power is outside). Constructs are met in reading order (a node before its operands,
     left to right); the None-test placement rule is judged last, over the
     whole condition.
     """
     root = tree.body if isinstance(tree, ast.Expression) else tree
     textareas = frozenset(textareas)
-    judge = _Judge(frozenset(items), textareas, frozenset(checkboxes), frozenset(ranges))
+    judge = _Judge(frozenset(items), textareas, frozenset(checkboxes), frozenset(ranges), frozenset(exponents))
     return judge.first(root) or _unguarded_none_test(root, textareas)
 
 
@@ -204,11 +253,13 @@ class _Judge:
         textareas: frozenset[str],
         checkboxes: frozenset[str],
         ranges: frozenset[str],
+        exponents: frozenset[str],
     ) -> None:
         self.items = items
         self.textareas = textareas
         self.checkboxes = checkboxes
         self.ranges = ranges
+        self.exponents = exponents
 
     def first(self, node: ast.AST) -> str | None:
         """The first out-of-grammar construct at or under ``node``."""
@@ -354,6 +405,12 @@ class _Judge:
             if not (masked or checkboxes):
                 return "'&' on something other than Checkbox answers or a literal mask"
             return self._numbers([node.left, node.right])
+        if (
+            isinstance(node.op, ast.Pow)
+            and power_base(node.left) is not None
+            and outcome_ref_name(node.right) in self.exponents
+        ):
+            return None
         return f"the operator '{_OPERATOR_SYMBOLS.get(type(node.op), type(node.op).__name__)}'"
 
     def _attribute(self, node: ast.Attribute) -> str | None:
@@ -428,6 +485,7 @@ def outside_code_grammar(
     cells: Mapping[str, int],
     reserved: Collection[str],
     rebound: Collection[str],
+    exponents: Collection[str] = (),
 ) -> str | None:
     """The first construct of parsed codeInit or codeBlock code outside the
     verified statement grammar, named for an author ("a for loop", "len()",
@@ -435,7 +493,7 @@ def outside_code_grammar(
 
     ``tree`` is ``ast.parse(code)``, one statement of it (an ``if`` with its
     branches), or one expression judged as a value (an ``if`` test);
-    ``items``, ``textareas``, ``checkboxes`` and ``ranges`` are as for
+    ``items``, ``textareas``, ``checkboxes``, ``ranges`` and ``exponents`` are as for
     ``outside_grammar``; ``cells`` gives, for each item whose answer is a
     list, how many literal indices reach one answer of it (1 for a
     QuestionGroup, 2 for a MatrixQuestion); ``reserved`` are the names the
@@ -447,7 +505,8 @@ def outside_code_grammar(
     (``call_name``), a string literal as "a text value".
     """
     judge = _CodeJudge(
-        frozenset(items), frozenset(textareas), frozenset(checkboxes), frozenset(ranges), cells, frozenset(reserved), frozenset(rebound)
+        frozenset(items), frozenset(textareas), frozenset(checkboxes), frozenset(ranges), frozenset(exponents),
+        cells, frozenset(reserved), frozenset(rebound),
     )
     if isinstance(tree, ast.Module):
         return judge.statements(tree.body)
@@ -478,11 +537,12 @@ class _CodeJudge(_Judge):
         textareas: frozenset[str],
         checkboxes: frozenset[str],
         ranges: frozenset[str],
+        exponents: frozenset[str],
         cells: Mapping[str, int],
         reserved: frozenset[str],
         rebound: frozenset[str],
     ) -> None:
-        super().__init__(items, textareas, checkboxes, ranges)
+        super().__init__(items, textareas, checkboxes, ranges, exponents)
         self.cells = cells
         self.reserved = reserved
         self.rebound = rebound

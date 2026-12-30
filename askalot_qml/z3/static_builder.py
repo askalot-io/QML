@@ -63,8 +63,10 @@ from askalot_qml.z3.grammar import (
     NONE_VALUE,
     TUPLE_UNPACKING,
     WALRUS,
+    exponent_values,
     outside_code_grammar,
     outside_grammar,
+    power_base,
 )
 from askalot_qml.z3.solver_budget import WITHHELD_LOWERING, WITHHELD_READS_AHEAD, SolverBudget
 
@@ -91,6 +93,9 @@ _CONTAINER_VALUE = "a container or an object"
 _INIT_STORE = "a value codeInit stores"
 _SCOPED_STORE = "a codeBlock's store into an answer of a Roster or a capped Group"
 _UNHELD_VALUE = "an expression the static model does not hold"
+
+#: The longest whole-number literal the model holds (``StaticBuilder._ast_to_z3``).
+_MAX_LITERAL_BITS = 4096
 _COMMENT_ANSWER = "a Comment's answer, which is never given"
 _MAYBE_UNBOUND = "a name that may not be bound where it is read"
 
@@ -519,15 +524,17 @@ class _CodeReads:
         # Variables this block assigned a value that may be ``None`` -> when.
         self._none_vars: dict[str, BoolRef] = {}
         # The answer reads after a store of a number into the same answer
-        # (``_reads_after_stores``, #2773): they hold a number.
+        # (``_reads_after_a_stored_number``, #2773), or evaluated only where
+        # a None test found it answered (``_under_its_none_test``, #2786): they
+        # hold a number.
         self.held_reads: set[int] = set()
         # Variables marked as the block starts (``_carry_copied_nones``),
         # until a top-level assignment replaces the mark, and whether any was.
         self._carried: set[str] = set()
         self.carries_in = False
         # The reads whose ``None`` the runtime does not mark unknown (a skipped
-        # item's, an unanswered cell's, an unverified answer's: any but a
-        # blank answer's, #1044), by node id, and the items and the variables
+        # item's, an unanswered cell's, an unverified answer's, a blank one's
+        # its own expression None-tests: any but another blank answer's, #1044), by node id, and the items and the variables
         # of this block that carry one (``stores_none``).
         self._unmarked: set[int] = set()
         self._unmarked_items: set[str] = set()
@@ -575,7 +582,16 @@ class _CodeReads:
             choice = self._none_choice(item_id)
             if choice is not None:
                 self.choices[item_id] = choice
-        self.held_reads = self._reads_after_a_stored_number(tree, loads)
+        # The answers this block tests against ``None`` -> when each is
+        # (``none_test``, #2786); such a test reads no value, so it is no load.
+        self._none_tests: dict[str, BoolRef] = {}
+        for item_id in sorted({outcome_ref_name(node) for node in none_test_operands(tree)} - {None}):
+            choice = self._none_tested_choice(item_id)
+            if choice is not None:
+                self._none_tests[item_id] = choice
+        self.held_reads = self._reads_after_a_stored_number(tree, loads) | {
+            id(node) for node, item_id in loads if self._under_its_none_test(node, item_id)
+        }
         for node, item_id in loads:
             if item_id not in self.choices or id(node) in self.held_reads:
                 continue
@@ -583,13 +599,81 @@ class _CodeReads:
             self._reads.setdefault(id(statement), []).append(
                 (node, self._effect(node), self._certainly_evaluated(node), self.choices[item_id])
             )
-            if item_id in self._unmarked_items:
+            # The runtime marks nothing computed by an expression that itself
+            # tests the answer against ``None`` (``_unknown_after``): a blank
+            # it hands on is a plain ``None`` too.
+            value = getattr(statement, "value", None)
+            if item_id in self._unmarked_items or (value is not None and item_id in none_tested_outcomes(value)):
                 self._unmarked.add(id(node))
         self._read_answer_lists(tree, none_tested)
         self._read_variables(tree)
         self._carry_copied_nones(tree)
         if self.choices or self.cell_reads or self._none_vars:
             self._read_none_vars(tree, none_tested)
+
+    def _under_its_none_test(self, node: ast.AST, item_id: str) -> bool:
+        """Whether ``node``, a read of ``item_id``'s answer, is evaluated only
+        where a None test found the answer given: in a branch of an ``if`` or
+        a ternary, or behind an ``and`` / ``or`` operand, that says so
+        (``_found_answered``). Only for an answer no code stores into: a store
+        after the test could empty it before the read."""
+        builder = self._builder
+        if item_id in builder._code_written_items() or item_id in builder._unverified_answers:
+            return False
+        child, parent = node, self._parents.get(node)
+        while parent is not None:
+            if isinstance(parent, ast.If) and child is not parent.test:
+                taken = any(child is statement for statement in parent.body)
+                if self._found_answered(parent.test, item_id, taken):
+                    return True
+            elif isinstance(parent, ast.IfExp) and child is not parent.test:
+                if self._found_answered(parent.test, item_id, child is parent.body):
+                    return True
+            elif isinstance(parent, ast.BoolOp):
+                for operand in parent.values:
+                    if operand is child:
+                        break
+                    if self._found_answered(operand, item_id, isinstance(parent.op, ast.And)):
+                        return True
+            child, parent = parent, self._parents.get(parent)
+        return False
+
+    @classmethod
+    def _found_answered(cls, test: ast.expr, item_id: str, truth: bool) -> bool:
+        """Whether ``test`` coming out ``truth`` says ``item_id``'s answer is
+        not ``None``, by its None tests under ``and`` / ``or`` / ``not`` alone."""
+        if (found := none_test_of(test)) is not None:
+            return found == (item_id, truth)
+        if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
+            return cls._found_answered(test.operand, item_id, not truth)
+        if isinstance(test, ast.BoolOp):
+            # A true ``and`` has every operand true, a false one only some.
+            settled = any if isinstance(test.op, ast.And) == truth else all
+            return settled(cls._found_answered(value, item_id, truth) for value in test.values)
+        return False
+
+    def _none_tested_choice(self, item_id: str) -> BoolRef | None:
+        """When ``item_id``'s whole answer is ``None`` as this block reads it:
+        where its other reads here say so. ``None`` for an item that takes no
+        answer (a Comment): its test stays unlowered."""
+        builder = self._builder
+        if item_id in self.choices:
+            return self.choices[item_id]
+        if builder._answerable(item_id):
+            return self._none_choice(item_id)
+        if item_id in builder.matrices or builder._is_question_group(item_id):
+            return self._list_none_choice(item_id)
+        return None
+
+    def none_test(self, item_id: str) -> BoolRef | None:
+        """When ``item_id.outcome is None`` holds in this block (#2786);
+        ``None`` when the model has no choice for it. An answer some code
+        stores into takes a fresh free Bool per test: a store between two
+        tests changes what the second sees (``if b.outcome is None: b.outcome
+        = 1``), which one choice for the block would deny."""
+        if item_id in self._none_tests and item_id in self._builder._code_written_items():
+            return self._builder._not_asked_yet_choice(item_id)
+        return self._none_tests.get(item_id)
 
     def note_unheld(self, statement: ast.stmt, *, formula_free: bool) -> None:
         """``statement`` may raise where the model cannot tell
@@ -1796,6 +1880,7 @@ class StaticBuilder:
         # (``_checkbox_masks``); all depend on the questionnaire alone.
         self._grammar_verdicts: dict[str, str | None] = {}
         self._grammar_kinds: tuple[Any, ...] | None = None
+        self._exponents: dict[str, tuple[int, ...]] | None = None
         # Each code statement's judgement against the code grammar
         # (``_code_outside``), by node, kept with the parse cache that pins it.
         self._code_verdicts: dict[int, tuple[ast.AST, str | None]] = {}
@@ -1813,6 +1898,8 @@ class StaticBuilder:
         # first statement. ``_outside_stores``: per codeBlock, the items it
         # may store into where the lowering does not follow.
         self._outside_stores: dict[str, frozenset[str]] = {}
+        # The items a statement of codeInit outside the code grammar reaches.
+        self._init_reaches: frozenset[str] = frozenset()
         self._aliased_items: frozenset[str] = frozenset()
         self._unverified_answers: dict[str, str] = self._unfollowed_answer_stores()
         # A Comment takes no answer (#2778): the runtime reads its outcome as
@@ -1900,6 +1987,8 @@ class StaticBuilder:
         # Answeredness (#1250), see ``_lower_none_test``: the items the predicate
         # being lowered may None-test, and its answered Bool per item.
         self._none_guarded: set[str] = set()
+        # The reads of the codeBlock being lowered (``_process_code_block``).
+        self._code_reads: _CodeReads | None = None
         self._predicate_answered: dict[str, BoolRef] = {}
         self._predicate_reads_variables = False
         self._answered_count = 0
@@ -1934,6 +2023,9 @@ class StaticBuilder:
         # names any code assigns (``_assigned_names``, computed once), and the
         # per-predicate choices of a variable read raising (``_unbound_reads``).
         self._binding_versions: set[tuple[str, int]] = set()
+        # Per (item, variable), when each assignment of its codeBlock runs once
+        # the block is reached; None where the model cannot tell (``binds_when``).
+        self._assignment_runs: dict[tuple[str, str], list[BoolRef | None]] = {}
         self._non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
         self._blank_non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
         self._answer_nones: frozenset[str] | None = None
@@ -2498,18 +2590,19 @@ class StaticBuilder:
         return BoolVal(True, self.ctx)
 
     def _answerable(self, item_id: str) -> bool:
-        """Whether a None test on ``item_id`` can be modelled (#1250): a scalar
-        or Textarea Question that is always present. A matrix, QuestionGroup or
-        Range item holds a list or a pair whatever variable the model gives it,
-        and a Roster or capped-Group member's presence is per iteration or draw.
-        """
+        """Whether a None test on ``item_id`` can be modelled (#1250): a
+        Question, whose answer is one value, a Range's pair or a Textarea's
+        text, or ``None`` whole. A matrix or QuestionGroup has choices of its
+        own (``_answer_list_none``). A Roster item or a capped-Group member
+        counts too: a predicate reads one state of its answer whichever
+        iteration or draw left it, and the test's Bool is free
+        (``_lower_none_test``), so nothing is claimed of which."""
         details = self.item_details.get(item_id)
-        item = self.state.get_item(item_id)
-        if details is None or item is None or details.get("kind") != "Question":
+        if details is None or details.get("kind") != "Question":
             return False
-        if item_id not in self.item_vars and details.get("control") != "Textarea":
-            return False
-        return not self._is_scoped(item_id)
+        return (
+            item_id in self.item_vars or item_id in self.item_pairs or details.get("control") == "Textarea"
+        )
 
     def _lower_none_test(self, node: ast.Compare) -> BoolRef | None:
         """``X.outcome is None`` / ``is not None`` (and ``== None`` / ``!= None``,
@@ -2530,8 +2623,16 @@ class StaticBuilder:
         (``none_guarded_outcomes``: the model holds an unanswered X, and a
         variable computed from it, as an in-domain number), or when X is not
         ``_answerable``.
+
+        A codeBlock runs at one moment of the walk, so there the test is the
+        choice under which the block reads the answer ``None``
+        (``_CodeReads.none_test``, #2786), guarding or not.
         """
         found = none_test_of(node)
+        if self._code_reads is not None and not self._lowering_predicate:
+            # A codeBlock's test: the choice its block reads the answer by.
+            none = self._code_reads.none_test(found[0]) if found is not None else None
+            return none if none is None or not found[1] else Not(none)
         if found is not None and found[0] == self._own_none:
             # The item whose blank is being admitted reads ``None`` for certain.
             return BoolVal(not found[1], self.ctx)
@@ -3744,8 +3845,9 @@ class StaticBuilder:
         # Build parent map so we can find enclosing if-conditions
         parent_map = self._build_parent_map(tree)
         outer_blank, self._predicate_blank = self._predicate_blank, {}
+        outer_reads = self._code_reads
         try:
-            reads = _CodeReads(self, tree, context_id, parent_map)
+            reads = self._code_reads = _CodeReads(self, tree, context_id, parent_map)
             entry = dict(self.version_map)
             marks = None
             if context_id != "__init__":
@@ -3757,6 +3859,7 @@ class StaticBuilder:
                 self._settle_marks(marks, entry)
         finally:
             self._predicate_skipped, self._predicate_blank = {}, outer_blank
+            self._code_reads = outer_reads
         self._note_outside_stores(context_id, tree)
 
         for item_id in self._stored_outcomes(tree):
@@ -3944,6 +4047,7 @@ class StaticBuilder:
                 cells=cells,
                 reserved=_sandbox_names() | _RUNNER_NAMES,
                 rebound=self._rebound_builtins(),
+                exponents=self._exponent_values(),
             )
             held = self._code_verdicts[id(statement)] = (statement, verdict)
         return held[1]
@@ -4434,6 +4538,9 @@ class StaticBuilder:
                         value_node
                     )
                     rhs_deps.update(enclosing_deps)
+                    self._assignment_runs.setdefault((context_id, var_name), []).append(
+                        None if self._block_unheld else self._runs_when(path, reads.stop(node))
+                    )
                     old = reads.old_value(var_name)
                     value = self._lower_code_value(value_node, context_id, reads)
                     z3_value = reads.guarded(node, value, old)
@@ -4653,6 +4760,8 @@ class StaticBuilder:
         if isinstance(target, ast.Name):
             var_name = target.id
             if var_name not in self.item_vars:
+                # It reads the variable first, so it never binds an unset one.
+                self._assignment_runs.setdefault((context_id, var_name), []).append(BoolVal(False, self.ctx))
                 # Dependencies: RHS + current variable value + enclosing conditions
                 rhs_deps = self._extract_dependencies_from_ast(node.value)
                 rhs_deps.update(enclosing_deps)
@@ -4853,6 +4962,17 @@ class StaticBuilder:
             and id(sub) not in bases
             for sub in ast.walk(node)
         )
+
+    def _runs_when(self, path: BoolRef | None, stop: BoolRef | None) -> BoolRef:
+        """An assignment runs on its branch, unless the block stopped first."""
+        return self._conjoin([part for part in (path, None if stop is None else Not(stop)) if part is not None])
+
+    def binds_when(self, item_id: str, name: str) -> BoolRef | None:
+        """When ``item_id``'s codeBlock, once it runs, binds variable ``name``,
+        over the world's skip and blank choices; ``None`` when a statement the
+        model does not hold whole may stop the block, or binds the name."""
+        runs = self._assignment_runs.get((item_id, name))
+        return None if not runs or any(run is None for run in runs) else self._disjoin(runs)
 
     def _binds_for_certain(
         self, statement: ast.stmt, path: BoolRef | None, context_id: str, reads: _CodeReads
@@ -5574,6 +5694,7 @@ class StaticBuilder:
             direct.setdefault(context, set()).update(aliased)
         self._aliased_items = frozenset(aliased)
         # codeInit's value is the baseline: it answers nothing (``_init_stores_into``).
+        self._init_reaches = frozenset(direct.get("__init__", ()))
         self._outside_stores = {
             context: frozenset(stored) for context, stored in direct.items() if context != "__init__"
         }
@@ -5651,9 +5772,16 @@ class StaticBuilder:
         (``_outside_stores``) may answer an item before the walk asks it, as
         a store it lowers does (#2259, ``_note_pre_store``): when it happened
         is not known, so each such item gets a free Bool the run bounds, and
-        is never claimed to be asked on every walk."""
+        is never claimed to be asked on every walk. A text store that runs
+        whenever the block does (``_text_answered``, #2764) happened exactly
+        where the block ran: the text needs no value, only the fact that the
+        item has an answer."""
+        answered = self._text_answered(context_id, tree)
         for item_id in sorted(self._outside_stores.get(context_id, ())):
             if item_id == context_id or item_id in self._submission_versions:
+                continue
+            if item_id in answered:
+                self._pre_stores.setdefault(item_id, {})[id(tree)] = self._code_ran(context_id, None)
                 continue
             self._code_raise_count += 1
             # ``@`` cannot occur in an item id, so no item or variable shares the name.
@@ -5661,6 +5789,64 @@ class StaticBuilder:
             if self._plain_writer(context_id):
                 self._answer_constraints.append(Implies(stored, self._code_ran(context_id, None)))
             self._pre_stores.setdefault(item_id, {})[id(tree)] = stored
+
+    def _text_answered(self, context_id: str, tree: ast.Module) -> frozenset[str]:
+        """The items ``context_id``'s codeBlock certainly answers with text
+        whenever it runs: ``t.outcome = "hi"`` at the top level, where nothing
+        before it may stop the block and nothing after it may take the answer
+        back or have the whole block refused.
+
+        The rest of the block decides as much as the store. Before it only
+        what cannot raise may stand (``_cannot_raise``); after it, any
+        statement of the code grammar too, which writes an answer by its
+        item's own id alone, so ``_stores_once`` sees every store. The item is
+        asked at most once and holds nothing codeInit put there, by a store
+        (``_init_stores_into``) or a method (``_init_reaches``), so the text is a change the runtime takes for
+        an answer."""
+        if not self._plain_writer(context_id) or not self._code_compiles():
+            return frozenset()
+        answered: set[str] = set()
+        certain = True
+        for statement in tree.body:
+            text_for = self._text_store(statement)
+            if text_for is not None or self._cannot_raise(statement):
+                if certain and text_for is not None:
+                    answered.add(text_for)
+            elif next(self._outside_code([statement]), None) is None:
+                certain = False
+            else:
+                return frozenset()
+        return frozenset(
+            item_id
+            for item_id in answered
+            if self._plain_writer(item_id)
+            and self._stores_once(context_id, item_id)
+            and not self._init_stores_into(item_id)
+            and item_id not in self._init_reaches
+        )
+
+    def _text_store(self, statement: ast.stmt) -> str | None:
+        """The Question whose answer ``statement`` sets to a text literal
+        (``t.outcome = "hi"``), whatever its control but a Range, which
+        refuses text; ``None`` for any other statement."""
+        if not (
+            isinstance(statement, ast.Assign)
+            and len(statement.targets) == 1
+            and isinstance(statement.value, ast.Constant)
+            and isinstance(statement.value.value, str)
+        ):
+            return None
+        item_id = outcome_ref_name(statement.targets[0])
+        details = self.item_details.get(item_id or "", {})
+        return item_id if details.get("kind") == "Question" and not self._is_range_item(item_id) else None
+
+    def _cannot_raise(self, statement: ast.stmt) -> bool:
+        """``pass``, or a literal bound to variables (``_binds_a_constant``):
+        neither an item's id nor a name the sandbox binds."""
+        return isinstance(statement, ast.Pass) or (
+            self._binds_a_constant(statement)
+            and not {target.id for target in statement.targets} & (set(self.item_details) | _sandbox_names() | _RUNNER_NAMES)
+        )
 
     def _unsupported_node_kinds(self, tree: ast.AST) -> list[str]:
         """The node kinds that explain why a condition inside the verified
@@ -6844,9 +7030,11 @@ class StaticBuilder:
         QuestionGroup read, a whole Range cell, a fold over Range cells — has no
         variable to lower to. Naming those items lets a dropped condition's
         coverage gap say it was the Range read (R7, #1474), including a bare
-        read, which carries no Subscript / Call node.
+        read, which carries no Subscript / Call node. A None test of a Range
+        Question's answer lowers (``_lower_none_test``), so it is not named.
         """
         parents = self._build_parent_map(tree)
+        none_tested = {id(operand) for operand in none_test_operands(tree)}
         found: list[str] = []
         # Asked about a condition, so a Range QuestionGroup end of the
         # lowerable shape is not named (``_group_cells``).
@@ -6855,6 +7043,8 @@ class StaticBuilder:
             for node in ast.walk(tree):
                 item_id = outcome_ref_name(node)
                 if item_id is None or not self._is_range_item(item_id) or item_id in found:
+                    continue
+                if id(node) in none_tested and self._answerable(item_id):
                     continue
                 top, _ = self._subscript_top(node, parents)
                 end = parents.get(top)
@@ -7031,7 +7221,9 @@ class StaticBuilder:
             if isinstance(node.value, bool):
                 return IntVal(1 if node.value else 0, self.ctx)
             elif isinstance(node.value, int):
-                return IntVal(node.value, self.ctx)
+                # Python refuses to write a longer one out (4,300 digits), as
+                # ``IntVal`` needs; only a hexadecimal literal gets that long.
+                return IntVal(node.value, self.ctx) if node.value.bit_length() <= _MAX_LITERAL_BITS else None
             # A string has no Int: what reads one does not lower.
 
         elif isinstance(node, ast.Name):
@@ -7068,6 +7260,9 @@ class StaticBuilder:
             #                       handles row-slice reads — see _unroll_list_arg)
             # arr[i] for non-matrix arr → None (no Python list semantics in Z3)
             return self._lower_subscript(node, context, local_bindings)
+
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Pow):
+            return self._lower_power(node, context)
 
         elif isinstance(node, ast.BinOp):
             # ``"a" - 1`` raises and ``"a" * 2`` is a string (#2048): an
@@ -7111,6 +7306,25 @@ class StaticBuilder:
             return self._lower_call_value(node, context, local_bindings)
 
         return None
+
+    def _lower_power(self, node: ast.BinOp, context: str) -> ExprRef | None:
+        """``2 ** n.outcome`` as one case per value ``n`` may answer
+        (``_exponent_values``, #3090): the solver has no power it decides. The
+        last value needs no test, since the answer's domain leaves no other.
+        ``None`` for any other power, and for an answer some code stores into,
+        which may be any number (a negative one makes a fraction)."""
+        base, item_id = power_base(node.left), outcome_ref_name(node.right)
+        values = self._exponent_values().get(item_id or "")
+        if base is None or not values or item_id in self._code_written_items():
+            return None
+        exponent = self._ast_to_z3(node.right, context)
+        if exponent is None:
+            return None
+        *others, last = values
+        power = IntVal(base**last, self.ctx)
+        for value in others:
+            power = If(exponent == value, IntVal(base**value, self.ctx), power)
+        return power
 
     def _lower_bit_and(self, node: ast.BinOp, left: ExprRef, right: ExprRef) -> ExprRef | None:
         """``x & K`` (``_masked``) when either operand is a non-negative integer
@@ -7301,7 +7515,12 @@ class StaticBuilder:
                 verdict = FOLD_TOO_LONG
             else:
                 verdict = outside_grammar(
-                    tree, items=items, textareas=textareas, checkboxes=checkboxes, ranges=ranges
+                    tree,
+                    items=items,
+                    textareas=textareas,
+                    checkboxes=checkboxes,
+                    ranges=ranges,
+                    exponents=self._exponent_values(),
                 )
             self._grammar_verdicts[predicate] = verdict
         return self._grammar_verdicts[predicate]
@@ -7327,6 +7546,18 @@ class StaticBuilder:
                 {item["id"]: depths[item.get("kind")] for item in entries if item.get("kind") in depths},
             )
         return self._grammar_kinds
+
+    def _exponent_values(self) -> dict[str, tuple[int, ...]]:
+        """The items a power may be raised to, each with the values its answer
+        takes (``grammar.exponent_values``). Read off the questionnaire alone,
+        once."""
+        if self._exponents is None:
+            self._exponents = {
+                item["id"]: values
+                for item in self.state.get_all_items()
+                if item.get("id") and (values := exponent_values(item))
+            }
+        return self._exponents
 
     def _reported_unsafe(self, predicate: str) -> bool:
         """Whether ``unsafe_code`` reports ``predicate`` (it does not parse,
@@ -8055,14 +8286,28 @@ class StaticBuilder:
         lowering conjoins). ``None`` for any other name."""
         return self._answered_minted.get(name)
 
+    def answered_reads(self, formula: BoolRef) -> list[tuple[BoolRef, str]]:
+        """Each ``answered@X#n`` symbol ``formula`` holds, with its X, for an X
+        no code writes: it is true only where the walk asked X, so a lint that
+        reports what a solver finds satisfiable ties it to X's gate, or a guard
+        on X would seem to pass where X was never asked. (A code-written X may
+        hold an answer without having been asked.)"""
+        written = self._code_written_items()
+        return [
+            (Bool(name, self.ctx), minted[0])
+            for name in sorted(_constant_names(formula))
+            if (minted := self.answered_mint(name)) is not None and minted[0] not in written
+        ]
+
     def answered_by_world(self, item_id: str, *, skippable: bool) -> BoolRef | None:
         """Whether ``item_id`` holds an answer, as the world's choices state it
         once the walk is past it (#2046): neither skipped (``_skipped_choice``,
         a gated item) nor left blank (``_blank_choice``, whose admissibility is
         in the domain base). ``None`` for an item those choices do not settle:
         one a codeBlock or codeInit writes (the write can answer it mid-walk),
-        one a None test does not model (``_answerable``), and, unless
-        ``skippable``, a gated one.
+        one a None test does not model (``_answerable``), a Roster item or a
+        capped-Group member (whether it was presented is no choice of its
+        gate), and, unless ``skippable``, a gated one.
 
         The choices are wider than the walk, so the result is sound for a
         claim that no world satisfies a formula (``unsat``). The skip choice
@@ -8078,7 +8323,7 @@ class StaticBuilder:
         return self._answered_by_world[key]
 
     def _world_answered(self, item_id: str, skippable: bool) -> BoolRef | None:
-        if not self._answerable(item_id) or item_id in self._code_written_items():
+        if not self._answerable(item_id) or self._is_scoped(item_id) or item_id in self._code_written_items():
             return None
         unanswered = []
         if self.item_details[item_id].get("preconditions"):
@@ -8504,7 +8749,10 @@ class StaticBuilder:
     def _blank_acceptance(self, item_id: str) -> BoolRef | None:
         """Where ``item_id`` may be submitted blank (#1784): its effective
         postconditions (block, then item) accept its ``None``. ``None`` while
-        it is being computed.
+        it is being computed, and for a gated Roster item, which nothing bounds:
+        the pass's last iteration may skip it after an earlier one asked it, and
+        the runtime then reads its missing answer as a blank, whatever its own
+        check refuses.
 
         The runtime evaluates an item's own postcondition with its own outcome
         excluded from the unknowns (``FlowProcessor._unanswered``), so a blank
@@ -8528,6 +8776,8 @@ class StaticBuilder:
         if item_id in self._blank_acceptances:
             return self._blank_acceptances[item_id]
         self._blank_acceptances[item_id] = None
+        if self._roster_of(item_id) is not None and self.item_details[item_id]["preconditions"]:
+            return None
         parts: list[BoolRef] = []
         if (
             item_id in self.item_vars

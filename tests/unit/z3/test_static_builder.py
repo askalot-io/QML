@@ -1240,18 +1240,16 @@ class TestPresentPrimitiveCharacterization(unittest.TestCase):
 
     # roster_numeric.qml: one Group block (q_family_count) + one Roster
     # block (q_member_name, q_member_age) with 4 label keys (1,2,4,8). No
-    # pre/postconditions, and `family_mask = 2 ** ... - 1` uses `**` which the
-    # AST→Z3 lowering does not model (no codeblock constraint emitted).
+    # pre/postconditions, and `family_mask = 2 ** ... - 1` is written out as one
+    # case per answer of the count (``_lower_power``): one codeblock constraint.
     #
     # Each Roster inner item emits ONE bit-guard
     # ``present(item, K) == ((E / K) % 2 == 1)`` constraint per
     # label key. 2 inner items × 4 keys = 8 bit-guard constraints + 1
     # non-negativity constraint for the single Roster block's iterateOver
-    # expression = 9 constraints total. The one codeBlock statement uses
-    # `**`, outside the code grammar: no formula stands for it, neither a
-    # value nor a bound on when it raises.
+    # expression = 9 constraints total.
     EXPECTED_ROSTER_NUMERIC_CONSTRAINTS = 9
-    EXPECTED_ROSTER_NUMERIC_CODEBLOCK = 0
+    EXPECTED_ROSTER_NUMERIC_CODEBLOCK = 1
 
     def test_present_is_noop_off_roster_and_capped_group(self):
         """A plain uncapped-Group questionnaire emits the unconditional

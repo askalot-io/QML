@@ -54,12 +54,14 @@ sandbox's names passed in, so the grammars are pinned without a questionnaire.
 import ast
 
 import pytest
-from askalot_qml.z3.grammar import outside_code_grammar, outside_grammar
+from askalot_qml.z3.grammar import exponent_values, outside_code_grammar, outside_grammar
 
 ITEMS = frozenset({"q", "q1", "q2", "t", "c1", "c2", "r", "m", "g"})
 TEXTAREAS = frozenset({"t"})
 CHECKBOXES = frozenset({"c1", "c2"})
 RANGES = frozenset({"r", "m"})
+#: The items a power may be raised to (``exponent_values``).
+EXPONENTS = frozenset({"q"})
 
 
 def _judge(predicate: str) -> str | None:
@@ -69,6 +71,7 @@ def _judge(predicate: str) -> str | None:
         textareas=TEXTAREAS,
         checkboxes=CHECKBOXES,
         ranges=RANGES,
+        exponents=EXPONENTS,
     )
 
 
@@ -109,6 +112,8 @@ def _judge(predicate: str) -> str | None:
         "t.outcome and q.outcome > 1",
         "t.outcome in [1, 2]",
         "m.outcome[0][0] is None",
+        "r.outcome is None or r.outcome.low >= 1",
+        "2 ** q.outcome - 1 > 6",
         "g.outcome is not None and (g.outcome[1] is not None and g.outcome[1] > 1)",
     ],
 )
@@ -153,6 +158,11 @@ def test_a_verified_form_is_inside_the_grammar(predicate: str) -> None:
         ),
         ("v & (v - 1) == 0", "'&' on something other than Checkbox answers or a literal mask"),
         ("q.outcome ** 2 > 4", "the operator '**'"),
+        ("2 ** q1.outcome > 4", "the operator '**'"),
+        ("2 ** v > 4", "the operator '**'"),
+        ("4294967297 ** q.outcome > 4", "the operator '**'"),
+        ("2 ** (q.outcome + 1) > 4", "the operator '**'"),
+        ("q1.outcome ** q.outcome > 4", "the operator '**'"),
         ("q.outcome // v > 1", "'//' by something other than a positive whole-number literal"),
         ("q.outcome % 0 > 1", "'%' by something other than a positive whole-number literal"),
         ("q.outcome < None", "None outside a None test"),
@@ -226,6 +236,33 @@ def test_any_other_form_is_named(predicate: str, construct: str) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(
+    ("control", "values"),
+    [
+        ({"control": "Editbox", "min": 1, "max": 6}, (1, 2, 3, 4, 5, 6)),
+        ({"control": "Slider", "min": 0, "max": 15}, tuple(range(16))),
+        ({"control": "Radio", "labels": {1: "a", 4: "b"}}, (1, 4)),
+        ({"control": "Dropdown", "labels": {0: "a", 64: "b"}}, (0, 64)),
+        # More than 16 values, a negative one, one too large, and none known.
+        ({"control": "Editbox", "min": 0, "max": 16}, ()),
+        # A range too long for ``len()``, which raises past ``sys.maxsize``.
+        ({"control": "Editbox", "min": 0, "max": 10**20}, ()),
+        ({"control": "Editbox", "min": -(10**20), "max": 0}, ()),
+        ({"control": "Editbox", "min": -1, "max": 3}, ()),
+        ({"control": "Radio", "labels": {1: "a", 65: "b"}}, ()),
+        ({"control": "Editbox", "min": 0}, ()),
+        ({"control": "Editbox", "min": 3, "max": 1}, ()),
+        ({"control": "Checkbox", "labels": {1: "a", 2: "b"}}, ()),
+        ({"control": "Range", "min": 0, "max": 3}, ()),
+        ({"control": "Textarea"}, ()),
+    ],
+)
+def test_the_values_a_power_is_written_out_for(control: dict, values: tuple[int, ...]) -> None:
+    assert exponent_values({"id": "n", "kind": "Question", "input": control}) == values
+    assert exponent_values({"id": "n", "kind": "QuestionGroup", "input": control}) == ()
+
+
+@pytest.mark.unit
 def test_the_first_construct_in_reading_order_is_named() -> None:
     assert _judge("sum([q.outcome]) > 1 and (1 if v else 2) == 1") == "a call (sum)"
     assert _judge("(1 if v else 2) == 1 and sum([q.outcome]) > 1") == "a ternary"
@@ -247,6 +284,7 @@ def _judge_code(code: str, rebound: frozenset[str] = frozenset()) -> str | None:
         cells=CELLS,
         reserved=RESERVED,
         rebound=rebound,
+        exponents=EXPONENTS,
     )
 
 
@@ -276,6 +314,8 @@ def _judge_code(code: str, rebound: frozenset[str] = frozenset()) -> str | None:
         "q.outcome = w + 1",
         "mx.outcome[0][1] = w",
         "v = 0 if q.outcome is None else 1",
+        "if q.outcome is not None:\n    v = q.outcome",
+        "v = 2 ** q.outcome - 1",
         "if q.outcome > 1 and w:\n    v = 1\nelif not w:\n    v = 2\nelse:\n    pass",
         "pass",
     ],
@@ -327,6 +367,8 @@ def test_each_verified_code_form_is_inside_the_code_grammar(code: str) -> None:
         ("v = [i for i in range(3)]", "a comprehension"),
         ("v = (w := 1)", "an assignment expression (:=)"),
         ("v = w ** 2", "the operator '**'"),
+        ("v = 2 ** w", "the operator '**'"),
+        ("v = 2 ** q1.outcome", "the operator '**'"),
         ("v = w & 1", "the operator '&'"),
         ("v = w // w", "'//' by something other than a positive whole-number literal"),
         ("v = w % 0", "'%' by something other than a positive whole-number literal"),

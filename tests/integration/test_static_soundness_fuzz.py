@@ -51,6 +51,9 @@ codeBlocks write variables and answers in verified and unverified forms:
   QuestionGroup answer given in a Roster or a capped Group, empty or stored by code
 - accumulated dead code (on questionnaires of at most ``DEEP_ITEMS`` items)
   and "no valid completion" are held against the walks, and the seeds draw both
+- an idiom lane: codeBlocks that test an answer against ``None``, store text
+  into an item asked later or count a Roster mask with ``2 ** n``, on answers
+  that may be blank, read by a last gate and check
 - a blank lane: every scalar may be left blank, codeBlocks share variables,
   branch on an ordering of a possibly blank read and read an answer asked
   later; nothing is redrawn through a grammar, and a violation must be one a
@@ -108,6 +111,7 @@ from tests.helpers.soundness_fuzz import (
     controls_case,
     explore,
     fold_case,
+    idiom_case,
     known_blank,
     lane_digest,
     outside_case,
@@ -226,15 +230,15 @@ def test_the_block_lane_draws_gated_blocks_the_validator_verifies():
     """The CI seeds draw gated and checked blocks (the first one too), a
     block check on the block's own answer and code-written gates, every
     condition inside the grammar; walks skip whole blocks and the items get
-    every reachability verdict. No condition is skipped or inexact, but for
-    #2786: a variable stored under a None test in a codeBlock is inside the
-    code grammar and read inexactly. Once none is, the allowance goes."""
-    known = re.compile(r"^if .*\bis (not )?None\b")
+    every reachability verdict. No condition is skipped or inexact, one
+    reading a variable stored under a None test in a codeBlock (#2786)
+    included, which the seeds draw."""
+    none_test = re.compile(r"^if .*\bis (not )?None\b")
     drawn: set[str] = set()
     unexplained = {}
     outside = {}
     verdicts: set[str] = set()
-    gated = first_gated = checked = allowed = skipping = 0
+    gated = first_gated = checked = tested = skipping = 0
     for seed in range(100):
         c = block_case(seed)
         drawn |= census(c.doc)
@@ -252,11 +256,8 @@ def test_the_block_lane_draws_gated_blocks_the_validator_verifies():
                     if found is not None:
                         outside[(seed, owner["id"], condition["predicate"])] = found
         if left := unverified_conditions(c):
-            none_tested = any(known.search(item.get("codeBlock") or "") for item in c.doc["items"])
-            if none_tested and all(entry.endswith("inexact_condition") for entry in left):
-                allowed += 1
-            else:
-                unexplained[seed] = left
+            unexplained[seed] = left
+        tested += any(none_test.search(item.get("codeBlock") or "") for item in c.doc["items"])
         skipping += bool(explore(c).skipped)
         processor = ValidationProcessor(QMLState(copy.deepcopy(c.doc)))
         verdicts |= {
@@ -264,7 +265,7 @@ def test_the_block_lane_draws_gated_blocks_the_validator_verifies():
         }
     assert outside == {}
     assert unexplained == {}
-    assert allowed, "#2786 no longer reproduces: drop the allowance and close the issue"
+    assert tested >= 4
     assert drawn >= {"second_block", "block_condition", "codeBlock"}
     assert gated >= 50 and first_gated >= 10 and checked >= 10
     assert skipping >= 25
@@ -392,6 +393,38 @@ def test_the_verdicts_hold_on_answers_given_in_a_roster_or_a_capped_group(seed):
     assert check_lane(scoped_answer_case, seed, max_runs=20000) == []
 
 
+@pytest.mark.parametrize("seed", range(_LANE_CASES))
+def test_the_verdicts_hold_on_none_tests_text_stores_and_powers(seed):
+    """Every verdict on idiom case ``seed`` holds on every walk: a codeBlock's
+    None test, a text answer it stores first and a power of an answer claim
+    nothing a walk refutes."""
+    assert check_lane(idiom_case, seed, max_runs=4000) == []
+
+
+def test_the_idiom_lane_draws_every_form_and_its_verdicts():
+    """The CI seeds draw each statement of the lane and a Roster over a power,
+    and the validator claims through them: a text-answered item, impossible
+    and always-true checks. No None test of a codeBlock leaves a variable
+    unverified by its own form (#2786)."""
+    drawn: set[str] = set()
+    codes: set[str] = set()
+    findings: Counter[str] = Counter()
+    unheld = {}
+    for seed in range(200):
+        c = idiom_case(seed)
+        drawn |= c.drawn
+        codes |= {re.sub(r"\b[vw]\b", "x", item["codeBlock"]) for item in c.doc["items"] if item.get("codeBlock")}
+        issues = ValidationProcessor(QMLState(copy.deepcopy(c.doc))).to_issues()
+        findings.update(issue["type"] for issue in issues)
+        powers = any("**" in (item.get("codeBlock") or "") for item in c.doc["items"])
+        if not powers and any("the static model does not hold" in issue["message"] for issue in issues):
+            unheld[seed] = [issue["message"] for issue in issues]
+    assert drawn == {"none_test", "text_store", "power", "roster", "init_text"}
+    assert any('t.outcome = "hi"' in code for code in codes) and any(" is None" in code for code in codes)
+    assert min(findings[name] for name in ("code_answered_item", "infeasible_postcondition", "tautological_postcondition")) >= 5, findings
+    assert unheld == {}
+
+
 def test_the_scoped_answer_lane_draws_the_forms_it_holds():
     """The CI seeds draw every shape of answer in a Roster and in a capped
     Group, a store into an item's own answer that a later gate reads, and a
@@ -471,14 +504,14 @@ def test_the_roster_lane_walks_iterations_and_a_cap():
     """The CI seeds draw a Roster and a capped Group the loader stamped: the
     Roster's items are skipped when nothing is ticked and presented more than
     once when two keys are, a cap leaves a member out, and none of them is
-    ALWAYS. No condition is skipped or inexact, but for #2784: a None test of
-    a Roster item's or a capped member's answer is inside the grammar and
-    skipped. Once none is, the allowance goes. A Roster driven by a mask the
-    model cannot lower (#2942) is reported by name, and only such a one."""
-    known = re.compile(r"\b[pqcdf]\.outcome is (not )?None\b")
+    ALWAYS. No condition is skipped or inexact, a None test of a Roster
+    item's or a capped member's answer (#2784) included, which the seeds
+    draw. A Roster driven by a mask the model cannot lower (#2942) is
+    reported by name, and only such a one."""
+    none_test = re.compile(r"\b[pqcdf]\.outcome is (not )?None\b")
     drawn: set[str] = set()
     unexplained = {}
-    allowed = unticked = repeated = capped = driven = 0
+    tested = unticked = repeated = capped = driven = 0
     masks: Counter[str] = Counter()
     for seed in range(100):
         c = roster_case(seed)
@@ -488,17 +521,14 @@ def test_the_roster_lane_walks_iterations_and_a_cap():
         assert ("r1 iterateOver: skipped_condition" in left_out) == unlowered, (seed, left_out)
         if unlowered:
             masks[c.doc["blocks"][1]["iterateOver"]] += 1
-        for entry in left_out:
-            if entry.startswith("r1 "):
-                continue
-            item_id, _, rest = entry.partition(" ")
-            kind = rest.split(":")[0]
-            item = next(i for i in c.doc["items"] if i["id"] == item_id)
-            predicates = [p["predicate"] for p in item.get(kind) or []]
-            if entry.endswith("skipped_condition") and any(known.search(predicate) for predicate in predicates):
-                allowed += 1
-            else:
-                unexplained[(seed, entry)] = predicates
+        if entries := [entry for entry in left_out if not entry.startswith("r1 ")]:
+            unexplained[seed] = entries
+        tested += any(
+            none_test.search(condition["predicate"])
+            for item in c.doc["items"]
+            for kind in ("precondition", "postcondition")
+            for condition in item.get(kind) or []
+        )
         processor = ValidationProcessor(QMLState(copy.deepcopy(c.doc)))
         classes = processor.get_item_classifications()
         scoped = [i["id"] for i in c.doc["items"] if i.get("_roster_block_id") or i.get("_group_block_id")]
@@ -513,7 +543,7 @@ def test_the_roster_lane_walks_iterations_and_a_cap():
             repeated += twice.runs > once.runs
             capped += any(member in once.skipped for member in members)
     assert unexplained == {}
-    assert allowed, "#2784 no longer reproduces for Roster items and capped members: drop the allowance"
+    assert tested >= 5
     assert drawn >= {"roster", "capped_group", "control:Checkbox"}
     assert len(masks) == 2 and min(masks.values()) >= 10, masks
     assert unticked == driven and repeated >= 12 and capped >= 5, (driven, unticked, repeated, capped)
@@ -604,6 +634,7 @@ _PRECISION_LANES = {
     "presence_case": (presence_case, 8000),
     "scoped_answer_case": (scoped_answer_case, 20000),
     "blank_case": (blank_case, 600),
+    "idiom_case": (idiom_case, 4000),
 }
 _PRECISION_FLOORS = json.loads((_LANE_DIGESTS.parent / "precision.json").read_text())
 _PRECISION_SEEDS = range(60)
@@ -693,26 +724,22 @@ def test_the_validator_verifies_what_the_checkbox_lane_draws():
 
 
 def test_the_validator_verifies_what_the_compound_lane_draws():
-    """No condition of the compound lane is skipped or read inexactly, but
-    for #2784: a None test of a whole Range answer is inside the grammar and
-    skipped by the validator. Every condition left out is a skipped one that
-    holds that test itself (a gate holding it does not excuse the item's
-    check); once none is left out, the allowance goes."""
-    known = re.compile(r"\br\.outcome is (not )?None\b")
-    unexplained = {}
-    allowed = 0
+    """No condition of the compound lane is skipped or read inexactly, a None
+    test of a whole Range answer (#2784) included, which the seeds draw."""
+    left = {}
+    tested = 0
     for seed in range(200):
         c = compound_case(seed)
-        for entry in unverified_conditions(c):
-            owner, kind = entry.split(": ")[0].split(" ")
-            item = next(i for i in c.doc["items"] if i["id"] == owner)
-            predicates = [p["predicate"] for p in item.get(kind) or []]
-            if entry.endswith(": skipped_condition") and any(known.search(predicate) for predicate in predicates):
-                allowed += 1
-            else:
-                unexplained[(seed, entry)] = predicates
-    assert unexplained == {}
-    assert allowed, "#2784 no longer reproduces: drop the allowance and close the issue"
+        if found := unverified_conditions(c):
+            left[seed] = found
+        tested += any(
+            re.search(r"\br\.outcome is (not )?None\b", condition["predicate"])
+            for item in c.doc["items"]
+            for kind in ("precondition", "postcondition")
+            for condition in item.get(kind) or []
+        )
+    assert left == {}
+    assert tested >= 20
 
 
 def test_the_compound_lane_draws_ends_and_members_inside_the_grammar():
@@ -751,7 +778,7 @@ def test_the_compound_lane_draws_ends_and_members_inside_the_grammar():
 
 @pytest.mark.parametrize(
     "lane",
-    [case, outside_case, code_value_case, checkbox_case, compound_case, fold_case, block_case, controls_case, roster_case, presence_case, scoped_answer_case, blank_case],
+    [case, outside_case, code_value_case, checkbox_case, compound_case, fold_case, block_case, controls_case, roster_case, presence_case, scoped_answer_case, blank_case, idiom_case],
     ids=lambda lane: lane.__name__,
 )
 def test_a_lane_draws_the_questionnaires_its_digest_records(lane):

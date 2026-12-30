@@ -15,11 +15,11 @@ import ast
 import logging
 import operator
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Any
 
 from babel import Locale, UnknownLocaleError
-from z3 import And, Bool, Not, Solver, sat
+from z3 import And, Bool, Implies, Not, Solver, sat
 
 from askalot_qml.core import display_text
 from askalot_qml.core.asking_order import (
@@ -45,6 +45,7 @@ from askalot_qml.models.qml_state import Condition, QMLState, QuestionnaireItem
 from askalot_qml.predicate_ast import (
     MAX_UNFOLDED_VALUES,
     name_reads,
+    none_test_of,
     none_test_operands,
     none_tested_outcomes,
     outcome_reads,
@@ -297,6 +298,61 @@ def _assignment_guard(tree: ast.Module, name: str) -> ast.expr | None:
     if not guards:
         return None
     return guards[0] if len(guards) == 1 else ast.BoolOp(op=ast.Or(), values=guards)
+
+
+def _certainly_binds(tree: ast.Module, name: str, answered: str | None, numbers: Collection[str]) -> bool:
+    """Whether a codeBlock certainly binds *name*: every statement is a plain
+    assignment that cannot raise, so none stops the block. A value is an
+    integer, a whole answer as it stands (a ``None`` too), an end of the
+    ``answered`` item's Range, or a sum, difference or product of integers and
+    the ``answered`` item's answer when that is a number (``numbers``). Any
+    other answer in arithmetic may be missing; ``answered`` is ``None`` when
+    the block's own item may have been left blank."""
+
+    def is_number(node: ast.expr) -> bool:
+        if isinstance(node, ast.BinOp):
+            return isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)) and is_number(node.left) and is_number(node.right)
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int
+        return answered in numbers and outcome_ref_name(node) == answered
+
+    def cannot_raise(node: ast.expr) -> bool:
+        if isinstance(node, ast.Attribute) and node.attr in ("low", "high"):
+            return answered is not None and outcome_ref_name(node.value) == answered
+        return outcome_ref_name(node) is not None or is_number(node)
+
+    return name in _definitely_assigned(tree.body) and all(
+        isinstance(st, ast.Assign)
+        and all(isinstance(target, ast.Name) for target in st.targets)
+        and cannot_raise(st.value)
+        for st in tree.body
+    )
+
+
+def _parsed_condition(condition: Mapping[str, Any]) -> ast.expr | None:
+    """The predicate of *condition*, or None when it does not parse."""
+    try:
+        return ast.parse(condition.get("predicate") or "True", mode="eval").body
+    except SyntaxError:
+        return None
+
+
+def _operands_before(condition: ast.expr, name: str, *, gate: bool) -> list[dict[str, Any]]:
+    """What the operands of a top-level ``and`` / ``or`` say where the first
+    one reading *name* is evaluated, each as a condition of its own: one before
+    it in an ``and`` held, one in an ``or`` did not. Only a None test says so in
+    an ``or``, or in a check (not *gate*): the runtime reads on past any other
+    operand a blank answer left undecided."""
+    before: list[dict[str, Any]] = []
+    if isinstance(condition, ast.BoolOp):
+        every = isinstance(condition.op, ast.And)
+        for operand in condition.values:
+            if name in _free_reads(operand):
+                break
+            if none_test_of(operand) is not None or (every and gate):
+                said = operand if every else ast.UnaryOp(op=ast.Not(), operand=operand)
+                before.append({"predicate": ast.unparse(said)})
+    return before
 
 
 def _free_reads(tree: ast.AST) -> set[str]:
@@ -1563,8 +1619,9 @@ class ValidationProcessor:
             ),
             "suggestion": (
                 "Drive the Roster with a Checkbox answer ('iterateOver: q.outcome'), or with a variable a "
-                "codeBlock sets by plain assignments and arithmetic. For a count, write the mask of each "
-                "count out: 'mask = 1 if q.outcome == 1 else 3 if q.outcome == 2 else 0'."
+                "codeBlock sets by plain assignments and arithmetic. For a count with at most 16 possible "
+                "answers, use '2 ** q.outcome - 1', or write the mask of each count out: "
+                "'mask = 1 if q.outcome == 1 else 3 if q.outcome == 2 else 0'."
             ),
         }
 
@@ -1990,8 +2047,10 @@ class ValidationProcessor:
         solver = Solver(ctx=builder.ctx)
         solver.add(builder.get_reachability_base())
 
-        def is_guaranteed(owner_id: str, referenced: str) -> bool:
+        def is_guaranteed(owner_id: str, referenced: str, before: list[dict[str, Any]]) -> bool:
             """Is ``referenced`` asked on every path that reaches ``owner_id``?
+            ``before``: the owner's preconditions that held before the
+            reading condition is evaluated.
 
             A solver failure answers True — the finding is dropped rather than
             asserted on evidence the solver never produced. Reporting a gate as
@@ -2006,9 +2065,18 @@ class ValidationProcessor:
                 )
                 if not owner_exact:
                     return True
+                referenced_gate = builder.compile_conditions(referenced, _gate(referenced), kind="precondition")
                 solver.push()
                 solver.add(owner_gate)
-                solver.add(Not(builder.compile_conditions(referenced, _gate(referenced), kind="precondition")))
+                solver.add(Not(referenced_gate))
+                # An earlier precondition that finds ``referenced`` answered is a
+                # guard: it holds only where ``referenced`` was asked. A later one
+                # guards nothing, since the read raises before it is evaluated.
+                held = builder.compile_conditions(owner_id, before, kind="precondition")
+                solver.add(held)
+                for answered, read in builder.answered_reads(held):
+                    if read == referenced:
+                        solver.add(Implies(answered, referenced_gate))
                 # Not ``== unsat``: an undecided check (#2561) claims nothing,
                 # so it must not report the reference as unsafe.
                 answer = builder.solver_budget.check(solver, item_id=owner_id, what="reference_safety") != sat
@@ -2046,7 +2114,8 @@ class ValidationProcessor:
                             continue  # undefined_name lint owns this case
                         if (declared_by, predicate, referenced) in reported:
                             continue
-                        if is_guaranteed(owner_id, referenced):
+                        before = _gate(owner_id)[:idx] if kind == "preconditions" else _gate(owner_id)
+                        if is_guaranteed(owner_id, referenced, before):
                             continue
                         reported.add((declared_by, predicate, referenced))
                         condition_kind = kind[:-1]  # 'preconditions' -> 'precondition'
@@ -2198,8 +2267,15 @@ class ValidationProcessor:
                     # A Roster or capped-Group member runs only where its pass
                     # or the draw reaches it, which no gate states: it may not
                     # run at all, so it guarantees no assignment.
-                    runs[item_id, name] = And(runs[item_id, name], Bool(f"drawn@{item_id}", builder.ctx))
+                    runs[item_id, name] = And(runs[item_id, name], drawn(item_id))
             return runs[item_id, name]
+
+        def drawn(item_id: str) -> Any:
+            return Bool(f"drawn@{item_id}", builder.ctx)
+
+        def asked(item_id: str) -> Any:
+            """Where the walk asked ``item_id``, so where its codeBlock ran."""
+            return gate(item_id) if builder._plain_writer(item_id) else And(gate(item_id), drawn(item_id))
 
         # The Z3 lowering drops a predicate it cannot express whole (#1164: one
         # unlowerable operand of ``str(q.outcome) == '9' and …`` drops the whole
@@ -2232,8 +2308,9 @@ class ValidationProcessor:
                 exact_gates[item_id] = exact
             return exact_gates[item_id]
 
-        def readable_unassigned(reader: str, name: str) -> bool:
+        def readable_unassigned(reader: str, name: str, before: list[dict[str, Any]]) -> bool:
             """Can a respondent reach *reader* with no earlier assigner of *name* run?
+            ``before``: the conditions that held before the read.
             A solver failure, or a reader gate Z3 cannot fully express, answers
             False — no finding on evidence the solver never produced."""
             if not gate_is_exact(reader):
@@ -2242,9 +2319,26 @@ class ValidationProcessor:
                 solver.push()
                 try:
                     solver.add(gate(reader))
-                    for assigner in assigners[name]:
-                        if order[assigner] < order[reader]:
-                            solver.add(Not(ran(assigner, name)))
+                    held = builder.compile_conditions(reader, before, kind="precondition")
+                    earlier = [assigner for assigner in assigners[name] if order[assigner] < order[reader]]
+                    solver.add(held)
+                    solver.add([Not(ran(assigner, name)) for assigner in earlier])
+                    # A precondition that finds an assigner answered holds only
+                    # where that item was asked, so its codeBlock ran. That says
+                    # the name is bound only for a block that certainly binds it.
+                    # An assigner's own gate says it too: one asked where another
+                    # is unanswered (``w.outcome is None``) covers what that left,
+                    # when its gate lowered whole and its block certainly binds
+                    # the name too, its own answer left blank included.
+                    covering = [
+                        ran(assigner, name)
+                        for assigner in earlier
+                        if gate_is_exact(assigner) and _certainly_binds(code_trees[assigner], name, None, builder.item_vars)
+                    ]
+                    for formula in (held, *covering):
+                        for answered, read in builder.answered_reads(formula):
+                            if read in assigners[name] and _certainly_binds(code_trees[read], name, read, builder.item_vars):
+                                solver.add(Implies(answered, asked(read)))
                     return builder.solver_budget.check(solver, item_id=reader, what="uninitialized_read") == sat
                 finally:
                     solver.pop()
@@ -2254,6 +2348,61 @@ class ValidationProcessor:
                     exc_info=True,
                 )
                 return False
+
+        # CodeBlocks and conditions whose reads the builder's lowering has to
+        # settle: they test an answer against ``None`` or count with a power, or
+        # read a variable such a block sets. They are verified, so no
+        # ``inexact_condition`` stands on a condition that reads an unset variable.
+        followed: set[str] = set()
+        followed_names: set[str] = set()
+
+        def follows(tree: ast.AST) -> bool:
+            return (
+                bool(none_test_operands(tree) or name_reads(tree) & followed_names)
+                or any(isinstance(node, ast.Pow) for node in ast.walk(tree))
+            )
+
+        for item_id in sorted(code_trees, key=order.__getitem__):
+            tree = code_trees[item_id]
+            if follows(tree):
+                followed.add(item_id)
+                followed_names |= own_bound[item_id]
+
+        def left_unset(reader: str, name: str, before: list[dict[str, Any]], condition: tuple[str, dict] | None) -> bool:
+            """Can the read of *name* follow codeBlocks that all left it unset?
+            ``_assignment_guard`` counts a None-tested branch, and a block that may
+            stop part-way, as assigning; where a form ``follows`` names is
+            involved each earlier block is judged by the builder's own lowering
+            (``binds_when``).
+            Where that cannot tell, a ``condition`` (its kind and itself) is
+            reported unless it is already left out as unverified; a codeBlock's
+            read (``None``) is not."""
+            earlier = [a for a in assigners[name] if order[a] < order[reader]]
+            own = [*builder.item_details[reader]["preconditions"], *builder.item_details[reader]["postconditions"]]
+            if followed.isdisjoint(earlier) and not (
+                condition is not None and any(follows(tree) for c in own if (tree := _parsed_condition(c)) is not None)
+            ):
+                return False
+            held, exact = builder.compile_conditions_exactly(reader, before, kind="precondition")
+            if not exact or (
+                condition is not None
+                and not builder.compile_conditions_exactly(reader, [condition[1]], kind=condition[0])[1]
+            ):
+                return False
+            bound = {a: builder.binds_when(a, name) for a in earlier}
+            if condition is None and None in bound.values():
+                return False
+            ran_and_bound = [And(asked(a), when) for a, when in bound.items() if when is not None]
+            world = Solver(ctx=builder.ctx)
+            world.add(builder.get_full_base(), held, *(Not(formula) for formula in ran_and_bound))
+            for formula in (held, *ran_and_bound):
+                for answered, read in builder.answered_reads(formula):
+                    if (known := builder.answered_by_world(read, skippable=True)) is not None:
+                        world.add(answered == known)
+            for item_id in builder.item_details:
+                if builder._plain_writer(item_id) and order.get(item_id, len(order)) < order[reader]:
+                    world.add(Bool(f"skipped@{item_id}", builder.ctx) == Not(gate(item_id)))
+            return builder.solver_budget.check(world, item_id=reader, what="uninitialized_read") == sat
 
         # What the runtime does with the NameError depends on where the read is
         # (FlowProcessor._UNEVALUATABLE_CONDITION_POLICY and _execute_code_block).
@@ -2274,29 +2423,43 @@ class ValidationProcessor:
             if reader not in order:
                 continue
             details = builder.item_details[reader]
-            # variable -> [(site kind, declaring item or block, scope word)]
-            sites: dict[str, list[tuple[str, str, str]]] = {}
+            # variable -> {(site kind, declaring item or block, scope word):
+            # per condition reading it there, what held before that read, and the
+            # condition with its kind (None for a codeBlock)}
+            sites: dict[str, dict[tuple[str, str, str], list[tuple[list[dict[str, Any]], tuple[str, dict] | None]]]] = {}
+            gate_conditions = details.get("preconditions") or []
             for kind in ("precondition", "postcondition"):
                 for idx, condition in enumerate(details.get(f"{kind}s") or []):
                     predicate = condition.get("predicate", "")
                     if not predicate:
                         continue
                     try:
-                        names = _free_reads(ast.parse(predicate, mode="eval"))
+                        tree = ast.parse(predicate, mode="eval")
                     except SyntaxError:
                         continue
                     site = (kind, *builder.condition_owner(reader, kind, idx))
-                    for name in names & candidates:
-                        sites.setdefault(name, []).append(site)
+                    for name in _free_reads(tree) & candidates:
+                        gated = kind == "precondition"
+                        before = [
+                            *(gate_conditions[:idx] if gated else gate_conditions),
+                            *_operands_before(tree.body, name, gate=gated),
+                        ]
+                        sites.setdefault(name, {}).setdefault(site, []).append((before, (kind, condition)))
             if reader in code_trees:
                 for name in (_free_reads(code_trees[reader]) - own_bound[reader]) & candidates:
-                    sites.setdefault(name, []).append(("codeBlock", reader, "item"))
+                    sites.setdefault(name, {}).setdefault(("codeBlock", reader, "item"), [(gate_conditions, None)])
 
             for name in sorted(sites):
                 pending = [
-                    s for s in dict.fromkeys(sites[name]) if (s[1], s[0], name) not in reported
+                    site
+                    for site, reads in sites[name].items()
+                    if (site[1], site[0], name) not in reported
+                    and any(
+                        readable_unassigned(reader, name, before) or left_unset(reader, name, before, condition)
+                        for before, condition in reads
+                    )
                 ]
-                if not pending or not readable_unassigned(reader, name):
+                if not pending:
                     continue
                 later = sorted(a for a in assigners[name] if order[a] >= order[reader])
                 earlier = sorted(a for a in assigners[name] if order[a] < order[reader])

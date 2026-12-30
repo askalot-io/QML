@@ -34,8 +34,9 @@ primitive:
 - Bit-guard keying: `present(item, K) ⇔ (E / K) % 2 == 1` (literal
   power-of-2 mask K — linear int, no BitVec).
 - Classification-safety: a bit-unset iteration is NOT NEVER / dead-code.
-- A mask the model cannot lower (``2 ** n - 1``, a comprehension whose length
-  depends on an answer, a variable a loop computes) claims no ALWAYS and gives
+- A mask the model cannot lower (``2 ** n - 1`` where ``n`` takes more than 16
+  values or a negative one, a comprehension whose length depends on an
+  answer, a variable a loop computes) claims no ALWAYS and gives
   one warning naming the Roster (#2942); one it lowers gives none, and an
   impossible inner gate stays NEVER under either.
 - Timing-shape: constraint count scales ~linearly with `len(labels)`.
@@ -483,9 +484,11 @@ def _roster_warnings(processor: ValidationProcessor) -> list[tuple[str, str]]:
 @pytest.mark.parametrize(
     ("mask", "driver", "code", "construct"),
     [
-        # One case per early exit of the unroll: an operator, and a
+        # One case per early exit of the unroll: an operator (a power by an
+        # answer with more values than it is written out for), and a
         # comprehension whose length depends on an answer.
-        ("2 ** n.outcome - 1", _COUNT, None, "the operator '**'"),
+        ("2 ** n.outcome - 1", {"control": "Editbox", "min": 0, "max": 16}, None, "the operator '**'"),
+        ("2 ** n.outcome - 1", {"control": "Editbox", "min": -1, "max": 3}, None, "the operator '**'"),
         ("sum([k for k in [1, 2, 4] if n.outcome == 1])", _FLAG, None, "a call (sum)"),
         # Lowered as an Int, but no code form the model verifies made it.
         ("m", _COUNT, "for i in range(3):\n    m += 1", "'m' (computed with a for loop)"),
@@ -513,11 +516,16 @@ def test_a_mask_the_model_cannot_lower_claims_no_always(mask, driver, code, cons
     [
         ("n.outcome", {"control": "Checkbox", "labels": {1: "a", 2: "b", 4: "c"}}, None),
         ("n.outcome * 2 + 1", _COUNT, None),
+        # A count's mask, written out per value (#3090): off the answer, at the
+        # widest range it is written out for, and through a variable.
+        ("2 ** n.outcome - 1", _COUNT, None),
+        ("2 ** n.outcome - 1", {"control": "Editbox", "min": 0, "max": 15}, None),
+        ("m", _COUNT, "m = 2 ** n.outcome - 1"),
         ("m", _COUNT, "m = 1 if n.outcome == 1 else 3 if n.outcome == 2 else 7 if n.outcome == 3 else 0"),
     ],
 )
 def test_a_mask_the_model_lowers_gives_no_warning(mask, driver, code):
-    """The last case is the rewrite the warning suggests for a count."""
+    """The last case spells a count's mask out by hand."""
     processor = _driven_by(mask, driver, code=code)
 
     # Lowered, not merely unreported.
@@ -553,6 +561,52 @@ def test_a_mask_inside_the_grammar_names_what_did_not_lower(mask, shape, named):
     (warning,) = [i for i in processor.to_issues() if i["item_id"] == "people"]
     assert warning["type"] == "skipped_condition"
     assert f"because it uses {named}, which" in warning["message"]
+
+
+@pytest.mark.unit
+@pytest.mark.z3
+@pytest.mark.parametrize(
+    "scope",
+    [
+        {"kind": "Roster", "iterateOver": "x.outcome", "labels": {1: "one", 2: "two"}},
+        {"kind": "Group", "count": 1},
+    ],
+    ids=["roster_item", "capped_member"],
+)
+def test_a_none_test_of_a_scoped_answer_is_verified(scope):
+    """#2784: a None test of a Roster item's or a capped member's answer finds
+    an impossible gate after the block and an impossible check inside it, and
+    a gate that holds with and without an answer is always open."""
+    radio = {"control": "Radio", "labels": {1: "yes", 2: "no"}}
+
+    def ask(item: str, **extra) -> dict:
+        return {"id": item, "kind": "Question", "title": item, "input": radio, **extra}
+
+    def when(predicate: str) -> list[dict]:
+        return [{"predicate": predicate}]
+
+    blocks = [
+        {"id": "b1", "kind": "Group", "title": "B", "items": [
+            ask("x", input={"control": "Checkbox", "labels": {1: "one", 2: "two"}})
+        ]},
+        {"id": "s", "title": "S", **scope, "items": [
+            ask("p"), ask("q", postcondition=when("q.outcome is not None and q.outcome == 9"))
+        ]},
+        {"id": "b2", "kind": "Group", "title": "E", "items": [
+            ask("never", precondition=when("p.outcome is not None and p.outcome == 9")),
+            ask("always", precondition=when("p.outcome is None or p.outcome <= 2")),
+            ask("some", precondition=when("p.outcome is None or p.outcome == 1")),
+        ]},
+    ]
+    source = yaml.safe_dump({"qmlVersion": "2.0", "questionnaire": {"title": "t", "blocks": blocks}}, sort_keys=False)
+    processor = ValidationProcessor(QMLState(QMLLoader().load_from_string(source)))
+
+    classes = processor.get_item_classifications()
+    assert {i: classes[i]["precondition"]["status"] for i in ("never", "always", "some")} == {
+        "never": "NEVER", "always": "ALWAYS", "some": "CONDITIONAL"
+    }
+    assert classes["q"]["postcondition"]["invariant"] == "INFEASIBLE"
+    assert "skipped_condition" not in {i["type"] for i in processor.to_issues()}
 
 
 @pytest.mark.unit

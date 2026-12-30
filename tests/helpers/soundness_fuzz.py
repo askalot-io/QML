@@ -505,7 +505,7 @@ OUTSIDE_WRITES: dict[str, list[str]] = {
     "item_method": ["{q}.from_outcome({n})"],
     "alias": ['al = {q}\nal.outcome = "x"', "{x} = {q}"],
     "text_store": ['{q}.outcome = "x"', '{p}.outcome = "x"\n{x} = 1 if {p}.outcome * 0 != 0 else 0'],
-    "power": ["{x} = 2 ** {r}", "{x} **= 2", "{q}.outcome **= 2"],
+    "power": ["{x} = 2 ** {y}", "{x} **= 2", "{q}.outcome **= 2"],
     "match_capture": ["match {r}:\n    case captured:\n        {x} = captured"],
     "builtin_name": ["len = {n}\n{x} = len"],
     "loop": ["for i in range(2):\n    {x} = {x} + 1"],
@@ -1243,10 +1243,11 @@ def check_controls(seed: int) -> list[str]:
 
 
 #: Roster masks the model cannot lower (#2942): the expression over ``n``, the
-#: control of ``n`` and the answers tried. The first counts people; the
+#: control of ``n`` and the answers tried. The first counts people, with more
+#: answers than a power is written out for (``grammar.MAX_EXPONENT_VALUES``); the
 #: comprehension's length depends on an answer, so no fold writes it out.
 _UNLOWERED_MASKS: list[tuple[str, dict[str, Any], list[Any]]] = [
-    ("2 ** n.outcome - 1", {"control": "Editbox", "min": 0, "max": 2}, [0, 2]),
+    ("2 ** n.outcome - 1", {"control": "Editbox", "min": 0, "max": 16}, [0, 2]),
     ("sum([k for k in [1, 2, 4] if n.outcome == 1])", {"control": "Radio", "labels": {0: "no", 1: "yes"}}, [0, 1]),
 ]
 
@@ -1475,6 +1476,146 @@ def scoped_answer_case(seed: int) -> Case:
             entry["codeBlock"] = f"{stored}.outcome = {rng.choice([1, 2, 3])}"
         doc["items"].append(entry)
     return Case(seed, _loaded(doc), {item: list(_SCOPED_ANSWERS[shapes[item]][2]) for item in order})
+
+
+#: codeBlock statements of the idiom lane by what they draw, ``{x}`` / ``{y}``
+#: variables, ``{p}`` an item asked no later than the block, ``{k}`` a literal and
+#: ``t`` an item asked after it: None tests of an answer that guard, choose
+#: or follow a store (#2786), text stored into the later item for certain, under a
+#: test, taken back, or beside a statement that may stop the block (#2764), and
+#: a Roster mask counted by ``n`` (#3090).
+_IDIOMS: dict[str, list[str]] = {
+    "none_test": [
+        "if {p}.outcome is None:\n    {x} = {k}",
+        "if {p}.outcome is None:\n    {x} = {k}\nelse:\n    {x} = {p}.outcome + 1",
+        "if {p}.outcome is not None:\n    {x} = {p}.outcome",
+        "if not ({p}.outcome is None):\n    if {p}.outcome > 1:\n        {x} = 3",
+        "if {p}.outcome is None or {p}.outcome == 1:\n    {x} = {k}\nelse:\n    {y} = {p}.outcome",
+        "if {p}.outcome is not None and {p}.outcome > 1:\n    {x} = {p}.outcome",
+        "{x} = {p}.outcome if {p}.outcome is not None else {k}",
+        "{x} = {p}.outcome if {p}.outcome is None else {k}",
+        "{x} = int({p}.outcome is None)",
+        "{p}.outcome = {k}\nif {p}.outcome is None:\n    {x} = 3",
+        "if {p}.outcome is None:\n    {p}.outcome = 1\nif {p}.outcome is None:\n    {x} = 3",
+    ],
+    "text_store": [
+        't.outcome = "hi"',
+        't.outcome = "hi"',
+        't.outcome = ""',
+        '{x} = {k}\nt.outcome = "hi"\n{y} = {p}.outcome + 1',
+        '{x} = {p}.outcome + 1\nt.outcome = "hi"',
+        'if {p}.outcome == 1:\n    t.outcome = "hi"',
+        't.outcome = "hi"\nt.outcome = None',
+        't.outcome = "hi"\nt.from_outcome(None)',
+        'al = t\nt.outcome = "hi"\nal.outcome = None',
+        't.outcome = None',
+        't.outcome = "hi"\n{x} = 1 // 0',
+    ],
+    "power": ["{x} = 2 ** n.outcome - 1", "{x} = 3 ** n.outcome", "{y} = 2 ** n.outcome\n{x} = {y} - 1"],
+}
+
+
+def idiom_case(seed: int) -> Case:
+    """The idiom questionnaire of ``seed``: a count ``n`` (0 to 2) and a Radio
+    ``a``, either of which may be left blank, ``a`` maybe gated on ``n``; a
+    Radio ``h``; one or two statements of ``_IDIOMS`` on the codeBlocks of
+    ``a`` and ``h``; an item ``t`` such a block may answer first, maybe gated;
+    on some seeds a Roster over the mask ``2 ** n.outcome - 1``; and a last
+    Radio ``z`` gated and checked on the variables, the answers, a power of
+    ``n`` and, where a Roster was asked, None tests of its item. codeInit sets
+    ``t`` to the text itself on some seeds."""
+    rng = random.Random(f"idiom:{seed}")
+    editbox = {"control": "Editbox", "min": 0, "max": 2}
+    radio = {"control": "Radio", "labels": {1: "one", 2: "two"}}
+    roster = rng.random() < 0.3
+    drawn: set[str] = set()
+
+    def question(item: str, control: dict[str, Any], block: str = "b1", **extra: Any) -> dict[str, Any]:
+        return {"id": item, "blockId": block, "kind": "Question", "title": item, "input": copy.deepcopy(control), **extra}
+
+    def condition(reads: list[str]) -> str:
+        def atom() -> str:
+            item = rng.choice(reads)
+            return rng.choice(
+                [
+                    f"v {rng.choice(['==', '!=', '>', '<'])} {rng.choice(_LITERALS)}",
+                    f"w {rng.choice(['==', '!=', '>', '<'])} {rng.choice(_LITERALS)}",
+                    f"v == {rng.choice(_LITERALS)} and w == {rng.choice(_LITERALS)}",
+                    # True of a ``None`` alone.
+                    rng.choice(["not v and v != 0", "not w and w != 0"]),
+                    f"2 ** n.outcome {rng.choice(['==', '>', '<'])} {rng.choice(['1', '2', '3', '5'])}",
+                    f"{item}.outcome is None or {item}.outcome > {rng.choice(_NUMBERS)}",
+                    f"{item}.outcome is not None and {item}.outcome == {rng.choice(_LITERALS)}",
+                ]
+            )
+
+        return atom() if rng.random() < 0.7 else f"({atom()}) or ({atom()})"
+
+    n = question("n", editbox)
+    a = question("a", radio)
+    h = question("h", radio)
+    t = question("t", {"control": "Textarea"} if rng.random() < 0.6 else radio)
+    if rng.random() < 0.4:
+        a["precondition"] = [{"predicate": rng.choice(["n.outcome == 1", "n.outcome is not None", "2 ** n.outcome > 1"])}]
+    if rng.random() < 0.3:
+        h["precondition"] = [{"predicate": rng.choice(["n.outcome != 1", "a.outcome is None"])}]
+    if rng.random() < 0.3:
+        t["precondition"] = [{"predicate": rng.choice(["n.outcome == 2", "a.outcome == 1"])}]
+    for host, asked in ((a, ["n", "a"]), (h, ["n", "a", "h"])):
+        units = []
+        for _ in range(rng.choice([0, 1, 1, 2])):
+            category = rng.choice(["none_test", "none_test", "text_store", "power"])
+            drawn.add(category)
+            x, y = rng.sample(_VARIABLES, 2)
+            units.append(rng.choice(_IDIOMS[category]).format(x=x, y=y, p=rng.choice(asked), k=rng.choice(_LITERALS)))
+        if units:
+            host["codeBlock"] = "\n".join(units)
+    # On some seeds the last block is one statement whose effect the gate of
+    # ``z``, or codeInit's own text, is there to see: drawn apart, they seldom meet.
+    aimed = rng.choice(["plain_none", "init_text"]) if rng.random() < 0.2 else None
+    if aimed == "plain_none":
+        h["codeBlock"] = "v = {p}.outcome if {p}.outcome is None else {k}".format(p=rng.choice(["n", "a"]), k=rng.choice(_NUMBERS))
+        h.pop("precondition", None)
+    elif aimed == "init_text":
+        a.pop("codeBlock", None)
+        h["codeBlock"] = 't.outcome = "hi"'
+        h.pop("precondition", None)
+    items = [n, a, h, t]
+    blocks = [{"id": "b1", "kind": "Group", "title": "B"}]
+    answers: dict[str, list[Any]] = {
+        "n": [None, 0, 1, 2],
+        "a": [None, 1, 2],
+        "h": [1],
+        "t": ["a"] if t["input"]["control"] == "Textarea" else [1],
+        "z": [1],
+    }
+    reads = ["n", "a"]
+    if roster:
+        drawn.add("roster")
+        blocks.append(
+            {"id": "r1", "kind": "Roster", "title": "R", "iterateOver": "2 ** n.outcome - 1", "labels": {1: "o", 2: "t"}}
+        )
+        items.append(question("p", radio, "r1"))
+        answers["p"] = [1, 2]
+        reads = ["p", "p", "n"]
+    blocks.append({"id": "b9", "kind": "Group", "title": "Z"})
+    z = question("z", radio, "b9")
+    if aimed == "plain_none":
+        z["precondition"] = [{"predicate": "not v and v != 0"}]
+    elif rng.random() < 0.5:
+        z["precondition"] = [{"predicate": condition(reads)}]
+    if rng.random() < 0.7:
+        z["postcondition"] = [{"predicate": condition(reads), "hint": "h"}]
+    items.append(z)
+    # A variable no codeBlock assigns is frozen at its codeInit constant.
+    n["codeBlock"] = "v += 0\nw += 0"
+    init = ["v = 0", "w = 0"]
+    if aimed == "init_text" or rng.random() < 0.1:
+        # The baseline a later store of the same text does not change.
+        init.append(rng.choice(['t.from_outcome("hi")', 't.outcome = "hi"', 'al = t\nal.from_outcome("hi")']))
+        drawn.add("init_text")
+    doc = {"title": f"idioms {seed}", "codeInit": "\n".join(init), "blocks": blocks, "items": items}
+    return Case(seed, _loaded(doc), answers, drawn=drawn)
 
 
 def _loaded(doc: dict[str, Any]) -> dict[str, Any]:

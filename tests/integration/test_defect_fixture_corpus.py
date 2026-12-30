@@ -381,7 +381,7 @@ class TestACheckAppliesOnlyWhereItsItemIsPresented:
             # A negative mask is refused, though its low bits are set.
             [("iterateOver: x.outcome", "iterateOver: '-1'")],
             # A mask the model cannot lower says nothing of when it is empty.
-            [("iterateOver: x.outcome", "iterateOver: 2 ** x.outcome - 1")],
+            [("iterateOver: x.outcome", "iterateOver: max(x.outcome, 0)")],
         ],
         ids=["blank", "empty", "undeclared-key", "undeclared-gap", "negative", "unlowered"],
     )
