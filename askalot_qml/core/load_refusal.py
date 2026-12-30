@@ -2,8 +2,8 @@
 
 Three kinds of load fault are the author's to fix and have words for it: text
 that is not YAML, a document the schema refuses, and the loader's own
-``ValueError``, which is a sentence written for the author. Everything else (a
-bug, a failed read under a content source, a library's own kind of ``ValueError``)
+``StatedValueError``, which is a sentence written for the author. Everything else (a
+bug, a failed read under a content source, a library's ``ValueError``)
 is nobody's sentence: it can quote a database or a path, so ``load_refusal``
 answers ``None`` and the caller logs it.
 
@@ -18,6 +18,8 @@ import re
 
 import yaml
 from jsonschema import ValidationError
+
+from ..refusals import is_marked_refusal
 
 #: A quoted fragment of a PyYAML problem that is not a ``<token class>``: text
 #: the parser copied out of the file (an alias name, a tag, a stray character).
@@ -78,8 +80,7 @@ def load_refusal(error: BaseException) -> str | None:
     if isinstance(error, ValidationError):
         path = " → ".join(str(part) for part in error.absolute_path) or "root"
         return f"the QML schema refuses it at '{path}': {error.message}"
-    ours = type(error) is ValueError or type(error).__module__.startswith("askalot_")
-    if isinstance(error, ValueError) and ours:
+    if is_marked_refusal(error):
         # The argument, not ``str(error)``: a ``Sentence`` keeps what translates it.
         said = error.args[0] if error.args else None
         return said if isinstance(said, str) else str(error)

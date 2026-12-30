@@ -47,6 +47,7 @@ from askalot_qml.predicate_ast import (
     outcome_reads,
     parse_condition,
 )
+from askalot_qml.refusals import error_class_name
 
 # What the engine does with a condition it could not evaluate (#168, #658).
 #
@@ -262,7 +263,7 @@ def _error_facts(error: BaseException) -> tuple[str, int | None]:
         if tb.tb_frame.f_code.co_filename == "<string>":
             line = tb.tb_lineno
         tb = tb.tb_next
-    return type(cause).__name__, line
+    return error_class_name(cause), line
 
 
 # The third truth value: a part of a condition that reads an unanswered item.

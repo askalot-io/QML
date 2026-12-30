@@ -45,6 +45,8 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
+from ..refusals import StatedValueError
+
 # Controls whose outcome is intentional free text — never coerced to a number.
 _TEXT_CONTROLS = frozenset({"textarea"})
 
@@ -112,7 +114,7 @@ def range_pair(value: Any) -> list[int | float]:
     """
     if not isinstance(value, list) or len(value) != 2:
         size = f" of {len(value)}" if isinstance(value, list) else ""
-        raise ValueError(
+        raise StatedValueError(
             f"a Range answer must be a list [low, high]; got a {type(value).__name__}{size}"
         )
     ends = [coerce_scalar(end, "Range") for end in value]
@@ -124,12 +126,12 @@ def range_pair(value: Any) -> list[int | float]:
             or not isinstance(end, (int, float))
             or (isinstance(end, float) and not math.isfinite(end))
         ):
-            raise ValueError(
+            raise StatedValueError(
                 f"a Range answer's ends must be finite numbers; got a {type(end).__name__}"
             )
     low, high = ends
     if low > high:
-        raise ValueError("a Range answer's low end exceeds its high end")
+        raise StatedValueError("a Range answer's low end exceeds its high end")
     return ends
 
 

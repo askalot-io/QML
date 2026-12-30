@@ -119,6 +119,8 @@ from typing import Any
 
 from askalot_qml.core.asking_order import code_read_names
 
+from ..refusals import StatedValueError
+
 OPEN = "{{"
 CLOSE = "}}"
 
@@ -143,7 +145,7 @@ _UNSHOWN_NAMES = frozenset({"print"})
 MASK = "…"
 
 
-class DisplayTextError(ValueError):
+class DisplayTextError(StatedValueError):
     """An expression in displayed text that cannot be scanned or is refused.
     ``reason`` is the refusal without where it is; the loader adds that."""
 

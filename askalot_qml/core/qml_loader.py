@@ -27,6 +27,8 @@ from askalot_qml.core.python_runner import (
 from askalot_qml.core.scales import ScaleError, name_codes, parse_scale
 from askalot_qml.schema import schema_refusal
 
+from ..refusals import StatedValueError
+
 
 class _Reader(yaml.SafeLoader):
     """``yaml.SafeLoader`` that names the place of a value its tag cannot hold.
@@ -338,7 +340,7 @@ class QMLLoader:
         if not file_path.is_relative_to(root):
             # Deliberately does not echo the resolved path: the caller chose the
             # name and learning where it landed is itself the disclosure.
-            raise ValueError(f"QML name {filename!r} resolves outside the QML directory")
+            raise StatedValueError(f"QML name {filename!r} resolves outside the QML directory")
         return self.load_from_path(file_path)
 
     def load_from_path(self, file_path: str | Path) -> dict[str, Any]:
@@ -423,7 +425,7 @@ class QMLLoader:
         """
         # 0. Refuse a document whose root is not a mapping (#1819).
         if not isinstance(self.parsed_yaml, dict):
-            raise ValueError(
+            raise StatedValueError(
                 f"{missing_section_label} must be a YAML mapping with a 'questionnaire' section; "
                 f"its root is {_root_shape(self.parsed_yaml)}."
             )
@@ -443,7 +445,7 @@ class QMLLoader:
             self.logger.debug("Schema validation skipped (no schema available)")
 
         if "questionnaire" not in self.parsed_yaml:
-            raise ValueError(f"{missing_section_label} must contain 'questionnaire' section")
+            raise StatedValueError(f"{missing_section_label} must contain 'questionnaire' section")
 
         # 4. Default a missing `kind` to "Group" BEFORE any kind-specific work.
         self._default_block_kinds(self.parsed_yaml["questionnaire"])
@@ -470,7 +472,7 @@ class QMLLoader:
             ValidationError: If validation fails
         """
         if not self.parsed_yaml:
-            raise ValueError("No QML content loaded")
+            raise StatedValueError("No QML content loaded")
 
         if not self.schema_path or not self.schema_path.exists():
             self.logger.warning(f"Schema file not found: {self.schema_path}")
@@ -511,7 +513,7 @@ class QMLLoader:
 
         declared_str = str(declared)
         if not re.fullmatch(r"\d+(\.\d+)*", declared_str):
-            raise ValueError(
+            raise StatedValueError(
                 f"Malformed qmlVersion '{declared}': expected a dotted numeric "
                 f"version such as '2' or '2.0' (current schema "
                 f"{QML_SCHEMA_VERSION})."
@@ -519,7 +521,7 @@ class QMLLoader:
 
         supported_major = QML_SCHEMA_VERSION.split(".")[0]
         if declared_str.split(".")[0] != supported_major:
-            raise ValueError(
+            raise StatedValueError(
                 f"Unsupported qmlVersion '{declared}': this engine supports QML "
                 f"schema major version {supported_major} (current "
                 f"{QML_SCHEMA_VERSION}). Migrate the document to "
@@ -631,7 +633,7 @@ class QMLLoader:
                         " ('Sample' is removed — use 'Group' with an optional "
                         "'count' to ask the first N items)."
                     )
-                raise ValueError(
+                raise StatedValueError(
                     f"Block '{block_id}': unknown kind {kind!r}. Allowed: "
                     f"{list(self.SUPPORTED_BLOCK_KINDS)}.{hint}"
                 )
@@ -672,11 +674,11 @@ class QMLLoader:
                 try:
                     scale = parse_scale(raw)
                 except ScaleError as e:
-                    raise ValueError(f"Item {item_id!r}: {e}.") from e
+                    raise StatedValueError(f"Item {item_id!r}: {e}.") from e
                 declared_input = item.get("input")
                 control = declared_input.get("control") if isinstance(declared_input, dict) else None
                 if control not in ("Radio", "Dropdown"):
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item {item_id!r}: a rating scale is declared on a Radio or Dropdown "
                         f"control, not on {control!r}."
                     )
@@ -691,28 +693,28 @@ class QMLLoader:
                     input_spec["labels"] = labels
                 not_whole = [key for key in labels if isinstance(key, bool) or not isinstance(key, int)]
                 if not_whole:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item {item_id!r}: label key {name_codes(repr(key) for key in not_whole)} "
                         f"is not a whole number. Every label of a declared scale is keyed by its code."
                     )
                 first, last = scale.start, scale.top
                 below = sorted(code for code in labels if code < first)
                 if below:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item {item_id!r}: label code {name_codes(below)} is below "
                         f"{first}, the first code of its declared scale. The points are coded "
                         f"{first} to {last}, and an answer outside the scale takes a code above {last}."
                     )
                 missing = [code for code in scale.point_codes if code not in labels]
                 if missing:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item {item_id!r}: its declared scale has {scale.points} points coded "
                         f"{first} to {last}, and code {name_codes(missing)} has no label. "
                         f"Write one label for each point."
                     )
                 default = input_spec.get("default")
                 if default is not None and default not in scale.point_codes:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item {item_id!r}: its default {default!r} is not a point of its declared "
                         f"scale ({first} to {last}). A default suggests a point; remove it or name one."
                     )
@@ -744,7 +746,7 @@ class QMLLoader:
                     continue
                 domain = default_refusal(input_spec)
                 if domain is not None:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item {item.get('id')!r}: its {input_spec.get('control')} default "
                         f"is outside the answers the item takes, which are {domain}. "
                         f"Move the default inside that domain or remove it."
@@ -779,13 +781,13 @@ class QMLLoader:
             for item in block.get("items", []):
                 item_id = item.get("id")
                 if item_id in self.RESERVED_ITEM_IDS:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item id {item_id!r} is reserved: it collides with an "
                         f"internal Z3 static-builder sentinel. Rename the item "
                         f"(reserved ids: {list(self.RESERVED_ITEM_IDS)})."
                     )
                 if not is_readable_item_id(item_id):
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Item id {item_id!r} is not a name conditions can read: "
                         f"use letters, digits and underscores, not starting with a "
                         f"digit, and neither a Python keyword nor a built-in name "
@@ -813,7 +815,7 @@ class QMLLoader:
                     try:
                         expressions = display_text.scan(text)
                     except display_text.DisplayTextError as e:
-                        raise ValueError(f"Displayed text: in {where}, {e.reason}.") from None
+                        raise StatedValueError(f"Displayed text: in {where}, {e.reason}.") from None
                     if expressions:
                         found.append(_DisplayText(owner, where, path, text, html, subject, expressions))
         return found
@@ -859,16 +861,16 @@ class QMLLoader:
             for index, expression in enumerate(text.expressions):
                 refusal = runner.validate_expr(expression.source)
                 if refusal:
-                    raise ValueError(f"Displayed text: the expression in {text.where} is refused by the sandbox: {refusal}.")
+                    raise StatedValueError(f"Displayed text: the expression in {text.where} is refused by the sandbox: {refusal}.")
                 if text.html and display_text.inside_a_tag(text.text, text.expressions, index):
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Displayed text: in {text.where}, an expression stands inside an HTML tag; "
                         "an expression may stand only in the text between tags."
                     )
                 try:
                     entries.append(display_text.judge(expression, known, subject_from=text.subject_from))
                 except display_text.DisplayTextError as e:
-                    raise ValueError(f"Displayed text: the expression in {text.where} is refused: {e.reason}.") from None
+                    raise StatedValueError(f"Displayed text: the expression in {text.where} is refused: {e.reason}.") from None
             stamps.setdefault(id(text.owner), (text.owner, []))[1].append({"field": list(text.path), "expressions": entries})
         for owner, fields in stamps.values():
             owner[display_text.STAMP_KEY] = fields
@@ -919,7 +921,7 @@ class QMLLoader:
                 continue
             construct = fractional_construct(tree)
             if construct:
-                raise ValueError(
+                raise StatedValueError(
                     f"QML arithmetic is whole numbers: {construct} in {where} can "
                     f"produce a fraction; {WHOLE_NUMBER_FIX}."
                 )
@@ -927,7 +929,7 @@ class QMLLoader:
             # change an answer is refused; the model reads them as reads only.
             impure = impure_construct(tree) if pure else None
             if impure:
-                raise ValueError(
+                raise StatedValueError(
                     f"A condition must not change an answer: {impure} in {where}; "
                     "read the answer (for example 'q.outcome') instead."
                 )
@@ -975,7 +977,7 @@ class QMLLoader:
                 labels = block.get("labels") or {}
                 for key in labels.keys():
                     if not _is_power_of_two(key):
-                        raise ValueError(
+                        raise StatedValueError(
                             f"Roster block '{block_id}': label key {key!r} is not a positive "
                             f"power of 2. Allowed keys: 1, 2, 4, 8, 16, 32, ... "
                             f"(each iteration corresponds to one bit position in iterateOver)."
@@ -988,7 +990,7 @@ class QMLLoader:
                 referenced = _ast_referenced_names(iterate_over)
                 self_refs = referenced & inner_item_ids
                 if self_refs:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Roster block '{block_id}': iterateOver expression references inner item(s) "
                         f"{sorted(self_refs)!r}. iterateOver must depend on items OUTSIDE the roster — "
                         f"a self-reference creates a cycle that static analysis cannot resolve."
@@ -998,7 +1000,7 @@ class QMLLoader:
                 # schema rejects `count` on a Roster; mirror that on the
                 # schema-less path so a stray `count` never silently flows.
                 if "count" in block:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Roster block '{block_id}': 'count' is a Group-only "
                         f"attribute and must not appear on a Roster. A Roster's "
                         f"iteration universe is its 'labels' bitmask, not a draw "
@@ -1016,7 +1018,7 @@ class QMLLoader:
             if kind == "Group" and "count" in block:
                 count = block.get("count")
                 if isinstance(count, bool) or not isinstance(count, int) or count < 1:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Group block '{block_id}': 'count' must be a positive "
                         f"integer (got {count!r}). It caps the block to the first "
                         f"N eligible items; it cannot be zero, negative, or a "
@@ -1032,7 +1034,7 @@ class QMLLoader:
                 item_id = item.get("id", "<unknown>")
                 for key in checkbox_labels.keys():
                     if not _is_power_of_two(key):
-                        raise ValueError(
+                        raise StatedValueError(
                             f"Checkbox control '{item_id}': label key {key!r} is not a positive "
                             f"power of 2. Allowed keys: 1, 2, 4, 8, 16, 32, ... "
                             f"(Checkbox outcome is the bitmask sum of selected keys, so each "
@@ -1119,7 +1121,7 @@ class QMLLoader:
                 # dependencies — an item may read its own outcome).
                 sibling_refs = (referenced & inner_item_ids) - {item_id}
                 if sibling_refs:
-                    raise ValueError(
+                    raise StatedValueError(
                         f"Capped Group '{block_id}': inner item '{item_id}' "
                         f"references sibling inner item(s) "
                         f"{sorted(sibling_refs)!r} of the same Group. A "
@@ -1302,7 +1304,7 @@ class QMLLoader:
                             f"{predicate!r} -> '{condition['predicate']}'"
                         )
                     else:
-                        raise ValueError(
+                        raise StatedValueError(
                             f"Invalid predicate type in {item.get('id', 'unknown')}.{condition_key}: "
                             f"expected string or scalar, got {type(predicate).__name__}: {predicate!r}"
                         )

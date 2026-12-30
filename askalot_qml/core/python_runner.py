@@ -20,6 +20,8 @@ from typing import Any
 from askalot_qml.instrumentation import profile_block
 from askalot_qml.messages import N_, Sentence
 
+from ..refusals import StatedValueError
+
 
 class CodeExecutionError(Exception):
     """A code block raised while executing its body.
@@ -66,7 +68,7 @@ def _same_answer(now: Any, before: Any) -> bool:
         return False
 
 
-class CodeRefused(ValueError):
+class CodeRefused(StatedValueError):
     """Author code refused by AST validation before anything ran.
 
     ``reason`` is the refusal's own wording, built from the author's code alone
@@ -895,7 +897,7 @@ class PythonRunner:
             except BaseException as e:
                 raise RuntimeError(f"Expression raised {type(e).__name__}") from e
             if fraction_in(value):
-                raise ValueError(
+                raise StatedValueError(
                     # The value is never named: it is computed from answers.
                     f"QML arithmetic is whole numbers: the expression computed a "
                     f"fraction; {WHOLE_NUMBER_FIX}"

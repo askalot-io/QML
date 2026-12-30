@@ -6,8 +6,9 @@ Tests ``askalot_qml.core.load_refusal`` and its use by the publish gate:
 - a control character is named with its line and column, and a quote or bracket
   left open with the place it opens
 - a value its tag cannot hold is a YAML fault with a place, and is not quoted
-- a schema fault names the path; the loader's own ``ValueError`` keeps its sentence
-- any other error has no author sentence
+- a schema fault names the path; the loader's own ``StatedValueError`` keeps its sentence
+- any other error has no author sentence, a ``ValueError`` that does not say it is a
+  refusal included
 - the publish gate refuses in all these cases, and an error nobody worded, in the
   load or in the analysis, is only logged
 
@@ -76,7 +77,8 @@ class TestLoadRefusal:
         assert "the QML schema refuses it at 'questionnaire" in _refusal(_VALID.replace("blocks", "blocs"))
 
     def test_the_loaders_own_sentence_is_kept(self):
-        assert load_refusal(ValueError("Duplicate item id 'q1'")) == "Duplicate item id 'q1'"
+        said = _refusal(_VALID.replace('"2.8.0"', '"two"'))
+        assert said.startswith("Malformed qmlVersion 'two'"), said
 
     def test_any_other_error_has_no_sentence(self):
         assert load_refusal(RuntimeError(_MARKER)) is None
@@ -85,6 +87,7 @@ class TestLoadRefusal:
         with pytest.raises(UnicodeDecodeError) as raised:
             b"\xff".decode("utf-8")
         assert load_refusal(raised.value) is None
+        assert load_refusal(ValueError("invalid literal for int(): 'private'")) is None
 
 
 @pytest.mark.unit

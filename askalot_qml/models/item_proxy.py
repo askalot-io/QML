@@ -61,6 +61,8 @@ FlowProcessor's snapshot/restore layer — not via this proxy.
 from collections.abc import Mapping
 from typing import Any
 
+from ..refusals import StatedValueError
+
 
 def shape_fault(item: Mapping[str, Any], value: Any) -> str | None:
     """Why ``item`` cannot hold an answer of ``value``'s shape, or ``None`` when it can.
@@ -196,7 +198,7 @@ class ItemProxy:
         refuses."""
         fault = shape_fault(self._item, value)
         if fault:
-            raise ValueError(f"{fault} for item {self.id!r}")
+            raise StatedValueError(f"{fault} for item {self.id!r}")
 
     def can_store(self, held: ItemProxy) -> bool:
         """Whether this item's next proxy would read back what *held*'s answer
@@ -294,7 +296,7 @@ class ItemProxy:
         try:
             return range_value(value)
         except ValueError as exc:
-            raise ValueError(f"{exc} for item {self.id!r}{where}") from None
+            raise StatedValueError(f"{exc} for item {self.id!r}{where}") from None
 
     def _stored_range_cell(self, value: Any, where: str) -> list[int | float] | None:
         """One Range cell in its stored shape, ``[low, high]`` or None.

@@ -42,6 +42,8 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
+from ..refusals import StatedValueError
+
 POLARITIES: tuple[str, ...] = ("bipolar", "unipolar")
 STARTS: tuple[int, ...] = (0, 1)
 ORDERS: tuple[str, ...] = ("ascending", "descending")
@@ -56,7 +58,7 @@ NAMED_CODES = 8
 _KEYS: tuple[str, ...] = ("polarity", "points", "start", "order")
 
 
-class ScaleError(ValueError):
+class ScaleError(StatedValueError):
     """A ``scale`` declaration whose structure is not one the platform accepts."""
 
 

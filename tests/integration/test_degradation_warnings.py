@@ -201,6 +201,17 @@ class TestCodeBlockRuntimeFailure:
         assert "Jane" not in json.dumps(warning)
         assert not [r for r in caplog.records if "Jane" in r.getMessage()]
 
+    def test_a_value_the_engine_refuses_names_the_built_in_class(self):
+        """The author reads ``ValueError``, not the engine's own marked class."""
+        qml = _QML_RAISING_CODEBLOCK.replace("first_var = 1", "q1.outcome = [1]")
+        state = _state(qml)
+        processor = FlowProcessor(state)
+        processor.get_current_item(state)
+        processor.process_item(state, "q1", 1, source=SOURCE_RESPONDENT)
+
+        [warning] = _warnings_of_type(state, "codeblock")
+        assert warning["message_vars"] == {"error_type": "ValueError", "line": 1}
+
     def test_no_error_sentinel_in_downstream_contexts(self):
         """The failure travels as an exception, not as a context key: no item
         downstream of the failure carries an `__error__` variable."""
