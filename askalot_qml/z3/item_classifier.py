@@ -9,6 +9,7 @@ from z3 import (
 )
 
 from askalot_qml.instrumentation import profile_block
+from askalot_qml.z3.solver_budget import pushed
 from askalot_qml.z3.static_builder import StaticBuilder
 
 #: The base the precondition checks run over (the reachability base), for the budget's per-gate memory.
@@ -162,10 +163,9 @@ class ItemClassifier:
                     # A gate the full base refutes is as vacuous as a NEVER one
                     # (an inexact Q withholds TAUTOLOGICAL, which must not turn
                     # the vacuous label into an INFEASIBLE error).
-                    full_solver.push()
-                    full_solver.add(P_form)
-                    vacuous_result = check(full_solver, "postcondition")
-                    full_solver.pop()
+                    with pushed(full_solver):
+                        full_solver.add(P_form)
+                        vacuous_result = check(full_solver, "postcondition")
                     vacuous_under_base = vacuous_result == unsat
                     # The gate is proven able to hold only on ``sat``; when that
                     # was left undecided (#2561) an UNSAT(B ∧ P ∧ Q) below may
@@ -173,15 +173,13 @@ class ItemClassifier:
                     gate_can_hold = vacuous_result == sat
                     tautological_under_P = vacuous_under_base
                     if Q_true is not None and gate_can_hold:
-                        full_solver.push()
-                        full_solver.add(P_form, Not(Q_true))
-                        tautological_under_P = check(full_solver, "postcondition") == unsat
-                        full_solver.pop()
+                        with pushed(full_solver):
+                            full_solver.add(P_form, Not(Q_true))
+                            tautological_under_P = check(full_solver, "postcondition") == unsat
 
-                    full_solver.push()
-                    full_solver.add(P_form, Q_form, answered_whole)
-                    infeasible_under_P = check(full_solver, "postcondition") == unsat
-                    full_solver.pop()
+                    with pushed(full_solver):
+                        full_solver.add(P_form, Q_form, answered_whole)
+                        infeasible_under_P = check(full_solver, "postcondition") == unsat
 
                 if tautological_under_P:
                     post_invariant = "TAUTOLOGICAL"
@@ -201,17 +199,15 @@ class ItemClassifier:
             # ------------------------------
             if has_postconditions:
                 with profile_block("z3_global_flags_check", {"item_id": item_id}):
-                    full_solver.push()
-                    full_solver.add(Q_form, answered_whole)
-                    q_globally_false = check(full_solver, "postcondition") == unsat
-                    full_solver.pop()
+                    with pushed(full_solver):
+                        full_solver.add(Q_form, answered_whole)
+                        q_globally_false = check(full_solver, "postcondition") == unsat
 
                     q_globally_true = False
                     if Q_true is not None:
-                        full_solver.push()
-                        full_solver.add(Not(Q_true))
-                        q_globally_true = check(full_solver, "postcondition") == unsat
-                        full_solver.pop()
+                        with pushed(full_solver):
+                            full_solver.add(Not(Q_true))
+                            q_globally_true = check(full_solver, "postcondition") == unsat
             else:
                 # Items without postconditions have no global Q flags
                 q_globally_false = False
@@ -246,8 +242,11 @@ class ItemClassifier:
                 "coverage_gaps": coverage_gaps,
             }
 
-    def classify_all_items(self) -> dict[str, Any]:
+    def classify_all_items(self, results: dict[str, Any] | None = None) -> dict[str, Any]:
         """Classify all items using Z3 SMT solver.
+
+        ``results``, when given, is filled as each item is done, so a caller
+        keeps the verdicts made before an item that raises.
 
         Block-level coverage gaps (keyed by a block_id, not an item_id) are
         surfaced ONCE here as a synthetic result entry keyed by the block_id.
@@ -267,7 +266,7 @@ class ItemClassifier:
             full_solver = Solver(ctx=self.ctx)
             full_solver.add(self.builder.get_full_base())
 
-            results: dict[str, Any] = {}
+            results = {} if results is None else results
             for item_id in self.builder.item_order:
                 results[item_id] = self.classify_item(
                     item_id, reachability_solver=reachability_solver, full_solver=full_solver

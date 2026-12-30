@@ -56,6 +56,7 @@ ISSUE_TYPE_LABELS: dict[str, str] = {
     "global_unknown": N_("Completion could not be proven"),
     "undecided_check": N_("Condition the logic check could not decide"),
     "validation_incomplete": N_("The logic check did not finish"),
+    "check_not_run": N_("A check that only warns did not finish"),
     "dependency_cycle": N_("Items depend on each other in a cycle"),
     "file_order_conflict": N_("An item is asked before what its conditions read"),
     "accumulated_dead_code": N_("Item unreachable once earlier answers are given"),

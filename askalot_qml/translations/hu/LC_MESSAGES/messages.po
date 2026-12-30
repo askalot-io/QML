@@ -32,6 +32,9 @@ msgstr "a függvényként továbbadott 'pow'"
 msgid "A 'none' option that can be ticked with others"
 msgstr "Más válaszokkal együtt is bejelölhető „egyik sem” lehetőség"
 
+msgid "A check that only warns did not finish"
+msgstr "Nem fejeződött be egy olyan ellenőrzés, amely csak figyelmeztetést adhat"
+
 #, python-format
 msgid "A condition must not change an answer: %(construct)s"
 msgstr "Egy feltétel nem módosíthat választ: %(construct)s"

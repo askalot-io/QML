@@ -68,7 +68,13 @@ from askalot_qml.z3.grammar import (
     outside_grammar,
     power_base,
 )
-from askalot_qml.z3.solver_budget import WITHHELD_LOWERING, WITHHELD_READS_AHEAD, SolverBudget
+from askalot_qml.z3.solver_budget import (
+    WITHHELD_LOWERING,
+    WITHHELD_ORDER_UNCHECKED,
+    WITHHELD_READS_AHEAD,
+    SolverBudget,
+    pushed,
+)
 
 #: The prefix of the Bool a None test mints per predicate (``_lower_none_test``):
 #: ``answered@{item_id}#{n}``; ``StaticBuilder.answered_mint`` says what each was minted for.
@@ -2942,8 +2948,8 @@ class StaticBuilder:
                 self._build_until_settled(order)
             if self._lowered_out_of_walk_order():
                 self.solver_budget.withhold(WITHHELD_LOWERING)
-            elif self._walk_reads_ahead():
-                self.solver_budget.withhold(WITHHELD_READS_AHEAD)
+            elif reason := self._walk_reads_ahead():
+                self.solver_budget.withhold(reason)
 
     def _lowering_order(self) -> list[str]:
         """The item order the build lowers conditions and codeBlocks in: the
@@ -2974,18 +2980,18 @@ class StaticBuilder:
         walk = self.topology.get_topological_order()
         return [i for i in self._lowered_order if i in members] != [i for i in walk if i in members]
 
-    def _walk_reads_ahead(self) -> bool:
-        """Whether the walk asks a condition before an item it waits for (a
-        ``file_order_conflict``, which blocks publishing). The walk then
+    def _walk_reads_ahead(self) -> str | None:
+        """Why nothing may be claimed, or None: the walk asks a condition before
+        an item it waits for (a ``file_order_conflict``, which blocks publishing). It
         reads that item's answer as not given yet, while the model reads it
         as the answer submitted, so the model must claim nothing. A
-        conflict check that fails counts as one: the verdicts are withheld,
-        never trusted unchecked."""
+        conflict check that fails withholds the verdicts too, for a reason of
+        its own: no ``file_order_conflict`` then says what is wrong."""
         try:
-            return bool(self.topology.file_order_conflicts)
+            return WITHHELD_READS_AHEAD if self.topology.file_order_conflicts else None
         except Exception:
             self.logger.exception("File-order conflict check failed; withholding every verdict")
-            return True
+            return WITHHELD_ORDER_UNCHECKED
 
     def _note_walk_order(self) -> bool:
         """Add the codeBlock reads this build's walk asks after the block's
@@ -8778,7 +8784,39 @@ class StaticBuilder:
         self._blank_acceptances[item_id] = None
         if self._roster_of(item_id) is not None and self.item_details[item_id]["preconditions"]:
             return None
+        world, lowered, _ = self._own_check_on_a_blank(item_id)
+        accept = self._conjoin([*world, *lowered])
+        self._blank_acceptances[item_id] = accept
+        return accept
+
+    def blank_answer(self, item_id: str, *, block_only: bool = False) -> tuple[BoolRef, BoolRef] | None:
+        """``(where refused, where accepted)``: what ``item_id``'s own
+        postconditions make of a blank (#3195), a gated Roster item's included,
+        whose ``_blank_acceptance`` is unbounded for a reason that is not its
+        check. None when one of them did not lower on a blank: it may refuse
+        one, so neither can be proven. ``block_only`` asks it of the conditions
+        its block puts on it alone. Read once the build is complete."""
+        world, lowered, whole = self._own_check_on_a_blank(item_id, block_only=block_only)
+        if not whole:
+            return None
+        accepted = self._conjoin(lowered)
+        return self._conjoin([*world, Not(accepted)]), self._conjoin([*world, accepted])
+
+    def _own_check_on_a_blank(
+        self, item_id: str, *, block_only: bool = False
+    ) -> tuple[list[BoolRef], list[BoolRef], bool]:
+        """``(what holds of the versions read, each postcondition's acceptance,
+        whether every postcondition is among them)`` for ``item_id`` submitted
+        blank (``_blank_acceptance``): the first is no part of the check, so a
+        refusal must not negate it."""
+        world: list[BoolRef] = []
         parts: list[BoolRef] = []
+        predicates = [
+            predicate
+            for idx, condition in enumerate(self.item_details[item_id]["postconditions"])
+            if (predicate := condition.get("predicate", ""))
+            and not (block_only and self.condition_owner(item_id, "postcondition", idx)[1] != "block")
+        ]
         if (
             item_id in self.item_vars
             or item_id in self.item_pairs
@@ -8790,15 +8828,12 @@ class StaticBuilder:
             # Read as the item's own postconditions are (#2260, ``_lower_conditions``).
             outer_versions = self._enter_submission(item_id, late=self._built)
             if self._built:
-                parts.append(self._late_candidates[item_id])
+                world.append(self._late_candidates[item_id])
             # The acceptance is computed once and shared by every compile that
             # reads it, so what its lowering mints belongs to no compile.
             outer_minting, self._minting = self._minting, None
             try:
-                for condition in self.item_details[item_id]["postconditions"]:
-                    predicate = condition.get("predicate", "")
-                    if not predicate:
-                        continue
+                for predicate in predicates:
                     lowered = self._compile_predicate(predicate, item_id, "postcondition")
                     if lowered is None:
                         # No refusal of its own; the others keep theirs.
@@ -8808,9 +8843,7 @@ class StaticBuilder:
                 self._minting = outer_minting
                 self._own_none = outer
                 self._leave_submission(outer_versions)
-        accept = self._conjoin(parts)
-        self._blank_acceptances[item_id] = accept
-        return accept
+        return world, parts, len(parts) == len(predicates)
 
     def answered_whole(self, item_id: str) -> BoolRef:
         """Where no cell of ``item_id``'s answer is empty, but for a cell its own
@@ -10222,12 +10255,9 @@ class StaticBuilder:
                 self._entry_prefix += 1
 
             def skipped(*conditions: BoolRef) -> bool:
-                solver.push()
-                try:
+                with pushed(solver):
                     solver.add(Not(presence), *conditions)
                     return self.solver_budget.check(solver, item_id=item_id, what="presented") != unsat
-                finally:
-                    solver.pop()
 
             if block_id and block_id not in self._always_entered:
                 self._always_entered[block_id] = not skipped()

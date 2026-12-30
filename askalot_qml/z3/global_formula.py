@@ -21,6 +21,7 @@ from typing import Any
 
 from z3 import Solver, is_true, sat, unknown, unsat
 
+from askalot_qml.z3.solver_budget import pushed
 from askalot_qml.z3.static_builder import StaticBuilder
 
 
@@ -228,19 +229,16 @@ class GlobalFormula:
 
             implication = self.builder.item_implication(item_id)
 
-            solver.push()
-            solver.add(implication)
-
-            result = self.builder.solver_budget.check(solver, item_id=None, what="global")
+            with pushed(solver):
+                solver.add(implication)
+                result = self.builder.solver_budget.check(solver, item_id=None, what="global")
             if result == unknown:
                 # An undecided step cannot say whether this item conflicts, and
                 # every step after it would rest on a guess (#2561): name none.
                 return []
             if result == unsat:
                 conflicting.append(item_id)
-                solver.pop()
             else:
-                solver.pop()
                 solver.add(implication)
 
         return conflicting

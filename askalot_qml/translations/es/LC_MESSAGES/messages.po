@@ -37,6 +37,9 @@ msgstr "'pow' pasado como función"
 msgid "A 'none' option that can be ticked with others"
 msgstr "Opción «ninguna» que se puede marcar junto con otras"
 
+msgid "A check that only warns did not finish"
+msgstr "No se completó una comprobación que solo genera advertencias"
+
 #, python-format
 msgid "A condition must not change an answer: %(construct)s"
 msgstr "Una condición no debe cambiar una respuesta: %(construct)s"

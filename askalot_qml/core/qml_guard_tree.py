@@ -127,6 +127,7 @@ from z3 import (
 )
 
 from askalot_qml.models.qml_state import QMLState
+from askalot_qml.z3.solver_budget import pushed
 from askalot_qml.z3.static_builder import StaticBuilder
 
 logger = logging.getLogger(__name__)
@@ -377,13 +378,10 @@ class QMLGuardTree:
             return None
         assert self._solver is not None
         self._solver.set("timeout", max(1, min(self.check_timeout_ms, remaining_ms)))
-        self._solver.push()
-        try:
+        with pushed(self._solver):
             self._solver.add(*assertions)
             self._checks_run += 1
             return self._solver.check()
-        finally:
-            self._solver.pop()
 
     def _sat_for_every_abstraction(self, guards: tuple[dict, ...], *parts: BoolRef) -> bool:
         """Whether some answers make ``parts`` hold whatever the abstraction

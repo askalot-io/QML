@@ -26,6 +26,7 @@ from typing import TYPE_CHECKING
 
 from z3 import BoolRef, Not, Solver, unknown, unsat
 
+from askalot_qml.z3.solver_budget import pushed
 from askalot_qml.z3.static_builder import StaticBuilder
 
 #: The base the per-item checks run over (``base_solver``: B only), for the budget's per-gate memory.
@@ -256,10 +257,9 @@ class PathBasedValidator:
             )
 
         # Check SAT(A_i ∧ P_i): the prefix solver already holds A_i.
-        prefix_solver.push()
-        prefix_solver.add(P_i)
-        accumulated_result = self.builder.solver_budget.check(prefix_solver, item_id=item_id, what="dead_code")
-        prefix_solver.pop()
+        with pushed(prefix_solver):
+            prefix_solver.add(P_i)
+            accumulated_result = self.builder.solver_budget.check(prefix_solver, item_id=item_id, what="dead_code")
         accumulated_reachable = accumulated_result != unsat
         accumulated_undecided = accumulated_result == unknown
 

@@ -97,7 +97,8 @@ from __future__ import annotations
 import math
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 
 from z3 import BoolRef, BoolVal, CheckSatResult, Context, ModelRef, Solver, sat, unknown
 
@@ -129,6 +130,20 @@ WITHHELD_LOWERING = "lowering_order"
 #: Why a budget withholds every verdict: the walk asks a condition before an
 #: item it waits for (a file-order conflict), a fault of the questionnaire.
 WITHHELD_READS_AHEAD = "reads_ahead"
+#: Why a budget withholds every verdict: whether the walk reads ahead could not
+#: be told, because the check of it failed.
+WITHHELD_ORDER_UNCHECKED = "order_unchecked"
+
+
+@contextmanager
+def pushed(solver: Solver) -> Iterator[None]:
+    """A ``push`` that is always popped: what is added inside must not stay on
+    a shared solver when the check raises and the analysis goes on."""
+    solver.push()
+    try:
+        yield
+    finally:
+        solver.pop()
 
 
 def _work_done(solver: Solver) -> int:
@@ -240,7 +255,7 @@ class SolverBudget:
         #: reused by another object while it is a key here.
         self._gate_answers: dict[tuple[str, int, int], tuple[Solver, BoolRef, CheckSatResult]] = {}
         #: Set by ``withhold``: why the model itself cannot be stood behind
-        #: (``WITHHELD_LOWERING`` or ``WITHHELD_READS_AHEAD``), so every check
+        #: (one of the ``WITHHELD_`` reasons), so every check
         #: answers ``unknown`` unsolved and nothing is claimed.
         self.withheld_reason: str | None = None
 
@@ -330,12 +345,9 @@ class SolverBudget:
             if result == unknown:
                 self._record(item_id, what)
             return result
-        solver.push()
-        try:
+        with pushed(solver):
             solver.add(gate)
             result, finished = self._check(solver, item_id=item_id, what=what)
-        finally:
-            solver.pop()
         if finished:
             self._gate_answers[key] = (solver, gate, result)
         return result

@@ -8,7 +8,13 @@ severity (error/warning), machine type, human message, and suggestion:
 - An INFEASIBLE postcondition surfaces as an ``error`` issue with the documented
   message + suggestion.
 - A NEVER-reachable item surfaces as an ``unreachable_item`` ``error``.
-- A tautological postcondition surfaces as a ``warning``, not an ``error``.
+- A tautological postcondition surfaces as a ``warning``, not an ``error``; one
+  that refuses a blank makes the question required (one that refuses some
+  blanks only can), so its finding does not advise removing it (#3195).
+- A check that raises is said in the result (#3188): one whose finding could
+  block publication blocks it (``validation_incomplete``), any other is a
+  ``check_not_run`` ``warning``, and both name what was looked for. What was
+  proven before the failure stands, and a later call makes the check again.
 - An undefined name in a precondition surfaces as an ``undefined_name`` ``error``
   naming the identifier, with a ``q_<name>.outcome`` suggestion when that item
   exists.
@@ -205,6 +211,7 @@ import ast
 import copy
 import functools
 import re
+from itertools import count
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -212,6 +219,7 @@ from unittest.mock import patch
 
 import pytest
 import yaml
+from askalot_qml.core import qml_topology, validation_processor
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_loader import QMLLoader
@@ -225,9 +233,11 @@ from askalot_qml.core.validation_processor import (
     _none_unsafe_item_references,
 )
 from askalot_qml.models.qml_state import SOURCE_SYNTHETIC, QMLState
-from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
+from askalot_qml.z3.global_formula import GlobalFormula
+from askalot_qml.z3.item_classifier import ItemClassifier
+from askalot_qml.z3.solver_budget import WITHHELD_ORDER_UNCHECKED, SolverBudget
 from askalot_qml.z3.static_builder import StaticBuilder
-from z3 import Int
+from z3 import Int, unknown
 
 from tests.helpers.flow_walker import walk_and_answer
 from tests.helpers.refused_fixtures import REFUSED_AT_LOAD
@@ -587,12 +597,28 @@ def _item(item_id: str, extra: str = "") -> str:
     )
 
 
-def _gate(predicate: str) -> str:
-    return f'          precondition:\n            - predicate: "{predicate}"\n              hint: h\n'
+def _gate(*predicates: str) -> str:
+    return "          precondition:\n" + "".join(
+        f'            - predicate: "{predicate}"\n              hint: h\n' for predicate in predicates
+    )
+
+
+def _check(predicate: str) -> str:
+    return f'          postcondition:\n            - predicate: "{predicate}"\n              hint: h\n'
 
 
 def _code(line: str) -> str:
     return "          codeBlock: |\n" + "".join(f"            {x}\n" for x in line.split("\n"))
+
+
+def _main_block(*items: str, init: str = "") -> str:
+    """A questionnaire of ``items`` in one ``main`` block."""
+    return (
+        'qmlVersion: "2.0"\nquestionnaire:\n  title: t\n'
+        + (f'  codeInit: "{init}"\n' if init else "")
+        + "  blocks:\n    - id: main\n      title: Main\n      items:\n"
+        + "".join(items)
+    )
 
 
 def _uninitialized_read_issues(*items: str, init: str = "", blocks: str = "") -> list[dict]:
@@ -615,6 +641,292 @@ def _uninitialized_reads(*items: str, init: str = "") -> set[tuple[str, str]]:
         (i["item_id"], i["message"].split("variable '")[1].split("'")[0])
         for i in _uninitialized_read_issues(*items, init=init)
     }
+
+
+@pytest.mark.integration
+class TestAFailedCheckIsSaid:
+    """#3188: a check that raises must not pass for one that found nothing."""
+
+    LINTS = (*ValidationProcessor._LINTS, ValidationProcessor._UNDECIDED_LINT)
+
+    #: The lints whose findings can block publication. Written out, because the
+    #: table's own flag decides both the verdict and the severity.
+    BLOCKING = {
+        "_classification_issues",
+        "_frozen_variable_issues",
+        "_unsafe_code_issues",
+        "_duplicate_id_issues",
+        "_undecided_check_issues",
+    }
+
+    #: Each solver check asked of one item inside a lint: a questionnaire where
+    #: ``y`` and then ``z`` need it, what the lint looks for and what it finds.
+    INNER = {
+        "reference_safety": (
+            _main_block(
+                _item("s"),
+                _item("t"),
+                _item("a", _gate("t.outcome == 9")),
+                _item("y", _gate("s.outcome == 2", "a.outcome > 5")),
+                _item("z", _gate("s.outcome == 9", "a.outcome > 5")),
+            ),
+            "conditions that read an answer that may be missing",
+            "none_unsafe_reference",
+        ),
+        "uninitialized_read": (
+            _main_block(
+                _item("s"),
+                _item("t"),
+                _item("a", _gate("t.outcome == 9") + _code("v = 1")),
+                _item("y", _gate("s.outcome == 2", "v == 1")),
+                _item("z", _gate("s.outcome == 9", "v == 1")),
+            ),
+            "variables read before they are set",
+            "uninitialized_read",
+        ),
+        "blank_answer": (
+            _main_block(_item("y", _check("y.outcome + 1 > 0")), _item("z", _check("z.outcome + 1 > 0"))),
+            "answer checks that only make a question required",
+            "tautological_postcondition",
+        ),
+    }
+
+    @pytest.mark.parametrize("lint", LINTS, ids=lambda lint: lint.method)
+    def test_the_gate_names_a_lint_that_raised_and_refuses_when_it_could_block(self, lint):
+        sound = _main_block(_item("s"), _item("a", _gate("s.outcome == 9")))
+        assert evaluate_publish_gate_content(sound).ok
+        with patch.object(ValidationProcessor, lint.method, side_effect=RuntimeError("boom")):
+            result = evaluate_publish_gate_content(sound)
+
+        [said] = [i for i in result.issues if lint.looks_for in i["message"]]
+        assert "boom" not in said["message"]
+        blocking = lint.method in self.BLOCKING
+        assert result.ok is not blocking
+        expected = ("validation_incomplete", "error") if blocking else ("check_not_run", "warning")
+        assert (said["type"], said["severity"]) == expected
+
+    @pytest.mark.parametrize("what", INNER)
+    def test_a_solver_check_that_raises_inside_a_lint_is_said(self, what):
+        """The missing warning is named, and the lint goes on: what it finds of
+        ``z`` stands, on a solver the failed check of ``y`` left nothing on."""
+        qml, looked_for, found = self.INNER[what]
+        whole = [i for i in evaluate_publish_gate_content(qml).issues if i["type"] in ("check_not_run", found)]
+        assert [(i["type"], i["item_id"]) for i in whole] == [(found, "y"), (found, "z")]
+        check = SolverBudget.check
+
+        def failing(budget, solver, **asked):
+            if asked["what"] == what and asked["item_id"] == "y":
+                raise RuntimeError("boom")
+            return check(budget, solver, **asked)
+
+        with patch.object(SolverBudget, "check", failing):
+            result = evaluate_publish_gate_content(qml)
+
+        assert result.ok
+        assert [looked_for in i["message"] for i in result.issues if i["type"] == "check_not_run"] == [True]
+        assert whole[1] in result.issues
+
+    @staticmethod
+    def _failing_on_call(function, number: int):
+        """``function``, but its call ``number`` (from 1) raises."""
+        calls = count(1)
+
+        def failing(*args, **kwargs):
+            if next(calls) == number:
+                raise RuntimeError("boom")
+            return function(*args, **kwargs)
+
+        return failing
+
+    def test_an_order_check_that_fails_only_in_the_build_blocks(self):
+        """The build then withholds every verdict, the impossible check's too,
+        while the same order check succeeds for its own findings."""
+        impossible = _main_block(_item("s"), _item("a", _check("a.outcome > 5000")))
+        assert "infeasible_postcondition" in {i["type"] for i in evaluate_publish_gate_content(impossible).errors}
+        failing = self._failing_on_call(qml_topology.file_order_conflicts, 1)
+        with patch.object(qml_topology, "file_order_conflicts", failing):
+            result = evaluate_publish_gate_content(impossible)
+        assert not result.ok
+        assert [i["type"] for i in result.errors] == ["validation_incomplete"]
+
+    def test_a_proven_global_conflict_stands_when_naming_it_fails(self):
+        qml = (FIXTURES_DIR / "thesis_conflicting_postconditions.qml").read_text()
+        with patch.object(GlobalFormula, "get_conflicting_items", side_effect=RuntimeError("boom")):
+            result = evaluate_publish_gate_content(qml)
+        errors = [i for i in result.errors if i["type"] in ("global_unsat", "validation_incomplete")]
+        assert [i["type"] for i in errors] == ["global_unsat", "validation_incomplete"]
+        assert "The conflict involves" not in errors[0]["message"]
+
+    def test_every_file_order_conflict_stands_when_quoting_the_order_fails(self):
+        qml = _main_block(_item("a", _gate("c.outcome == 2")), _item("b", _gate("c.outcome == 9")), _item("c"))
+        failing = self._failing_on_call(validation_processor._proposal_excerpt, 2)
+        with patch.object(validation_processor, "_proposal_excerpt", failing):
+            result = evaluate_publish_gate_content(qml)
+        conflicts = [i for i in result.errors if i["type"] == "file_order_conflict"]
+        assert [i["item_id"] for i in conflicts] == ["a", "b"]
+        assert ["The proposed order" in i["suggestion"] for i in conflicts] == [True, False]
+
+    def test_a_proven_verdict_stands_when_a_later_item_fails(self):
+        """And the scorecard grades no part of the verdicts."""
+        qml = _main_block(_item("a", _check("a.outcome > 5000")), _item("b"))
+        classify = ItemClassifier.classify_item
+
+        def failing(classifier, item_id, **solvers):
+            if item_id == "b":
+                raise RuntimeError("boom")
+            return classify(classifier, item_id, **solvers)
+
+        with patch.object(ItemClassifier, "classify_item", failing):
+            result = evaluate_publish_gate_content(qml)
+        assert {"infeasible_postcondition", "validation_incomplete"} <= {i["type"] for i in result.errors}
+        for name in ("quality_gate_density", "path_diversity", "burden_balance"):
+            dimension = result.quality_report["dimensions"][name]
+            assert (dimension["grade"], dimension["metrics"]["reason"]) == ("not_applicable", "no Z3 classifications")
+
+    @pytest.mark.parametrize(
+        "owner, method",
+        [(ItemClassifier, "classify_all_items"), (validation_processor, "proposed_order"), (GlobalFormula, "check")],
+        ids=["verdicts", "proposal", "global"],
+    )
+    def test_a_failure_is_said_by_the_call_it_happened_in(self, owner, method):
+        """A second ``to_issues`` makes the check again: it neither repeats a
+        failure that is over nor takes the failed run for a finished one."""
+        qml = _main_block(_item("s"), _item("a", _gate("s.outcome == 9")))
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+        with patch.object(owner, method, side_effect=RuntimeError("boom")):
+            for _ in range(2):
+                assert [i["type"] for i in processor.to_issues()] == ["validation_incomplete"]
+        assert processor.to_issues() == []
+
+    def test_the_scorecard_does_not_grade_what_a_failed_lint_would_have_counted(self):
+        """D2 counts the hygiene lint's findings: none from a lint that raised is no ``strong``."""
+        dead = _main_block(_item("a", _code("dead = a.outcome * 2")))
+        economy = evaluate_publish_gate_content(dead).quality_report["dimensions"]["instrument_economy"]
+        assert economy["grade"] == "weak"
+        with patch.object(ValidationProcessor, "_hygiene_issues", side_effect=RuntimeError("boom")):
+            result = evaluate_publish_gate_content(dead)
+        economy = result.quality_report["dimensions"]["instrument_economy"]
+        assert (economy["grade"], economy["metrics"]) == ("not_applicable", {"reason": "the logic check did not finish"})
+
+    def test_the_scorecard_grades_no_burden_on_a_classification_that_failed(self):
+        """Without verdicts nothing reads as guaranteed, which is no ``adequate``."""
+        with patch("askalot_qml.core.validation_processor.ItemClassifier", side_effect=RuntimeError("boom")):
+            result = evaluate_publish_gate_content(_main_block(_item("a"), _item("b", _gate("a.outcome == 9"))))
+        grades = {name: d["grade"] for name, d in result.quality_report["dimensions"].items()}
+        for name in ("quality_gate_density", "path_diversity", "burden_balance"):
+            assert grades[name] == "not_applicable", name
+
+    def test_a_lint_that_does_not_block_makes_no_error(self):
+        """A lint declared advisory that made an error would fail open: the
+        declaration is held against every fixture."""
+        advisory = [lint for lint in self.LINTS if not lint.blocking]
+        found = 0
+        for path in sorted(FIXTURES_DIR.glob("*.qml")):
+            if path.name in REFUSED_AT_LOAD:
+                continue
+            processor = _processor(path.name)
+            for lint in advisory:
+                issues: list[dict] = []
+                getattr(processor, lint.method)(issues)
+                found += len(issues)
+                assert {i["severity"] for i in issues} <= {"warning"}, (path.name, lint.method)
+        assert found
+
+
+@pytest.mark.integration
+class TestAPostconditionThatOnlyRequiresAnAnswer:
+    """#3195: every given answer meets the check, so it is TAUTOLOGICAL, but it
+    refuses a blank: removing it would make the question optional."""
+
+    @staticmethod
+    def _finding(*items: str) -> dict[str, Any]:
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(_main_block(*items))))
+        [finding] = [i for i in processor.to_issues() if i["type"] == "tautological_postcondition"]
+        verdict = processor.get_item_classifications()[finding["item_id"]]["postcondition"]["invariant"]
+        assert (verdict, finding["severity"]) == ("TAUTOLOGICAL", "warning")
+        return finding
+
+    @pytest.mark.parametrize(
+        "check", ["n.outcome + 1 != 0", "n.outcome + 1 > 0", "(-2) ** n.outcome != 0", "n.outcome + v > 0"]
+    )
+    def test_a_check_that_refuses_a_blank_is_not_advised_away(self, check):
+        finding = self._finding(_item("a", _code("v = 3")), _item("n", _check(check)))
+        assert "makes the question required" in finding["message"]
+        assert "remove" not in finding["suggestion"]
+
+    def test_a_check_that_refuses_only_some_blanks_does_not_claim_the_question_is_required(self):
+        """A blank passes where ``s`` is 2 and is refused where it is 9."""
+        finding = self._finding(_item("s"), _item("n", _check("s.outcome == 2 or n.outcome + 1 > 0")))
+        assert "can do is refuse a blank, depending on other answers" in finding["message"]
+        assert "makes the question required" not in finding["message"]
+        assert "remove" not in finding["suggestion"]
+
+    def test_a_check_that_fails_to_lower_on_a_blank_is_claimed_neither_way(self):
+        """Left out of the conjunction, it would prove that a blank passes."""
+        lower = StaticBuilder._lower_predicate
+
+        def failing(builder, tree, context, kind, **options):
+            if builder._own_none == "n" and builder._built:
+                raise RuntimeError("boom")
+            return lower(builder, tree, context, kind, **options)
+
+        with patch.object(StaticBuilder, "_lower_predicate", failing):
+            finding = self._finding(_item("n", _check("n.outcome + 1 > 0")))
+        assert "could not tell whether it refuses a blank" in finding["message"]
+        assert "removed" not in finding["suggestion"]
+
+    @pytest.mark.parametrize("check", ["n.outcome != 1", "n.outcome is None or n.outcome + 1 > 0"])
+    def test_a_check_that_accepts_a_blank_can_be_removed(self, check):
+        finding = self._finding(_item("n", _check(check)))
+        assert "always true, redundant" in finding["message"]
+        assert "safely removed" in finding["suggestion"]
+
+    def test_a_block_check_that_requires_one_item_is_not_advised_away_by_its_neighbour(self):
+        """The block's check is ``b``'s too, where it is always true: removing it
+        would make ``a`` optional."""
+        block = '      postcondition:\n        - predicate: "%s"\n          hint: h\n      items:\n'
+        qml = _main_block(_item("a"), _item("b")).replace("      items:\n", block % "a.outcome + 1 > 0", 1)
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+        found = {i["item_id"]: i for i in processor.to_issues() if i["type"] == "tautological_postcondition"}
+        assert set(found) == {"a", "b"}
+        assert not [i for i in found.values() if "safely removed" in i["suggestion"]]
+        assert "may refuse a blank for 'a'" in found["b"]["message"]
+
+    def test_a_block_check_that_requires_two_items_names_both(self):
+        """``a``'s own finding must not say that only ``a`` is required."""
+        block = '      postcondition:\n        - predicate: "%s"\n          hint: h\n      items:\n'
+        check = block % "a.outcome + 1 > 0 and b.outcome + 1 > 0"
+        qml = _main_block(_item("a"), _item("b"), _item("c")).replace("      items:\n", check, 1)
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
+        found = {i["item_id"]: i for i in processor.to_issues() if i["type"] == "tautological_postcondition"}
+        assert "may refuse a blank for 'a' and 'b'" in found["c"]["message"]
+        assert "also refuse a blank for 'b'" in found["a"]["suggestion"]
+        assert "also refuse a blank for 'a'" in found["b"]["suggestion"]
+
+    def test_an_undecided_blank_is_claimed_neither_way(self):
+        check = SolverBudget.check
+
+        def undecided(budget, solver, **asked):
+            return unknown if asked["what"] == "blank_answer" else check(budget, solver, **asked)
+
+        with patch.object(SolverBudget, "check", undecided):
+            finding = self._finding(_item("n", _check("n.outcome != 99")))
+        assert "could not tell whether it refuses a blank" in finding["message"]
+        assert "removed" not in finding["suggestion"]
+
+    def test_a_gated_roster_items_check_is_judged_on_its_own_blank(self):
+        """The model bounds no blank of such an item, since the last iteration may
+        skip it; its check still refuses one in the iteration that asks it."""
+        qml = _main_block(_item("s"), _item("a")) + (
+            "    - id: r\n      kind: Roster\n      title: R\n      iterateOver: '3'\n"
+            "      labels:\n        1: One\n        2: Two\n      items:\n"
+        )
+        gate = _gate("s.outcome == 9")
+        for check, advised in (("p.outcome + 1 > 0", False), ("p.outcome != 1", True)):
+            text = qml + _item("p", gate + _check(check))
+            processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(text)))
+            [finding] = [i for i in processor.to_issues() if i["type"] == "tautological_postcondition"]
+            assert ("safely removed" in finding["suggestion"]) is advised
 
 
 @pytest.mark.integration
@@ -1028,16 +1340,6 @@ class TestLateCodeReadLint:
         assert _late_read_issues(_item("a"), _item("b", _gate("a.outcome == 2"))) == []
 
 
-def _main_block(*items: str, init: str = "") -> str:
-    """A questionnaire of ``items`` in one ``main`` block."""
-    return (
-        'qmlVersion: "2.0"\nquestionnaire:\n  title: t\n'
-        + (f'  codeInit: "{init}"\n' if init else "")
-        + "  blocks:\n    - id: main\n      title: Main\n      items:\n"
-        + "".join(items)
-    )
-
-
 @pytest.mark.integration
 class TestFileOrderConflict:
     """An item written before what its conditions read is a blocking
@@ -1095,8 +1397,8 @@ class TestFileOrderConflict:
         processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
         with patch("askalot_qml.core.validation_processor.proposed_order", side_effect=RuntimeError("boom")):
             issues = processor.to_issues()
+            assert processor.get_proposed_order().advice is None
         assert [i["type"] for i in issues if i["severity"] == "error"] == ["validation_incomplete"]
-        assert processor.get_proposed_order().advice is None
 
     def test_a_failing_conflict_check_is_validation_incomplete_not_silence(self):
         qml = _main_block(_item("q2", _gate("q5.outcome == 2")), _item("q5"))
@@ -1104,7 +1406,7 @@ class TestFileOrderConflict:
             processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml)))
             issues = processor.to_issues()
         # The builder fails closed too: an unchecked order withholds every verdict.
-        assert processor.engine.static_builder.solver_budget.withheld_reason == WITHHELD_READS_AHEAD
+        assert processor.engine.static_builder.solver_budget.withheld_reason == WITHHELD_ORDER_UNCHECKED
         assert "file_order_conflict" not in [i["type"] for i in issues]
         [incomplete] = [i for i in issues if i["type"] == "validation_incomplete"]
         assert incomplete["severity"] == "error"
@@ -5260,17 +5562,13 @@ class TestUnsafeCodeLint:
         assert healthy, "fixture must produce findings for this test to mean anything"
 
         broken = _processor("defect_unsupported_python.qml")
-        with patch.object(
-            ValidationProcessor,
-            "_sandbox_admissibility_issues",
-            side_effect=RuntimeError("boom"),
-        ):
+        with patch.object(ValidationProcessor, "_unsafe_code_issues", side_effect=RuntimeError("boom")):
             degraded = broken.to_issues()
 
         assert degraded, "a fault in one lint discarded every other lint's findings"
         assert not [i for i in degraded if i["type"] == "unsafe_code"]
-        # Everything the other lints found is still reported.
-        assert {i["type"] for i in degraded} == {i["type"] for i in healthy} - {"unsafe_code"}
+        # Everything the other lints found is still reported, and the fault with it.
+        assert {i["type"] for i in degraded} == {i["type"] for i in healthy} - {"unsafe_code"} | {"validation_incomplete"}
 
     def test_a_roster_iterateOver_is_linted(self):
         """``iterateOver`` is author Python the same sandbox evaluates (#729).

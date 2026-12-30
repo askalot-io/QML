@@ -37,6 +37,9 @@ msgstr "'pow' transmis comme fonction"
 msgid "A 'none' option that can be ticked with others"
 msgstr "Option « aucun » cochable avec d'autres options"
 
+msgid "A check that only warns did not finish"
+msgstr "Un contrôle qui n'émet que des avertissements ne s'est pas terminé"
+
 #, python-format
 msgid "A condition must not change an answer: %(construct)s"
 msgstr "Une condition ne doit pas modifier une réponse : %(construct)s"

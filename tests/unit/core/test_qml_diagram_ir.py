@@ -15,6 +15,10 @@ diagram-viewer rewrite:
   the top-level `layout` key never appear on any IR entry.
 - apply_validation_coloring inlines `classification` onto item entries
   (no separate `classes` map).
+- A condition points at every answer it reads, `.outcomes` included, and at the
+  version of a variable current where it is read: never one set later, unless
+  no earlier one exists; a block's at its first and its last member (#3193).
+- What a codeBlock reads from other items is a `code_ref` edge of its own.
 - Cycle edges carry `cycle_group`: independent rings get distinct indices in
   file order of their earliest member, stable when the topology lists its
   cycles in another order or an unrelated dependency reorders the chain (#760).
@@ -267,9 +271,9 @@ class TestConditionChiclets:
         assert matching[0]["source_kind"] == "pre"
         assert matching[0]["ref_kind"] == "item_outcome"
 
-    def test_variable_read_reference_targets_latest_version(self):
-        """A bare `is_adult` reference resolves to the highest emitted version
-        of that variable in the IR."""
+    def test_variable_read_reference_targets_the_version_an_earlier_item_set(self):
+        """A bare `is_adult` reference resolves to the version q1's codeBlock
+        set, which replaces the one codeInit gave it."""
         state = _make_state(
             [
                 {
@@ -286,7 +290,7 @@ class TestConditionChiclets:
         var_ids = sorted(v["id"] for v in ir["variables"] if v["name"] == "is_adult")
         assert var_ids == ["var_is_adult_v0", "var_is_adult_v1"]
         q2_pre = next(c for c in ir["conditions"] if c["owner_id"] == "q2" and c["kind"] == "pre")
-        # Reference points at the latest version (v1), not v0.
+        # Reference points at v1, which q2 reads, not v0.
         assert {"kind": "variable_read", "target_id": "var_is_adult_v1"} in q2_pre["references"]
         cond_ref_edges = [e for e in ir["edges"] if e["kind"] == "condition_ref"]
         assert any(
@@ -356,6 +360,176 @@ class TestConditionChiclets:
         assert len(q1_preconds) == 1
         assert q1_preconds[0]["predicate"] == "q1.outcome > 0"
         assert q2_preconds == []
+
+
+def _question(item_id, **extra):
+    return {"id": item_id, "input": {"control": "Editbox", "min": 0, "max": 10}, **extra}
+
+
+def _reads(ir, source, kind):
+    """What ``source`` points at with edges of ``kind``: (target, ref_kind)."""
+    return [(e["target"], e["ref_kind"]) for e in ir["edges"] if e["kind"] == kind and e["source"] == source]
+
+
+class TestWhatIsRead:
+    """#3193: an arrow for every read, to the source that is read there."""
+
+    ROSTER = [
+        {"id": "b1", "title": "B", "kind": "Group"},
+        {"id": "people", "title": "P", "kind": "Roster", "iterateOver": "3", "labels": {1: "A", 2: "B"}},
+        {"id": "b2", "title": "C", "kind": "Group"},
+    ]
+
+    def test_a_condition_on_a_rosters_answers_points_at_the_item(self):
+        state = _make_state(
+            [
+                _question("age", blockId="people"),
+                _question("z", blockId="b2", precondition=[{"predicate": "age.outcomes.get(1, 0) > 5"}]),
+            ],
+            blocks_data=self.ROSTER,
+        )
+        assert _reads(_build_ir(state), "z_pre_0", "condition_ref") == [("age", "item_outcome")]
+
+    def test_a_condition_points_at_the_version_set_before_it(self):
+        """q3 sets ``score`` again after q2 has read it: no source of q2's gate.
+        An item's own check runs before its own codeBlock."""
+        state = _make_state(
+            [
+                _question("q1", codeBlock="score = q1.outcome"),
+                _question("q2", precondition=[{"predicate": "score > 5"}]),
+                _question("q3", codeBlock="score = 0", postcondition=[{"predicate": "score > 1"}]),
+                _question("q4", precondition=[{"predicate": "score > 7"}]),
+            ],
+        )
+        ir = _build_ir(state)
+        anchor = {v["id"]: v["anchor_item_id"] for v in ir["variables"]}
+        read_from = {
+            condition: [anchor[target] for target, _ in _reads(ir, condition, "condition_ref")]
+            for condition in ("q2_pre_0", "q3_post_0", "q4_pre_0")
+        }
+        assert read_from == {"q2_pre_0": ["q1"], "q3_post_0": ["q1"], "q4_pre_0": ["q3"]}
+
+    def test_a_variable_set_only_later_points_at_its_first_version(self):
+        """The arrow shows what the reader waits for (a ``file_order_conflict``)."""
+        state = _make_state(
+            [
+                _question("q1", precondition=[{"predicate": "score > 5"}]),
+                _question("q2", codeBlock="score = 1"),
+                _question("q3", codeBlock="score = 2"),
+            ]
+        )
+        ir = _build_ir(state)
+        [(target, _)] = _reads(ir, "q1_pre_0", "condition_ref")
+        assert next(v["anchor_item_id"] for v in ir["variables"] if v["id"] == target) == "q2"
+
+    def test_a_block_condition_points_at_what_its_first_and_its_last_item_read(self):
+        """Every member adds to the counter the block's gate reads: two arrows,
+        not one per member. The mask of a Roster is read once, at its start."""
+        blocks = [
+            {"id": "b1", "title": "B", "kind": "Group"},
+            {"id": "gated", "title": "G", "kind": "Group", "precondition": [{"predicate": "n < 3"}]},
+            {"id": "people", "title": "P", "kind": "Roster", "iterateOver": "n", "labels": {1: "A", 2: "B"}},
+        ]
+        members = [_question(f"m{i}", blockId="gated", codeBlock="n = n + 1") for i in range(4)]
+        inside = [_question(f"p{i}", blockId="people", codeBlock="n = n + 1") for i in range(2)]
+        ir = _build_ir(_make_state([_question("q0"), *members, *inside], code_init="n = 0", blocks_data=blocks))
+        anchor = {v["id"]: v["anchor_item_id"] for v in ir["variables"]}
+        assert [anchor[t] for t, _ in _reads(ir, "block_gated_pre_0", "condition_ref")] == ["__init__", "m2"]
+        assert [anchor[t] for t, _ in _reads(ir, "people", "bitmask_source")] == ["m3"]
+
+    def test_a_roster_item_also_reads_what_the_iteration_before_left(self):
+        """p0 is asked again after p1 set the counter; the item after the Roster
+        reads only the last value."""
+        gate = {"precondition": [{"predicate": "n < 5"}]}
+        state = _make_state(
+            [
+                _question("q1", codeBlock="n = q1.outcome"),
+                _question("p0", blockId="people", codeBlock="n = n + p0.outcome", **gate),
+                _question("p1", blockId="people", codeBlock="n = n + p1.outcome", **gate),
+                _question("p2", blockId="people", codeBlock="seen = n"),
+                _question("z", blockId="b2", **gate),
+            ],
+            blocks_data=self.ROSTER,
+        )
+        ir = _build_ir(state)
+        anchor = {v["id"]: v["anchor_item_id"] for v in ir["variables"]}
+        read_from = {
+            condition: [anchor[target] for target, _ in _reads(ir, condition, "condition_ref")]
+            for condition in ("p0_pre_0", "p1_pre_0", "z_pre_0")
+        }
+        assert read_from == {"p0_pre_0": ["q1", "p1"], "p1_pre_0": ["p0", "p1"], "z_pre_0": ["p1"]}
+        assert [anchor[t] for t, _ in _reads(ir, "p2", "code_ref")] == ["p1"]
+
+    @pytest.mark.parametrize(
+        "first, labels, sources",
+        [
+            ({"codeBlock": "n = 0"}, {1: "A", 2: "B"}, ["p0"]),
+            ({"codeBlock": "n = 0", "precondition": [{"predicate": "q1.outcome > 3"}]}, {1: "A", 2: "B"}, ["p0", "p2"]),
+            ({"codeBlock": "n = p0.outcome + 1"}, {1: "A", 2: "B"}, ["p0", "p2"]),
+            ({}, {1: "A"}, ["q1"]),
+        ],
+        ids=["always reset first", "reset behind a gate", "a reset a blank stops", "one iteration"],
+    )
+    def test_a_value_no_iteration_can_see_is_not_read(self, first, labels, sources):
+        """p2 sets ``n`` last; p1 of the next iteration reads that only where
+        p0 did not surely set it anew."""
+        blocks = [self.ROSTER[0], {**self.ROSTER[1], "labels": labels}]
+        items = [
+            _question("q1", codeBlock="n = 1"),
+            _question("p0", blockId="people", **first),
+            _question("p1", blockId="people", precondition=[{"predicate": "n < 5"}]),
+            _question("p2", blockId="people", codeBlock="n = 9"),
+        ]
+        ir = _build_ir(_make_state(items, blocks_data=blocks))
+        anchor = {v["id"]: v["anchor_item_id"] for v in ir["variables"]}
+        assert [anchor[t] for t, _ in _reads(ir, "p1_pre_0", "condition_ref")] == sources
+
+    @pytest.mark.parametrize("mask, sources", [("1", ["q1"]), ("0b11", ["q1", "p2"]), ("q1.outcome", ["q1", "p2"])])
+    def test_a_fixed_mask_says_how_often_the_roster_runs(self, mask, sources):
+        """A mask that ticks one of two labels leaves no iteration before another."""
+        items = [
+            _question("q1", codeBlock="n = 1"),
+            _question("p1", blockId="people", precondition=[{"predicate": "n < 5"}]),
+            _question("p2", blockId="people", codeBlock="n = 9"),
+        ]
+        blocks = [self.ROSTER[0], {**self.ROSTER[1], "iterateOver": mask}]
+        ir = _build_ir(_make_state(items, blocks_data=blocks))
+        anchor = {v["id"]: v["anchor_item_id"] for v in ir["variables"]}
+        assert [anchor[t] for t, _ in _reads(ir, "p1_pre_0", "condition_ref")] == sources
+
+    def test_a_reset_of_an_item_code_answers_is_no_sure_reset(self):
+        """p0 answers p1 by code, so p1 is not asked and does not set ``n``
+        anew: p2 can read what p3 left in the iteration before."""
+        items = [
+            _question("q1", codeBlock="n = 1"),
+            _question("p0", blockId="people", codeBlock="p1.outcome = 2"),
+            _question("p1", blockId="people", codeBlock="n = 0"),
+            _question("p2", blockId="people", precondition=[{"predicate": "n < 5"}]),
+            _question("p3", blockId="people", codeBlock="n = 9"),
+        ]
+        ir = _build_ir(_make_state(items, blocks_data=self.ROSTER))
+        anchor = {v["id"]: v["anchor_item_id"] for v in ir["variables"]}
+        assert [anchor[t] for t, _ in _reads(ir, "p2_pre_0", "condition_ref")] == ["p1", "p3"]
+
+    def test_what_a_codeblock_reads_is_an_edge_from_its_item(self):
+        """Its own answer, a variable it sets itself and a comprehension's own
+        name are no reads of another item."""
+        code = "total = q1.outcome + age.outcomes.get(1, 0) + base\nown = q3.outcome + total + sum([x for x in [1, 2]])"
+        state = _make_state(
+            [
+                _question("q1", codeBlock="base = 1\nx = 2"),
+                _question("age", blockId="people"),
+                _question("q3", blockId="b2", codeBlock=code),
+                _question("q4", blockId="b2", codeBlock="base = 5"),
+            ],
+            blocks_data=self.ROSTER,
+        )
+        ir = _build_ir(state)
+        base = next(v["id"] for v in ir["variables"] if v["name"] == "base" and v["anchor_item_id"] == "q1")
+        assert _reads(ir, "q3", "code_ref") == [
+            ("q1", "item_outcome"), ("age", "item_outcome"), (base, "variable_read"),
+        ]
+        assert [e["source"] for e in ir["edges"] if e["kind"] == "code_ref"] == ["q3"] * 3
 
 
 class TestValidationColoringInlined:

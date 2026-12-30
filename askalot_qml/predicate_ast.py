@@ -22,7 +22,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from itertools import combinations
 from typing import Any, NamedTuple
 
@@ -503,3 +503,59 @@ def _verdict(value: bool, at: ast.AST) -> ast.expr:
     """``0 == 0`` or ``0 == 1``: a truth the condition grammar holds, which has
     no boolean literal."""
     return ast.copy_location(ast.Compare(_int_node(0, at), [ast.Eq()], [_int_node(0 if value else 1, at)]), at)
+
+
+def definitely_assigned(statements: list[ast.stmt]) -> set[str]:
+    """Names every path through *statements* assigns (#1024).
+
+    Classic definite assignment over the shapes a codeBlock uses: an
+    assignment binds its targets, an ``if`` binds what BOTH branches bind, a
+    loop binds nothing (its body may not run), and ``with`` / ``try`` bind what
+    their body binds. Anything else binds nothing.
+    """
+    bound: set[str] = set()
+    for st in statements:
+        if isinstance(st, (ast.Assign, ast.AugAssign)) or (
+            isinstance(st, ast.AnnAssign) and st.value is not None
+        ):
+            targets = st.targets if isinstance(st, ast.Assign) else [st.target]
+            for target in targets:
+                bound |= {
+                    n.id
+                    for n in ast.walk(target)
+                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
+                }
+        elif isinstance(st, ast.If):
+            bound |= definitely_assigned(st.body) & definitely_assigned(st.orelse)
+        elif isinstance(st, (ast.With, ast.Try)):
+            bound |= definitely_assigned(st.body)
+    return bound
+
+
+def certainly_binds(tree: ast.Module, name: str, answered: str | None, numbers: Collection[str]) -> bool:
+    """Whether a codeBlock certainly binds *name*: every statement is a plain
+    assignment that cannot raise, so none stops the block. A value is an
+    integer, a whole answer as it stands (a ``None`` too), an end of the
+    ``answered`` item's Range, or a sum, difference or product of integers and
+    the ``answered`` item's answer when that is a number (``numbers``). Any
+    other answer in arithmetic may be missing; ``answered`` is ``None`` when
+    the block's own item may have been left blank."""
+
+    def is_number(node: ast.expr) -> bool:
+        if isinstance(node, ast.BinOp):
+            return isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)) and is_number(node.left) and is_number(node.right)
+        if isinstance(node, ast.Constant):
+            return type(node.value) is int
+        return answered in numbers and outcome_ref_name(node) == answered
+
+    def cannot_raise(node: ast.expr) -> bool:
+        if isinstance(node, ast.Attribute) and node.attr in ("low", "high"):
+            return answered is not None and outcome_ref_name(node.value) == answered
+        return outcome_ref_name(node) is not None or is_number(node)
+
+    return name in definitely_assigned(tree.body) and all(
+        isinstance(st, ast.Assign)
+        and all(isinstance(target, ast.Name) for target in st.targets)
+        and cannot_raise(st.value)
+        for st in tree.body
+    )

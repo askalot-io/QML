@@ -20,18 +20,23 @@ IR shape (top-level arrays, no flat `nodes[]` with a `type` discriminator):
                       predicate, source_index,
                       references: [{kind, target_id}]}, ...],  # kind: "pre"|"post"
                       # references: "item_outcome" → item_id;
-                      #             "variable_read" → var_<name>_v<latest_version>
+                      #             "variable_read" → the var_<name>_v<n> current
+                      #             where the condition is read (_VariableVersions)
       "variables":  [{id, name, version, anchor_item_id}, ...],
       "edges":      [{source, target, kind}],
                     # kind: "topology"|"cycle"|"version_chain"|"condition_ref"
-                    #       |"bitmask_source"
+                    #       |"bitmask_source"|"code_ref"
                     # condition_ref edges connect a condition chiclet to each
                     # item/variable its predicate reads — one edge per reference.
                     # bitmask_source edges run from a Roster block id to the
                     # item/variable supplying its `iterateOver` bitmask (one
                     # edge per resolved reference). Source is the block id;
-                    # target is an item id (item-outcome read) or
-                    # var_<name>_v<latest_version> (variable read).
+                    # target is an item id (item-outcome read) or the
+                    # var_<name>_v<n> current at the Roster (variable read).
+                    # code_ref edges run from an item whose codeBlock reads
+                    # another item's answer, or a variable it does not set
+                    # itself, to that item or variable version. ref_kind on
+                    # the last three: "item_outcome"|"variable_read".
       "metadata":   {has_cycles, topological_order, cycle_nodes, cycle_edges}
     }
 
@@ -56,10 +61,14 @@ directly (no separate `classes` map) — single-pass consumption for the client.
 
 import ast
 import logging
+from bisect import bisect_left, bisect_right
+from collections.abc import Callable, Sequence
 from typing import Any
 
+from askalot_qml.core.asking_order import VARIABLE
 from askalot_qml.core.qml_topology import QMLTopology
 from askalot_qml.models.qml_state import QMLState
+from askalot_qml.predicate_ast import certainly_binds
 from askalot_qml.z3.static_builder import StaticBuilder
 
 
@@ -99,28 +108,18 @@ class QMLDiagramIR:
         blocks = self._emit_blocks(topology_items)
         items = self._emit_items(topology_items, topological_order)
         variables = self._emit_variables()
-        # Conditions need the variable index to resolve `Name(x)` references
-        # to the latest emitted version `var_<x>_v<n>` — build the index here
-        # and pass it down.
-        latest_variable_ids = _build_latest_variable_index(variables)
-        item_ids = set(self.items_by_id.keys())
-        conditions = self._emit_conditions(
-            topology_items,
-            item_ids=item_ids,
-            latest_variable_ids=latest_variable_ids,
+        versions = _VariableVersions(
+            variables, self.topology.items or [], self._roster_passes(topology_items), self._always_sets
         )
+        item_ids = set(self.items_by_id.keys())
+        conditions = self._emit_conditions(topology_items, item_ids=item_ids, versions=versions)
 
         chain = topological_order if topological_order else list(topology_items)
         edges = self._emit_topology_edges(chain)
         edges.extend(self._emit_version_chain_edges())
         edges.extend(self._emit_condition_ref_edges(conditions))
-        edges.extend(
-            self._emit_bitmask_source_edges(
-                topology_items,
-                item_ids=item_ids,
-                latest_variable_ids=latest_variable_ids,
-            )
-        )
+        edges.extend(self._emit_bitmask_source_edges(topology_items, item_ids=item_ids, versions=versions))
+        edges.extend(self._emit_code_ref_edges(versions))
         cycle_edges, cycle_members = self._emit_cycle_edges(chain)
         edges.extend(cycle_edges)
 
@@ -212,8 +211,9 @@ class QMLDiagramIR:
     def _emit_conditions(
         self,
         topology_items: set,
-        item_ids: set | None = None,
-        latest_variable_ids: dict[str, str] | None = None,
+        *,
+        item_ids: set,
+        versions: _VariableVersions,
     ) -> list[dict]:
         """Emit chiclet entries for block-level AND item-level pre/postconditions.
 
@@ -226,15 +226,17 @@ class QMLDiagramIR:
 
         Each condition also carries a `references` list — `{kind, target_id}`
         entries derived from the predicate AST. `kind='item_outcome'` points at
-        the item whose `.outcome` is read; `kind='variable_read'` points at the
-        latest emitted variable version with that name. See
+        the item whose answer is read; `kind='variable_read'` points at the
+        variable version current where the condition is read. See
         `_extract_predicate_references` for the parser.
-        """
-        if item_ids is None:
-            item_ids = set(self.items_by_id.keys())
-        if latest_variable_ids is None:
-            latest_variable_ids = {}
 
+        A block's condition is read at each of its members, and a member's
+        codeBlock can set the variable for the next: it points at the version
+        its first member reads and at the one its last does, not at one per
+        member, which for a counter would be an arrow per item. A condition read
+        in a Roster also points at what the iteration before left
+        (`_VariableVersions.read`).
+        """
         out: list[dict] = []
 
         # Block-level conditions — emitted once per block. R24/R25 (2026-05-14):
@@ -246,8 +248,8 @@ class QMLDiagramIR:
             block_id = block.get("id", "")
             if not block_id:
                 continue
-            block_items = self.items_by_block.get(block_id, [])
-            if not any(item.get("id") in topology_items for item in block_items):
+            members = self._members(block_id, topology_items)
+            if not members:
                 continue
             self._emit_condition_list(
                 owner=block,
@@ -255,7 +257,8 @@ class QMLDiagramIR:
                 owner_kind="block",
                 id_prefix=f"block_{block_id}",
                 item_ids=item_ids,
-                latest_variable_ids=latest_variable_ids,
+                versions=versions,
+                readers=(members[0], members[-1]),
                 out=out,
             )
 
@@ -272,11 +275,56 @@ class QMLDiagramIR:
                 owner_kind="item",
                 id_prefix=item_id,
                 item_ids=item_ids,
-                latest_variable_ids=latest_variable_ids,
+                versions=versions,
+                readers=(item_id,),
                 out=out,
             )
 
         return out
+
+    def _roster_passes(self, topology_items: set) -> list[list[str]]:
+        """Each Roster's items, in the order one iteration asks them; a Roster
+        that runs once at most has no iteration before another."""
+
+        def runs(block: dict) -> int:
+            labels = block.get("labels") or {}
+            try:
+                mask = ast.literal_eval(str(block.get("iterateOver", "")).strip())
+            except (ValueError, SyntaxError):
+                return len(labels)
+            return sum(1 for bit in labels if int(bit) & mask) if isinstance(mask, int) else len(labels)
+
+        return [
+            self._members(block["id"], topology_items)
+            for block in self.state.get_blocks()
+            if block.get("kind") == "Roster" and block.get("id") and runs(block) > 1
+        ]
+
+    def _always_sets(self, item_id: str, name: str) -> bool:
+        """Whether every iteration that passes Roster item ``item_id`` sets
+        ``name`` there: it has no gate, no other item of the Roster answers it by
+        code (it is then not asked, and its codeBlock does not run), and its
+        codeBlock cannot stop first."""
+        item = self.items_by_id[item_id]
+        block = self.state.get_block(item.get("blockId")) or {}
+        if item.get("precondition") or block.get("precondition") or not item.get("codeBlock"):
+            return False
+        stores = self.topology.asking.census.stores
+        if any(
+            item_id in stores.get(other["id"], ())
+            for other in self.items_by_block.get(item.get("blockId"), [])
+            if other["id"] != item_id
+        ):
+            return False
+        try:
+            tree = ast.parse(item["codeBlock"])
+        except SyntaxError:
+            return False
+        return certainly_binds(tree, name, None, ())
+
+    def _members(self, block_id: str, topology_items: set) -> list[str]:
+        """The block's items in file order, those the topology holds."""
+        return [item["id"] for item in self.items_by_block.get(block_id, []) if item.get("id") in topology_items]
 
     @staticmethod
     def _emit_condition_list(
@@ -285,7 +333,8 @@ class QMLDiagramIR:
         owner_kind: str,
         id_prefix: str,
         item_ids: set,
-        latest_variable_ids: dict[str, str],
+        versions: _VariableVersions,
+        readers: Sequence[str],
         out: list[dict],
     ) -> None:
         """Append one chiclet entry per pre/postcondition declared on ``owner``.
@@ -311,7 +360,7 @@ class QMLDiagramIR:
                         "references": _extract_predicate_references(
                             predicate,
                             item_ids,
-                            latest_variable_ids,
+                            lambda name: [v for reader in readers for v in versions.read(name, reader)],
                         ),
                     }
                 )
@@ -388,7 +437,7 @@ class QMLDiagramIR:
         self,
         topology_items: set,
         item_ids: set,
-        latest_variable_ids: dict[str, str],
+        versions: _VariableVersions,
     ) -> list[dict]:
         """Emit one ``bitmask_source`` edge per Roster block → iterateOver reference (R11).
 
@@ -401,7 +450,8 @@ class QMLDiagramIR:
         Source is the block id; target resolution reuses the same predicate
         AST walker the condition chiclets use (`_extract_predicate_references`)
         so ``q_meals.outcome`` → the item id and bare ``family_mask`` → the
-        latest emitted ``var_family_mask_v<N>``. A reference that resolves to
+        ``var_family_mask_v<N>`` current at the Roster's first item, where the
+        expression is evaluated. A reference that resolves to
         neither (Python builtin, not-yet-emitted variable) yields no edge —
         same silent-skip discipline as ``_emit_condition_ref_edges``. Blocks
         with no topology items, non-Roster blocks, and empty/blank
@@ -414,12 +464,13 @@ class QMLDiagramIR:
             block_id = block.get("id", "")
             if not block_id:
                 continue
-            block_items = self.items_by_block.get(block_id, [])
-            if not any(item.get("id") in topology_items for item in block_items):
+            members = self._members(block_id, topology_items)
+            if not members:
                 continue
             iterate_over = block.get("iterateOver", "") or ""
+            # Evaluated once, as the Roster starts: no iteration has set anything yet.
             for ref in _extract_predicate_references(
-                iterate_over, item_ids, latest_variable_ids
+                iterate_over, item_ids, lambda name, start=members[0]: [versions.current(name, start)]
             ):
                 target = ref.get("target_id")
                 if not target:
@@ -432,6 +483,29 @@ class QMLDiagramIR:
                         "ref_kind": ref.get("kind"),
                     }
                 )
+        return out
+
+    def _emit_code_ref_edges(self, versions: _VariableVersions) -> list[dict]:
+        """Emit one ``code_ref`` edge per read of a codeBlock.
+
+        What a block reads is the census's (``Census.code_reads``): not its own
+        item's answer, nor an answer or a variable it sets itself, whose earlier
+        value the version chain shows. A read of a variable names what it holds
+        as the block starts (``_VariableVersions.read``).
+        """
+        code_reads = self.topology.asking.census.code_reads
+        place = {item_id: i for i, item_id in enumerate(self.topology.items or [])}
+        out: list[dict] = []
+        for item_id in self.topology.items or []:
+            reads = code_reads.get(item_id, frozenset())
+            answers = sorted((read for read in reads if not read.startswith(VARIABLE)), key=place.__getitem__)
+            variables = sorted(read.removeprefix(VARIABLE) for read in reads if read.startswith(VARIABLE))
+            targets = [("item_outcome", answer) for answer in answers]
+            targets += [("variable_read", version) for name in variables for version in versions.read(name, item_id)]
+            out.extend(
+                {"source": item_id, "target": target, "kind": "code_ref", "ref_kind": ref_kind}
+                for ref_kind, target in targets
+            )
         return out
 
     def _emit_topology_edges(self, chain: list[str]) -> list[dict]:
@@ -714,45 +788,87 @@ class QMLDiagramIR:
 # Module-level helpers: predicate reference extraction.
 #
 # Kept at module scope (not on QMLDiagramIR) so the parser is pure and easy to
-# test in isolation. The condition emitter passes `item_ids` and
-# `latest_variable_ids` so the parser doesn't need to know about QMLDiagramIR's
-# internal state shape.
+# test in isolation. The condition emitter passes `item_ids` and the variable
+# versions so the parser doesn't need to know about QMLDiagramIR's internal
+# state shape.
 # ---------------------------------------------------------------------------
 
 
-def _build_latest_variable_index(variables: list[dict]) -> dict[str, str]:
-    """Map variable name → id of the highest-version emitted node.
+class _VariableVersions:
+    """Which emitted version of a variable an item reads.
 
-    The backbone diagram resolves bare `Name(x)` references in a predicate to
-    the latest emitted version of `x` because the IR does not (yet) carry
-    per-condition in-scope analysis. Higher version numbers win; ties (which
-    shouldn't occur — SSA versions are unique per name) keep the first seen.
+    Versions are numbered in file order, the order the interview asks in, so
+    the version current at an item is the last one an earlier item's codeBlock,
+    or codeInit, set: an item's conditions and the start of its own codeBlock
+    come before what that codeBlock sets. A Roster asks its items again in each
+    iteration, so an item in one also reads what the iteration before left,
+    unless an item before it in the Roster always sets the variable anew
+    (``always_sets``).
     """
-    out: dict[str, str] = {}
-    best_version: dict[str, int] = {}
-    for v in variables:
-        name = v.get("name")
-        version = v.get("version")
-        vid = v.get("id")
-        if not name or vid is None or version is None:
-            continue
-        if name not in best_version or version > best_version[name]:
-            best_version[name] = version
-            out[name] = vid
-    return out
+
+    def __init__(
+        self,
+        variables: list[dict],
+        file_order: Sequence[str],
+        rosters: Sequence[Sequence[str]],
+        always_sets: Callable[[str, str], bool],
+    ) -> None:
+        self._always_sets = always_sets
+        #: Per Roster item, the items one iteration asks before it.
+        self._before = {item: members[:i] for members in rosters for i, item in enumerate(members)}
+        self._place = {item_id: i for i, item_id in enumerate(file_order)}
+        #: Per Roster item, the place of the last item of its Roster.
+        self._pass_end = {item: self._place[members[-1]] for members in rosters for item in members}
+        #: Per name, where each version is set and its node id, by version.
+        self._places: dict[str, list[int]] = {}
+        self._ids: dict[str, list[str]] = {}
+        for variable in sorted(variables, key=lambda v: v["version"]):
+            # codeInit is no item: it runs before the first one.
+            self._places.setdefault(variable["name"], []).append(self._place.get(variable["anchor_item_id"], -1))
+            self._ids.setdefault(variable["name"], []).append(variable["id"])
+
+    def current(self, name: str, reader: str) -> str | None:
+        """The node id of the version of ``name`` current at item ``reader``.
+
+        A variable set only later (a ``file_order_conflict`` or a
+        ``code_reads_later`` finding) reads as its first version: the arrow then
+        shows the author what the reader waits for. None for a name that is no
+        emitted variable."""
+        ids = self._ids.get(name)
+        if ids is None:
+            return None
+        earlier = bisect_left(self._places[name], self._place[reader])
+        return ids[max(earlier - 1, 0)]
+
+    def read(self, name: str, reader: str) -> list[str]:
+        """The node ids of the versions of ``name`` item ``reader`` can read: the
+        one current there and, in a Roster, the last one its items set from
+        ``reader`` on, which the next iteration reads."""
+        current = self.current(name, reader)
+        if current is None:
+            return []
+        versions = [current]
+        if reader in self._pass_end and not any(self._always_sets(item, name) for item in self._before[reader]):
+            places = self._places[name]
+            last = bisect_right(places, self._pass_end[reader]) - 1
+            if last >= 0 and places[last] >= self._place[reader] and self._ids[name][last] != current:
+                versions.append(self._ids[name][last])
+        return versions
 
 
 def _extract_predicate_references(
     predicate: str,
     item_ids: set,
-    latest_variable_ids: dict[str, str],
+    versions_read: Callable[[str], Sequence[str | None]],
 ) -> list[dict]:
     """Walk the predicate AST and collect references to items and variables.
 
     Returns a deduped list of `{kind, target_id}` dicts:
-      - kind='item_outcome', target_id=<item_id>     for `item_id.outcome`
+      - kind='item_outcome', target_id=<item_id>     for `item_id.outcome`, and
+        `item_id.outcomes` (a Roster item's answers by iteration)
       - kind='variable_read', target_id=<var_x_vN>   for bare `Name(x)` where
-        `x` is in the variables index
+        `x` is an emitted variable: each version `versions_read` gives for it
+        (none for any other name)
 
     Names that match neither an item id nor a known variable are ignored —
     they're typically Python builtins (`max`, `len`, `True`) or references to
@@ -770,19 +886,16 @@ def _extract_predicate_references(
     seen: set = set()
     refs: list[dict] = []
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr == "outcome":
+        if isinstance(node, ast.Attribute) and node.attr in ("outcome", "outcomes"):
             if isinstance(node.value, ast.Name) and node.value.id in item_ids:
                 key = ("item_outcome", node.value.id)
                 if key not in seen:
                     seen.add(key)
                     refs.append({"kind": "item_outcome", "target_id": node.value.id})
         elif isinstance(node, ast.Name):
-            name = node.id
-            target_id = latest_variable_ids.get(name)
-            if target_id is None:
-                continue
-            key = ("variable_read", target_id)
-            if key not in seen:
-                seen.add(key)
-                refs.append({"kind": "variable_read", "target_id": target_id})
+            for target_id in versions_read(node.id):
+                key = ("variable_read", target_id)
+                if target_id is not None and key not in seen:
+                    seen.add(key)
+                    refs.append({"kind": "variable_read", "target_id": target_id})
     return refs

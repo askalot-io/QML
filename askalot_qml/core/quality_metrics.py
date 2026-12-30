@@ -185,6 +185,8 @@ def compute_quality_report(
     classifications: dict[str, Any],
     postcondition_records: list[dict[str, Any]],
     issues: list[dict[str, Any]],
+    *,
+    hygiene_checked: bool = True,
 ) -> dict[str, Any]:
     """Compute the D2–D8 mechanical scorecard from validation artifacts.
 
@@ -196,6 +198,8 @@ def compute_quality_report(
         postcondition_records: ``StaticBuilder.analyze_postconditions()``.
         issues: ``ValidationProcessor.to_issues()`` — reused for hygiene
             policy (D2) so exemptions stay single-sited.
+        hygiene_checked: Whether the lint D2 counts from finished. One that
+            raised found nothing it can vouch for, so D2 is not graded.
 
     Returns:
         ``{"dimensions": {<name>: {"id", "grade", "metrics", "offenders",
@@ -271,7 +275,11 @@ def compute_quality_report(
                 dimension["metrics"]["undecided_items"] = len(undecided)
 
     dimensions = {
-        "instrument_economy": _instrument_economy(builder, issues),
+        "instrument_economy": (
+            _instrument_economy(builder, issues)
+            if hygiene_checked
+            else _dimension("D2", GRADE_NA, {"reason": REASON_CHECKS_CUT_SHORT}, [])
+        ),
         "quality_gate_density": gate_density,
         "verification_coverage": _verification_coverage(state, builder),
         "structural_complexity": _structural_complexity(state, topology, items),
@@ -817,6 +825,9 @@ def _burden_balance(
     """
     if not items:
         return _dimension("D8", GRADE_NA, {"items_total": 0}, [])
+    if not classifications:
+        # Read as "nothing is guaranteed", a failed classification would grade.
+        return _dimension("D8", GRADE_NA, {"reason": REASON_NO_CLASSIFICATIONS}, [])
 
     def status_of(item_id: str) -> str:
         return (

@@ -15,11 +15,12 @@ import ast
 import logging
 import operator
 import re
-from collections.abc import Collection, Mapping
-from typing import Any
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from typing import Any, Literal, NamedTuple
 
 from babel import Locale, UnknownLocaleError
-from z3 import And, Bool, Implies, Not, Solver, sat
+from z3 import And, Bool, BoolRef, CheckSatResult, Implies, Not, Solver, sat, unsat
 
 from askalot_qml.core import display_text
 from askalot_qml.core.asking_order import (
@@ -44,6 +45,8 @@ from askalot_qml.messages import Sentence
 from askalot_qml.models.qml_state import Condition, QMLState, QuestionnaireItem
 from askalot_qml.predicate_ast import (
     MAX_UNFOLDED_VALUES,
+    certainly_binds,
+    definitely_assigned,
     name_reads,
     none_test_of,
     none_test_operands,
@@ -52,7 +55,7 @@ from askalot_qml.predicate_ast import (
     outcome_ref_name,
 )
 from askalot_qml.z3.item_classifier import ItemClassifier
-from askalot_qml.z3.solver_budget import WITHHELD_READS_AHEAD
+from askalot_qml.z3.solver_budget import WITHHELD_ORDER_UNCHECKED, WITHHELD_READS_AHEAD, pushed
 from askalot_qml.z3.static_builder import StaticBuilder
 
 
@@ -228,33 +231,6 @@ def _syntax_error_detail(source: str, mode: str) -> str | None:
     return None
 
 
-def _definitely_assigned(statements: list[ast.stmt]) -> set[str]:
-    """Names every path through *statements* assigns (#1024).
-
-    Classic definite assignment over the shapes a codeBlock uses: an
-    assignment binds its targets, an ``if`` binds what BOTH branches bind, a
-    loop binds nothing (its body may not run), and ``with`` / ``try`` bind what
-    their body binds. Anything else binds nothing.
-    """
-    bound: set[str] = set()
-    for st in statements:
-        if isinstance(st, (ast.Assign, ast.AugAssign)) or (
-            isinstance(st, ast.AnnAssign) and st.value is not None
-        ):
-            targets = st.targets if isinstance(st, ast.Assign) else [st.target]
-            for target in targets:
-                bound |= {
-                    n.id
-                    for n in ast.walk(target)
-                    if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store)
-                }
-        elif isinstance(st, ast.If):
-            bound |= _definitely_assigned(st.body) & _definitely_assigned(st.orelse)
-        elif isinstance(st, (ast.With, ast.Try)):
-            bound |= _definitely_assigned(st.body)
-    return bound
-
-
 def _assignment_guard(tree: ast.Module, name: str) -> ast.expr | None:
     """The condition under which a codeBlock assigns *name*, or None for
     "assumed always".
@@ -270,7 +246,7 @@ def _assignment_guard(tree: ast.Module, name: str) -> ast.expr | None:
     whole block count as always assigning: the lint then says less, never
     something false. So does a test that checks an outcome against ``None``.
     """
-    if name in _definitely_assigned(tree.body):
+    if name in definitely_assigned(tree.body):
         return None
     guards: list[ast.expr] = []
     for st in tree.body:
@@ -280,8 +256,8 @@ def _assignment_guard(tree: ast.Module, name: str) -> ast.expr | None:
             continue
         if not isinstance(st, ast.If):
             return None
-        in_body = name in _definitely_assigned(st.body)
-        in_else = name in _definitely_assigned(st.orelse)
+        in_body = name in definitely_assigned(st.body)
+        in_else = name in definitely_assigned(st.orelse)
         other = st.orelse if in_body else st.body
         if in_body == in_else or name in StaticBuilder._collect_leaking_bound_names(
             ast.Module(body=other, type_ignores=[])
@@ -298,35 +274,6 @@ def _assignment_guard(tree: ast.Module, name: str) -> ast.expr | None:
     if not guards:
         return None
     return guards[0] if len(guards) == 1 else ast.BoolOp(op=ast.Or(), values=guards)
-
-
-def _certainly_binds(tree: ast.Module, name: str, answered: str | None, numbers: Collection[str]) -> bool:
-    """Whether a codeBlock certainly binds *name*: every statement is a plain
-    assignment that cannot raise, so none stops the block. A value is an
-    integer, a whole answer as it stands (a ``None`` too), an end of the
-    ``answered`` item's Range, or a sum, difference or product of integers and
-    the ``answered`` item's answer when that is a number (``numbers``). Any
-    other answer in arithmetic may be missing; ``answered`` is ``None`` when
-    the block's own item may have been left blank."""
-
-    def is_number(node: ast.expr) -> bool:
-        if isinstance(node, ast.BinOp):
-            return isinstance(node.op, (ast.Add, ast.Sub, ast.Mult)) and is_number(node.left) and is_number(node.right)
-        if isinstance(node, ast.Constant):
-            return type(node.value) is int
-        return answered in numbers and outcome_ref_name(node) == answered
-
-    def cannot_raise(node: ast.expr) -> bool:
-        if isinstance(node, ast.Attribute) and node.attr in ("low", "high"):
-            return answered is not None and outcome_ref_name(node.value) == answered
-        return outcome_ref_name(node) is not None or is_number(node)
-
-    return name in _definitely_assigned(tree.body) and all(
-        isinstance(st, ast.Assign)
-        and all(isinstance(target, ast.Name) for target in st.targets)
-        and cannot_raise(st.value)
-        for st in tree.body
-    )
 
 
 def _parsed_condition(condition: Mapping[str, Any]) -> ast.expr | None:
@@ -790,6 +737,33 @@ def _proposal_excerpt(order: tuple[str, ...], place: Mapping[str, int], conflict
     return ", ".join([*(["…"] if start > 0 else []), *stretch, *(["…"] if end < len(order) else [])])
 
 
+#: What the checks look for, in the author's words: a check that fails names it
+#: (``ValidationProcessor._guarded``).
+_ITEM_VERDICTS = "items that can never be shown and answer checks that no answer can pass"
+_GLOBAL_CONFLICT = "answer checks that no respondent can pass together"
+_CYCLES = "items that depend on each other in a cycle"
+_FILE_ORDER = "items asked before what their conditions read"
+_DEAD_CODE = "items unreachable once earlier answers are given"
+_HYGIENE = "unused variables and answer checks that repeat the input limits"
+_REFERENCES = "conditions that read an answer that may be missing"
+_UNSET_READS = "variables read before they are set"
+_REQUIRED_ONLY = "answer checks that only make a question required"
+
+
+#: On which of the walks that ask a question its check refuses a blank.
+type BlankRefusal = Literal["never", "sometimes", "always"]
+
+
+class _Lint(NamedTuple):
+    """One lint of ``to_issues``: a method that appends its findings to the
+    list it is given, so what it proved before a failure is kept."""
+
+    method: str
+    looks_for: str
+    #: Whether it can make an error, so that its failure must block publication.
+    blocking: bool
+
+
 class ValidationProcessor:
     """
     Validation mode processor for static questionnaire validation.
@@ -835,11 +809,15 @@ class ValidationProcessor:
         self._postcondition_records: list[dict[str, Any]] | None = None
 
         self._proposal: ProposedOrder | None = None
-        # Whether computing the proposed order failed (``get_proposed_order``).
-        self._order_check_failed = False
-        #: Whether a level of the validation hierarchy failed, so that its
-        #: findings are missing (``_hierarchy_issues`` reports it).
-        self._level_failed = False
+        #: What each check that raised was looking for -> whether a finding of
+        #: it can block publication (``_guarded``, ``_failed_check_issues``).
+        self._failed_checks: dict[str, bool] = {}
+        #: Each ``(item, variable)`` a codeBlock finding of
+        #: ``uninitialized_read`` names: the late-read lint leaves it that read.
+        self._uninitialized_code_reads: set[tuple[str, str]] = set()
+        #: What ``_refuses_a_blank`` answered, per question asked: a block's
+        #: postcondition asks it of the same item for each of its neighbours.
+        self._blank_refusals: dict[tuple[str, bool], BlankRefusal | None] = {}
 
         # The guard tree (#1970), built at most once per build and only when
         # asked (``get_guard_tree``): its Z3 checks are bounded per check and per
@@ -877,19 +855,64 @@ class ValidationProcessor:
         if self._classifications is not None:
             return self._classifications
 
-        try:
+        # A run that fails keeps what it proved before, and is made again when
+        # asked again: kept, it would read as a finished one.
+        found: dict[str, Any] = {}
+        with self._guarded(_ITEM_VERDICTS, blocking=True):
             self.logger.info("Running Z3 validation...")
             item_count = len(self.engine.get_items())
             with create_span("qml.z3_validation", {"item_count": item_count}):
                 classifier = ItemClassifier(self.engine.static_builder)
-                self._classifications = classifier.classify_all_items()
+                classifier.classify_all_items(found)
+            self._classifications = found
             self.logger.info("Z3 validation completed successfully")
-        except Exception as e:
-            self.logger.error(f"Z3 validation failed: {e}", exc_info=True)
-            self._classifications = {}
-            self._level_failed = True
 
-        return self._classifications
+        return found
+
+    @contextmanager
+    def _guarded(self, looked_for: str, *, blocking: bool) -> Iterator[None]:
+        """Run a check so that its failure costs its own findings only, and is said.
+
+        The one place a check's exception is caught. ``to_issues`` feeds the
+        validation endpoint, which turns an exception into a 500, and the publish
+        gate, which turns it into a refusal naming no cause; and a failure that
+        is only logged lets a questionnaire through on a check nobody made.
+        So the failure is recorded, and ``_failed_check_issues`` reports it:
+        ``looked_for`` is what the check looks for, in the author's words, and
+        ``blocking`` whether one of its findings blocks publication.
+        """
+        try:
+            yield
+        except Exception as e:
+            self.logger.error(f"The check for {looked_for} failed: {e}", exc_info=True)
+            self._failed_checks[looked_for] = blocking or self._failed_checks.get(looked_for, False)
+
+    def _failed_check_issues(self) -> list[dict[str, Any]]:
+        """One finding per check that raised (``_guarded``): the blocking
+        ``validation_incomplete`` where an error may be missing, since soundness
+        is then unknown, else a ``check_not_run`` warning."""
+        issues: list[dict[str, Any]] = []
+        for looked_for, blocking in self._failed_checks.items():
+            if blocking:
+                message = (
+                    f"The logic check failed while it looked for {looked_for}, so such a fault may be "
+                    f"missing here and the questionnaire's soundness is unknown."
+                )
+            else:
+                message = (
+                    f"The check for {looked_for} failed before it finished, so such a warning may be "
+                    f"missing here. This does not block publication."
+                )
+            issues.append(
+                {
+                    "item_id": None,
+                    "severity": "error" if blocking else "warning",
+                    "type": "validation_incomplete" if blocking else "check_not_run",
+                    "message": message,
+                    "suggestion": "Check again; if this persists, report the questionnaire to support.",
+                }
+            )
+        return issues
 
     def get_guard_tree(self) -> dict[str, Any]:
         """The questionnaire's guard tree, for the diagram's Tree view (``POST /guard-tree``).
@@ -924,22 +947,18 @@ class ValidationProcessor:
         the file rewritten in it would still conflict.
         """
         if self._proposal is None:
-            try:
+            with self._guarded(_FILE_ORDER, blocking=True):
                 self._proposal = proposed_order(self.engine.topology.asking)
-            except Exception as e:
-                # Fail closed: the order checks did not finish, which
-                # ``_hierarchy_issues`` reports as a blocking
-                # ``validation_incomplete``; meanwhile there is no proposal
-                # and no late read to report.
-                self.logger.error(f"Proposed order failed: {e}", exc_info=True)
-                self._order_check_failed = True
-                items = tuple(self.engine.topology.asking.census.items)
-                self._proposal = ProposedOrder(
-                    order=items, written=items, late_reads=(), skipped=frozenset(), give_way={}, clears=False
-                )
+                return self._proposal
+            # Computing it failed: no proposal and no late read to report. It is
+            # not kept, so the next ``to_issues`` reports a failure of its own.
+            items = tuple(self.engine.topology.asking.census.items)
+            return ProposedOrder(
+                order=items, written=items, late_reads=(), skipped=frozenset(), give_way={}, clears=False
+            )
         return self._proposal
 
-    def _late_code_read_issues(self, uninitialized: set[tuple[str, str]]) -> list[dict[str, Any]]:
+    def _late_code_read_issues(self, issues: list[dict[str, Any]]) -> None:
         """One WARNING per codeBlock read written before its supplier.
 
         The block then reads an answer not given yet (``None``) or a variable's
@@ -950,13 +969,12 @@ class ValidationProcessor:
         points at the proposed order where it asks every supplier first, else
         names why it cannot (``ProposedOrder.give_way``). A warning, never
         blocking: the order the author wrote is riskier, not wrong. A read ``uninitialized_read`` already reports on the same block
-        (``uninitialized``) is left to it.
+        (``_uninitialized_code_reads``) is left to it.
         """
         proposal = self.get_proposed_order()
         proposed_place = {item: index for index, item in enumerate(proposal.order)}
-        issues: list[dict[str, Any]] = []
         for late in proposal.late_reads:
-            if late.variable and (late.reader, late.name) in uninitialized:
+            if late.variable and (late.reader, late.name) in self._uninitialized_code_reads:
                 continue
             suppliers = ", ".join(f"'{supplier}'" for supplier in late.suppliers)
             if late.variable:
@@ -1001,7 +1019,6 @@ class ValidationProcessor:
                     "suggestion": suggestion,
                 }
             )
-        return issues
 
     def _get_postcondition_records(self) -> list[dict[str, Any]]:
         """Return the builder's postcondition analysis records (lazy-loaded).
@@ -1058,6 +1075,49 @@ class ValidationProcessor:
             List of issue dicts, each with keys ``item_id``, ``severity``,
             ``type``, ``message``, and ``suggestion``.
         """
+        issues: list[dict[str, Any]] = []
+        self._uninitialized_code_reads.clear()
+        # What an earlier call left: a check that failed then is made again here.
+        self._failed_checks.clear()
+        self._blank_refusals.clear()
+        for lint in self._LINTS:
+            self._run_lint(lint, issues)
+        self._hierarchy_issues(issues, deep=deep)
+        # After every solver check, which has then run under the budget.
+        self._run_lint(self._UNDECIDED_LINT, issues)
+        issues.extend(self._failed_check_issues())
+        return issues
+
+    #: The lints, in the order they run. A lint added here is guarded, and the
+    #: test that makes each one raise covers it.
+    _LINTS: tuple[_Lint, ...] = (
+        _Lint("_classification_issues", _ITEM_VERDICTS, blocking=True),
+        # Variable- and postcondition-level aggregates, from the builder's
+        # read/write census and its postcondition analysis.
+        _Lint("_hygiene_issues", _HYGIENE, blocking=False),
+        _Lint("_frozen_variable_issues", "conditions on a value that never changes", blocking=True),
+        # Sourced from the AUTHORED tree (item kinds, titles, block metadata)
+        # rather than from the Z3 census the hygiene lints read.
+        _Lint("_authoring_issues", "wording and answer rules that mislead a respondent", blocking=False),
+        # Pairwise reachability questions, so neither per item nor whole
+        # questionnaire: is what a condition reads there when it runs.
+        _Lint("_condition_reference_issues", _REFERENCES, blocking=False),
+        _Lint("_uninitialized_read_issues", _UNSET_READS, blocking=False),
+        # After the uninitialized-read lint, whose finding on the same read wins.
+        _Lint("_late_code_read_issues", "code that reads a value set later", blocking=False),
+        _Lint("_unsafe_code_issues", "code that is not allowed", blocking=True),
+        _Lint("_duplicate_id_issues", "ids used more than once", blocking=True),
+    )
+    #: Apart, because it reports on the solver checks every other one makes.
+    _UNDECIDED_LINT = _Lint("_undecided_check_issues", "conditions it could not decide", blocking=True)
+
+    def _run_lint(self, lint: _Lint, issues: list[dict[str, Any]]) -> None:
+        with self._guarded(lint.looks_for, blocking=lint.blocking):
+            getattr(self, lint.method)(issues)
+
+    def _classification_issues(self, issues: list[dict[str, Any]]) -> None:
+        """The findings of the per-item verdicts and of the coverage gaps
+        recorded beside them (``get_item_classifications``)."""
         classifications = self.get_item_classifications()
 
         # Items whose postcondition merely restates the control's own min/max
@@ -1067,11 +1127,12 @@ class ValidationProcessor:
         # defect, two overlapping findings (#167). The more specific
         # duplicate_input_bound wins; the ``tautological_postcondition`` branch
         # below suppresses these to avoid the double-report.
-        duplicate_bound_items = {
-            r["item_id"] for r in self._get_postcondition_records() if r["duplicate_input_bound"]
-        }
+        duplicate_bound_items: set[str] = set()
+        with self._guarded(_HYGIENE, blocking=False):
+            duplicate_bound_items = {
+                r["item_id"] for r in self._get_postcondition_records() if r["duplicate_input_bound"]
+            }
 
-        issues: list[dict[str, Any]] = []
         # A block's condition is composed into every item of the block, so the
         # builder records its gap once per item, and the same predicate can
         # lower differently in each item's context (a self-reference). It is
@@ -1190,16 +1251,61 @@ class ValidationProcessor:
                 and not post_vacuous
                 and item_id not in duplicate_bound_items
             ):
+                refuses = self._refuses_a_blank(item_id)
+                required = self._required_by_block_check(item_id)
+                names = _ordinals([f"'{other}'" for other in required]) if required else ""
+                if refuses is None:
+                    message = (
+                        f"Item '{item_id}' has a postcondition that every given answer meets. The logic "
+                        f"check could not tell whether it refuses a blank, which would make the "
+                        f"question required."
+                    )
+                    suggestion = (
+                        f"Keep the postcondition if '{item_id}' must be answered: without it a blank may "
+                        f"pass. It checks nothing about the answer itself; if it was meant to, correct it."
+                    )
+                elif refuses == "sometimes":
+                    message = (
+                        f"Item '{item_id}' has a postcondition that every given answer meets: "
+                        f"all it can do is refuse a blank, depending on other answers."
+                    )
+                    suggestion = (
+                        f"Keep the postcondition if a blank must be refused for '{item_id}' there. It checks "
+                        f"nothing about the answer itself; if it was meant to, correct it."
+                    )
+                elif refuses == "always":
+                    message = (
+                        f"Item '{item_id}' has a postcondition that every given answer meets: "
+                        f"all it does is refuse a blank, which makes the question required."
+                    )
+                    suggestion = (
+                        f"Keep the postcondition if '{item_id}' must be answered. It checks nothing "
+                        f"about the answer itself; if it was meant to, correct it."
+                    )
+                elif required:
+                    message = (
+                        f"Item '{item_id}' has a postcondition that is always true for '{item_id}', but its "
+                        f"block puts it on every item of the block, where it may refuse a blank for {names}."
+                    )
+                    suggestion = (
+                        f"Do not remove the block's postcondition if a blank must be refused for {names}, "
+                        f"or put it on the question it is about instead of the block."
+                    )
+                else:
+                    message = f"Item '{item_id}' has a tautological postcondition (always true, redundant)."
+                    suggestion = (
+                        f"The postcondition of '{item_id}' is always satisfied. "
+                        f"It can be safely removed unless it serves as documentation."
+                    )
+                if refuses != "never" and required:
+                    suggestion += f" The block's postcondition may also refuse a blank for {names}."
                 issues.append(
                     {
                         "item_id": item_id,
                         "severity": "warning",
                         "type": "tautological_postcondition",
-                        "message": f"Item '{item_id}' has a tautological postcondition (always true, redundant).",
-                        "suggestion": (
-                            f"The postcondition of '{item_id}' is always satisfied. "
-                            f"It can be safely removed unless it serves as documentation."
-                        ),
+                        "message": message,
+                        "suggestion": suggestion,
                     }
                 )
 
@@ -1481,57 +1587,83 @@ class ValidationProcessor:
         named = {i["item_id"] for i in issues if i["type"] in ("inexact_condition", "skipped_condition")}
         issues.extend(self._unassumed_check_issue(i) for i in builder.unassumed_checks() if i not in named)
 
-        # U3 hygiene lints (WARNING). Computed here — beside the severity-and-
-        # message policy for every other issue type — from the builder's
-        # read/write census and its postcondition analysis, NOT via the
-        # ``coverage_gaps`` channel: those two are variable- and
-        # postcondition-level aggregates, while coverage_gaps carries per-item
-        # AST findings surfaced through ItemClassifier. All three are warnings,
-        # so they never flip Portor's error-only ``is_valid`` gate.
-        issues.extend(self._hygiene_issues())
+    def _required_by_block_check(self, item_id: str) -> list[str]:
+        """The other items of ``item_id``'s block that a postcondition of the
+        block reads and may refuse a blank of (#3195).
 
-        # Authoring lints (WARNING). Sourced from the AUTHORED tree — item
-        # kinds, titles and block metadata — rather than from the Z3 census
-        # the hygiene lints read, which is why they are a sibling method
-        # rather than more branches inside ``_hygiene_issues``.
-        issues.extend(self._authoring_issues())
+        A block's postcondition is each member's own, so one that only makes
+        ``a`` required is always true for its neighbour ``b``: advice to remove
+        it, given for ``b``, would make ``a`` optional.
+        """
+        builder = self.engine.static_builder
+        read = {
+            node.id
+            for idx, condition in enumerate(builder.item_details[item_id]["postconditions"])
+            if builder.condition_owner(item_id, "postcondition", idx)[1] == "block"
+            and (tree := builder.condition_tree(condition.get("predicate", ""))) is not None
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Name)
+        }
+        if not read:
+            return []
+        block_id = (self.state.get_item(item_id) or {}).get("blockId")
+        return [
+            other["id"]
+            for other in self.state.get_items_by_block(block_id)
+            if other["id"] in read - {item_id} and self._refuses_a_blank(other["id"], block_only=True) != "never"
+        ]
 
-        # Reference-safety lint (WARNING). A pairwise reachability question —
-        # "is the item this predicate reads guaranteed answered when the
-        # predicate runs" — so it belongs neither to the per-item loop nor to
-        # the whole-questionnaire hierarchy levels.
-        issues.extend(self._condition_reference_issues(classifications))
+    def _refuses_a_blank(self, item_id: str, *, block_only: bool = False) -> BlankRefusal | None:
+        """Whether ``item_id``'s own postconditions (``block_only``: those its
+        block puts on it) refuse a blank on the walks that ask it (#3195):
+        ``always`` makes the question required, ``sometimes`` only where other
+        answers have it so. None when the solver left it open or the check
+        failed: nothing is claimed then.
 
-        # Uninitialized-read lint (WARNING, #1024). The same reachability
-        # question asked of a variable: can the reader run while no assigner
-        # before it did.
-        uninitialized_code_reads: set[tuple[str, str]] = set()
-        issues.extend(self._uninitialized_read_issues(uninitialized_code_reads))
+        The verdict TAUTOLOGICAL speaks of the answers given, so a check with it
+        can still refuse a blank: ``n.outcome + 1 > 0`` raises on the item's own
+        missing answer, which the runtime refuses (#3005). Only a proof that
+        every blank passes answers ``never``: an undecided or failed check must not lead
+        to the advice to remove it.
+        """
+        key = (item_id, block_only)
+        if key not in self._blank_refusals:
+            self._blank_refusals[key] = self._ask_blank_refusal(item_id, block_only=block_only)
+        return self._blank_refusals[key]
 
-        # Late codeBlock reads (WARNING): a codeBlock written before the item
-        # that answers or binds what it reads. After the
-        # uninitialized-read lint, whose finding on the same read wins.
-        issues.extend(self._late_code_read_issues(uninitialized_code_reads))
+    def _ask_blank_refusal(self, item_id: str, *, block_only: bool) -> BlankRefusal | None:
+        """The solver's answer to ``_refuses_a_blank``."""
+        answer: BlankRefusal | None = None
+        with self._guarded(_REQUIRED_ONLY, blocking=False):
+            builder = self.engine.static_builder
+            blank = builder.blank_answer(item_id, block_only=block_only)
+            if blank is None:
+                return None
+            solver = Solver(ctx=builder.ctx)
+            solver.add(builder.get_full_base())
+            solver.add(
+                builder.compile_conditions(
+                    item_id, builder.item_details[item_id]["preconditions"], kind="precondition"
+                )
+            )
 
-        # Validation hierarchy Levels 2–4 (global satisfiability, dependency
-        # cycles, accumulated dead code). Kept out of the per-item loop because
-        # they are whole-questionnaire properties, not per-item classifications.
-        issues.extend(self._hierarchy_issues(deep=deep))
+            def possible(outcome: BoolRef) -> CheckSatResult:
+                with pushed(solver):
+                    solver.add(outcome)
+                    return builder.solver_budget.check(solver, item_id=item_id, what="blank_answer")
 
-        # Sandbox-admissibility lint (ERROR). Pure AST, no solver, so it stays
-        # admissible on the interactive path beside the structural lints.
-        issues.extend(self._unsafe_code_issues())
+            refused, accepted = blank
+            found = possible(refused)
+            if found == unsat:
+                answer = "never"
+            elif found == sat:
+                # Holds whatever becomes of the second check.
+                answer = "sometimes"
+                if possible(accepted) == unsat:
+                    answer = "always"
+        return answer
 
-        # Duplicate-id lint (ERROR, #2448). Structural, no solver.
-        issues.extend(self._duplicate_id_issues())
-
-        # Undecided-check finding (WARNING, #2561). Last, because every solver
-        # check above has then run under the analysis's budget.
-        issues.extend(self._undecided_check_issues())
-
-        return issues
-
-    def _duplicate_id_issues(self) -> list[dict[str, Any]]:
+    def _duplicate_id_issues(self, issues: list[dict[str, Any]]) -> None:
         """A block id, or an item id anywhere in the document (across blocks or
         within one), used more than once (#2448, ERROR): one issue per id,
         naming every position in file order.
@@ -1548,7 +1680,6 @@ class ValidationProcessor:
         ``columns`` are plain text addressed by position (``qg.outcome[i]``,
         ``m.outcome[r][c]``), not ids, so there is no sub-item id to check.
         """
-        issues: list[dict[str, Any]] = []
         block_positions: dict[str, list[int]] = {}
         for position, block in enumerate(self.state.get_blocks(), start=1):
             block_positions.setdefault(str(block.get("id")), []).append(position)
@@ -1590,7 +1721,6 @@ class ValidationProcessor:
                     "suggestion": "Give each item an id of its own, and update the conditions and code that read it.",
                 }
             )
-        return issues
 
     def _computed_values(self, names: list[str]) -> str:
         """Each unverified value of ``names`` with what computed it, for an
@@ -1655,9 +1785,10 @@ class ValidationProcessor:
         "presented": "whether its Roster or its Group always asks it",
         "reference_safety": "whether the answers its precondition reads are given",
         "uninitialized_read": "whether a variable it reads is always set first",
+        "blank_answer": "whether its postcondition refuses a blank",
     }
 
-    def _undecided_check_issues(self) -> list[dict[str, Any]]:
+    def _undecided_check_issues(self, issues: list[dict[str, Any]]) -> None:
         """One ``undecided_check`` WARNING per item a bounded check left open (#2561).
 
         A check neither step of ``z3/solver_budget.py`` decided claims nothing: the item keeps the
@@ -1676,14 +1807,13 @@ class ValidationProcessor:
         (``503 validation_over_time``).
         """
         budget = self.engine.static_builder.solver_budget
-        issues: list[dict[str, Any]] = []
         if budget.withheld_reason == WITHHELD_READS_AHEAD:
             # A condition is asked before an item it waits for, so the walk
             # reads that answer as not given yet while the model reads it as
             # given: nothing is claimed. The ``file_order_conflict`` error
             # already blocks publication and says how to fix the order, so
             # this is a warning, one for the questionnaire.
-            return [
+            issues.extend([
                 {
                     "item_id": None,
                     "severity": "warning",
@@ -1698,7 +1828,13 @@ class ValidationProcessor:
                         "check again."
                     ),
                 }
-            ]
+            ])
+            return
+        if budget.withheld_reason == WITHHELD_ORDER_UNCHECKED:
+            # No verdict was made, and the order check may well succeed when it
+            # runs again for its own findings, so nothing else would block.
+            self._failed_checks[_FILE_ORDER] = True
+            return
         if budget.withheld:
             # Every check was withheld because the model was lowered out of
             # its walk's order (#2829), which the builder's invariant guard
@@ -1707,7 +1843,7 @@ class ValidationProcessor:
             # No check was made, so, as when the analysis's work runs out, a
             # real error may be missing: ``validation_incomplete`` blocks
             # publication (owner, 2026-12-16).
-            return [
+            issues.extend([
                 {
                     "item_id": None,
                     "severity": "error",
@@ -1735,7 +1871,8 @@ class ValidationProcessor:
                         "check, which needs a fix in the validator."
                     ),
                 }
-            ]
+            ])
+            return
         if budget.cut_short:
             # Some checks were never tried (owner, 2026-11-27), so an undecided
             # finding no longer marks a hard condition but an unfinished
@@ -1783,17 +1920,9 @@ class ValidationProcessor:
                     ),
                 }
             )
-        return issues
 
-    def _unsafe_code_issues(self) -> list[dict[str, Any]]:
+    def _unsafe_code_issues(self, issues: list[dict[str, Any]]) -> None:
         """Refuse, at validation time, code the sandbox will refuse at runtime.
-
-        Wrapped so a fault degrades THIS lint only. Every other lint in
-        ``to_issues`` carries the same boundary (``_condition_reference_issues``,
-        ``_hierarchy_issues``, the classifier's own guard), and it is not
-        optional here: ``to_issues`` is now called by the validation endpoint,
-        whose tail turns any exception into a 500 — so one fault in this lint
-        would take the other nineteen lints' findings AND the endpoint with it.
 
         ``PythonRunner.validate_code`` / ``validate_expr`` were reachable only
         from ``run_code`` / ``eval_expr``, so nothing on the static path ever
@@ -1854,20 +1983,6 @@ class ValidationProcessor:
         finding, not three. That is the runner's contract, not a choice made
         here, and re-walking the tree to enumerate the rest would be the second
         copy of the rule this method exists to avoid.
-        """
-        issues: list[dict[str, Any]] = []
-        try:
-            return self._sandbox_admissibility_issues(issues)
-        except Exception as e:
-            self.logger.warning(f"Sandbox-admissibility lint failed: {e}", exc_info=True)
-            return issues
-
-    def _sandbox_admissibility_issues(self, issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """The body of :meth:`_unsafe_code_issues`, split so the caller owns the
-        degrade-on-failure boundary.
-
-        ``issues`` is passed in rather than created here so a partial result
-        survives the caller's except branch — refusals already proven stay.
         """
         from askalot_qml.core.python_runner import (
             SYNTAX_ERROR_MSGID,
@@ -1983,11 +2098,7 @@ class ValidationProcessor:
                     if refusal:
                         _refuse(item_id, f"{kind} '{predicate}'", refusal, predicate, "eval")
 
-        return issues
-
-    def _condition_reference_issues(
-        self, classifications: dict[str, Any]
-    ) -> list[dict[str, Any]]:
+    def _condition_reference_issues(self, issues: list[dict[str, Any]]) -> None:
         """Flag a condition that orders or computes on an item it cannot count on (#659).
 
         An item that was never asked has ``outcome is None``. Equality survives
@@ -2010,37 +2121,13 @@ class ValidationProcessor:
         quality report and never flips Portor's error-only ``is_valid`` gate.
         """
         builder = self.engine.static_builder
-        issues: list[dict[str, Any]] = []
-        try:
-            return self._reference_issues(builder, classifications, issues)
-        except Exception as e:
-            # Same stance as the per-level wrapping in _hierarchy_issues and the
-            # classifier's own guard: a solver or builder fault degrades THIS
-            # lint's coverage. Without it, one fault discards the whole
-            # to_issues() result — including the per-item classifications and
-            # every other lint that already succeeded.
-            self.logger.warning(f"Reference-safety lint failed: {e}", exc_info=True)
-            return issues
-
-    def _reference_issues(
-        self,
-        builder: Any,
-        classifications: dict[str, Any],
-        issues: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """The body of :meth:`_condition_reference_issues`, split out so the
-        caller owns the degrade-on-failure boundary and this stays readable.
-
-        ``issues`` is passed in rather than created here so a partial result
-        survives the caller's except branch — findings already proven stay.
-        """
 
         # Y is safe to order against iff it is asked on every path. That status
         # is already computed; consulting it first keeps the solver out of the
         # common case entirely.
         always_reachable = {
             item_id
-            for item_id, result in classifications.items()
+            for item_id, result in self.get_item_classifications().items()
             if (result.get("precondition") or {}).get("status") == "ALWAYS"
         }
 
@@ -2052,42 +2139,37 @@ class ValidationProcessor:
             ``before``: the owner's preconditions that held before the
             reading condition is evaluated.
 
-            A solver failure answers True — the finding is dropped rather than
+            A solver failure answers True — the finding is dropped, and the
+            failure reported (``_guarded``), rather than
             asserted on evidence the solver never produced. Reporting a gate as
             unsafe because Z3 fell over would send the author to edit a correct
             predicate. An owner gate that did not lower whole answers True for
             the same reason: it is wider than the real gate, so a SAT here could
             be a path the real gate never takes (#1164).
             """
-            try:
+            with self._guarded(_REFERENCES, blocking=False):
                 owner_gate, owner_exact = builder.compile_conditions_exactly(
                     owner_id, _gate(owner_id), kind="precondition"
                 )
                 if not owner_exact:
                     return True
                 referenced_gate = builder.compile_conditions(referenced, _gate(referenced), kind="precondition")
-                solver.push()
-                solver.add(owner_gate)
-                solver.add(Not(referenced_gate))
-                # An earlier precondition that finds ``referenced`` answered is a
-                # guard: it holds only where ``referenced`` was asked. A later one
-                # guards nothing, since the read raises before it is evaluated.
-                held = builder.compile_conditions(owner_id, before, kind="precondition")
-                solver.add(held)
-                for answered, read in builder.answered_reads(held):
-                    if read == referenced:
-                        solver.add(Implies(answered, referenced_gate))
-                # Not ``== unsat``: an undecided check (#2561) claims nothing,
-                # so it must not report the reference as unsafe.
-                answer = builder.solver_budget.check(solver, item_id=owner_id, what="reference_safety") != sat
-                solver.pop()
+                with pushed(solver):
+                    solver.add(owner_gate)
+                    solver.add(Not(referenced_gate))
+                    # An earlier precondition that finds ``referenced`` answered is a
+                    # guard: it holds only where ``referenced`` was asked. A later one
+                    # guards nothing, since the read raises before it is evaluated.
+                    held = builder.compile_conditions(owner_id, before, kind="precondition")
+                    solver.add(held)
+                    for answered, read in builder.answered_reads(held):
+                        if read == referenced:
+                            solver.add(Implies(answered, referenced_gate))
+                    # Not ``== unsat``: an undecided check (#2561) claims nothing,
+                    # so it must not report the reference as unsafe.
+                    answer = builder.solver_budget.check(solver, item_id=owner_id, what="reference_safety") != sat
                 return answer
-            except Exception as e:
-                self.logger.warning(
-                    f"Reference-safety check for '{owner_id}' -> '{referenced}' failed: {e}",
-                    exc_info=True,
-                )
-                return True
+            return True
 
         def _gate(item_id: str) -> list[dict[str, Any]]:
             return builder.item_details[item_id].get("preconditions") or []
@@ -2155,9 +2237,8 @@ class ValidationProcessor:
                                 ),
                             }
                         )
-        return issues
 
-    def _uninitialized_read_issues(self, code_reads: set[tuple[str, str]]) -> list[dict[str, Any]]:
+    def _uninitialized_read_issues(self, issues: list[dict[str, Any]]) -> None:
         """Report a codeBlock variable read where it may not hold a value (#1024).
 
         ``undefined_name`` is file-scoped by design: a name any codeBlock binds
@@ -2182,24 +2263,12 @@ class ValidationProcessor:
         own assignment), and names no codeBlock binds (``undefined_name``'s).
 
         WARNING: it never flips Portor's error-only ``is_valid`` gate, since
-        instruments already in the field carry the shape. A solver or builder
-        fault degrades this lint only, keeping the findings already proven.
+        instruments already in the field carry the shape.
 
-        ``code_reads`` receives each ``(item, variable)`` a codeBlock finding
-        names, so the late-read lint leaves that read to this one.
+        ``_uninitialized_code_reads`` receives each ``(item, variable)`` a
+        codeBlock finding names, so the late-read lint leaves that read to this one.
         """
-        issues: list[dict[str, Any]] = []
-        try:
-            self._collect_uninitialized_reads(self.engine.static_builder, issues, code_reads)
-        except Exception as e:
-            self.logger.warning(f"Uninitialized-read lint failed: {e}", exc_info=True)
-        return issues
-
-    def _collect_uninitialized_reads(
-        self, builder: Any, issues: list[dict[str, Any]], code_reads: set[tuple[str, str]]
-    ) -> None:
-        """The body of :meth:`_uninitialized_read_issues`; ``issues`` is passed in
-        so a partial result survives the caller's except branch."""
+        builder = self.engine.static_builder
         order = {item_id: i for i, item_id in enumerate(self.engine.topology.topological_order)}
 
         init_code = self.state.get_code_init()
@@ -2311,13 +2380,13 @@ class ValidationProcessor:
         def readable_unassigned(reader: str, name: str, before: list[dict[str, Any]]) -> bool:
             """Can a respondent reach *reader* with no earlier assigner of *name* run?
             ``before``: the conditions that held before the read.
-            A solver failure, or a reader gate Z3 cannot fully express, answers
-            False — no finding on evidence the solver never produced."""
+            A solver failure (reported, ``_guarded``), or a reader gate Z3 cannot
+            fully express, answers False — no finding on evidence the solver
+            never produced."""
             if not gate_is_exact(reader):
                 return False
-            try:
-                solver.push()
-                try:
+            with self._guarded(_UNSET_READS, blocking=False):
+                with pushed(solver):
                     solver.add(gate(reader))
                     held = builder.compile_conditions(reader, before, kind="precondition")
                     earlier = [assigner for assigner in assigners[name] if order[assigner] < order[reader]]
@@ -2333,21 +2402,14 @@ class ValidationProcessor:
                     covering = [
                         ran(assigner, name)
                         for assigner in earlier
-                        if gate_is_exact(assigner) and _certainly_binds(code_trees[assigner], name, None, builder.item_vars)
+                        if gate_is_exact(assigner) and certainly_binds(code_trees[assigner], name, None, builder.item_vars)
                     ]
                     for formula in (held, *covering):
                         for answered, read in builder.answered_reads(formula):
-                            if read in assigners[name] and _certainly_binds(code_trees[read], name, read, builder.item_vars):
+                            if read in assigners[name] and certainly_binds(code_trees[read], name, read, builder.item_vars):
                                 solver.add(Implies(answered, asked(read)))
                     return builder.solver_budget.check(solver, item_id=reader, what="uninitialized_read") == sat
-                finally:
-                    solver.pop()
-            except Exception as e:
-                self.logger.warning(
-                    f"Uninitialized-read check for '{reader}' -> '{name}' failed: {e}",
-                    exc_info=True,
-                )
-                return False
+            return False
 
         # CodeBlocks and conditions whose reads the builder's lowering has to
         # settle: they test an answer against ``None`` or count with a power, or
@@ -2416,7 +2478,7 @@ class ValidationProcessor:
         }
 
         # A block-level condition sits in the composed list of every member, so
-        # it is reported once, against the block, as _reference_issues does.
+        # it is reported once, against the block, as _condition_reference_issues does.
         reported: set[tuple[str, str, str]] = set()
 
         for reader in sorted(builder.item_details, key=lambda i: order.get(i, len(order))):
@@ -2475,7 +2537,7 @@ class ValidationProcessor:
                 for kind, declared_by, scope in pending:
                     reported.add((declared_by, kind, name))
                     if kind == "codeBlock":
-                        code_reads.add((declared_by, name))
+                        self._uninitialized_code_reads.add((declared_by, name))
                     issues.append(
                         {
                             "item_id": declared_by,
@@ -2494,7 +2556,7 @@ class ValidationProcessor:
                         }
                     )
 
-    def _hierarchy_issues(self, *, deep: bool) -> list[dict[str, Any]]:
+    def _hierarchy_issues(self, issues: list[dict[str, Any]], *, deep: bool) -> None:
         """Surface validation-hierarchy Levels 2–4 as graded issues.
 
         The three levels are implemented and tested in ``askalot_qml/z3/`` but,
@@ -2524,26 +2586,27 @@ class ValidationProcessor:
           asking order; gated behind ``deep`` so it never slows the
           interactive validate loop (only the publish gate opts in).
 
-        Each level is wrapped, as :meth:`get_item_classifications` is, so a fault
-        in one keeps the findings of the others. What it would have found is then
-        missing, so the analysis is unfinished: one blocking
-        ``validation_incomplete`` says so.
+        Each level is guarded apart (``_guarded``), so a fault in one keeps the
+        findings of the others and blocks publication, Level 4's too: the gate
+        promises that every level ran.
         """
         from askalot_qml.z3.global_formula import GlobalFormula
 
-        issues: list[dict[str, Any]] = []
         builder = self.engine.static_builder
 
         # Level 2 — global satisfiability F := B ∧ ∧(P_i ⇒ Q_i). A build whose
         # every check is withheld answers it ``unknown`` unsolved; the one
         # ``undecided_check`` names that cause, and a ``global_unknown`` beside it
         # would tell the author to simplify postconditions that were never solved.
-        try:
+        with self._guarded(_GLOBAL_CONFLICT, blocking=True):
             if not builder.solver_budget.withheld:
                 gf = GlobalFormula(builder)
                 result = gf.check()
                 if result.status == "UNSAT":
-                    conflicting = gf.get_conflicting_items()
+                    # The conflict is proven: failing to name it must not lose it.
+                    conflicting: list[str] = []
+                    with self._guarded(_GLOBAL_CONFLICT, blocking=True):
+                        conflicting = gf.get_conflicting_items()
                     where = (
                         f" The conflict involves: {', '.join(conflicting)}."
                         if conflicting
@@ -2583,12 +2646,9 @@ class ValidationProcessor:
                             ),
                         }
                     )
-        except Exception as e:
-            self.logger.warning(f"Global satisfiability check failed: {e}", exc_info=True)
-            self._level_failed = True
 
         # Level 3 — dependency cycles.
-        try:
+        with self._guarded(_CYCLES, blocking=True):
             if self.engine.has_cycles():
                 for cycle in self.engine.get_cycles():
                     if not cycle:
@@ -2612,38 +2672,15 @@ class ValidationProcessor:
                             ),
                         }
                     )
-        except Exception as e:
-            self.logger.warning(f"Cycle detection failed: {e}", exc_info=True)
-            self._level_failed = True
 
-        # File-order conflicts. Unlike the levels around it, this check fails
-        # closed: a crash would let a blocked questionnaire through, so it is
-        # an unfinished analysis that blocks, never a silently missing error.
-        try:
-            issues.extend(self._file_order_conflict_issues())
-            failed = self._order_check_failed
-        except Exception as e:
-            self.logger.error(f"File-order conflict check failed: {e}", exc_info=True)
-            failed = True
-        if failed:
-            issues.append(
-                {
-                    "item_id": None,
-                    "severity": "error",
-                    "type": "validation_incomplete",
-                    "message": (
-                        "The check that every item is written after what its conditions read "
-                        "did not finish, so the questionnaire's order is unverified."
-                    ),
-                    "suggestion": "Check again; if this persists, report the questionnaire to support.",
-                }
-            )
+        with self._guarded(_FILE_ORDER, blocking=True):
+            self._file_order_conflict_issues(issues)
 
         # Level 4 — accumulated dead code (deep only; O(items²) solver work).
         if deep:
             from askalot_qml.z3.path_based_validation import PathBasedValidator
 
-            try:
+            with self._guarded(_DEAD_CODE, blocking=True):
                 path_result = PathBasedValidator(builder, self.engine.topology).validate()
                 for item_id in path_result.dead_code_items:
                     item_result = path_result.item_results.get(item_id)
@@ -2670,26 +2707,8 @@ class ValidationProcessor:
                             ),
                         }
                     )
-            except Exception as e:
-                self.logger.warning(f"Path-based dead-code check failed: {e}", exc_info=True)
-                self._level_failed = True
 
-        if self._level_failed:
-            issues.append(
-                {
-                    "item_id": None,
-                    "severity": "error",
-                    "type": "validation_incomplete",
-                    "message": (
-                        "Part of the logic check failed, so some items were not checked and the "
-                        "questionnaire's soundness is unknown."
-                    ),
-                    "suggestion": "Check again; if this persists, report the questionnaire to support.",
-                }
-            )
-        return issues
-
-    def _file_order_conflict_issues(self) -> list[dict[str, Any]]:
+    def _file_order_conflict_issues(self, issues: list[dict[str, Any]]) -> None:
         """One ERROR per item written before what it reads (``file_order_conflicts``).
 
         The author writes the questionnaire in the order it is asked (owner
@@ -2699,14 +2718,14 @@ class ValidationProcessor:
         of a variable too (owner, 2026-12-17). The suggestion quotes the
         stretch of the proposed order that fixes it when the file rewritten
         in that order has no conflict; the validation answer carries the
-        whole order as ``proposed_order``.
+        whole order as ``proposed_order``. A quote that fails leaves the
+        conflict reported without it.
         """
         conflicts = self.engine.topology.file_order_conflicts
         if not conflicts:
-            return []
+            return
         proposal = self.get_proposed_order()
         place = {item: index for index, item in enumerate(proposal.order)}
-        issues: list[dict[str, Any]] = []
         for conflict in conflicts:
             reads = []
             if conflict.answers:
@@ -2729,10 +2748,11 @@ class ValidationProcessor:
             else:
                 suggestion = f"Move '{conflict.reader}' after {suppliers} in the file, or {suppliers} before it."
             if proposal.clears and proposal.differs:
-                suggestion += (
-                    " The proposed order clears every such conflict: "
-                    f"{_proposal_excerpt(proposal.order, place, conflict)}."
-                )
+                with self._guarded(_FILE_ORDER, blocking=True):
+                    suggestion += (
+                        " The proposed order clears every such conflict: "
+                        f"{_proposal_excerpt(proposal.order, place, conflict)}."
+                    )
             issues.append(
                 {
                     "item_id": conflict.reader,
@@ -2742,7 +2762,6 @@ class ValidationProcessor:
                     "suggestion": suggestion,
                 }
             )
-        return issues
 
     def _display_text_reads(self) -> set[str]:
         """Every name a ``{{…}}`` in displayed text reads, over the loader's stamps
@@ -2755,7 +2774,7 @@ class ValidationProcessor:
                     names |= {node.id for node in code_read_names(tree)}
         return names
 
-    def _hygiene_issues(self) -> list[dict[str, Any]]:
+    def _hygiene_issues(self, issues: list[dict[str, Any]]) -> None:
         """Build the U3 hygiene warnings (R11): write-only variables, pass-through
         aliases, and postconditions that duplicate an input control's bounds.
 
@@ -2765,7 +2784,6 @@ class ValidationProcessor:
         lint. Each issue carries the same five contract keys as every other issue.
         """
         builder = self.engine.static_builder
-        issues: list[dict[str, Any]] = []
         shown = self._display_text_reads()
 
         for var_name, entry in builder.get_variable_census().items():
@@ -2839,45 +2857,6 @@ class ValidationProcessor:
                     }
                 )
 
-        # Frozen-variable gates (#169). A frozen variable — initialized in
-        # codeInit, never reassigned by any codeBlock — is a compile-time
-        # constant, so every precondition/postcondition that reads it is
-        # statically decided (always true or always false) while looking
-        # conditional. The classifier already USES this fact for reachability
-        # (get_reachability_base), but before #169 the defect had no direct lint:
-        # the always-FALSE polarity surfaced only indirectly as N downstream
-        # ``unreachable_item`` errors (root cause unstated), and the always-TRUE
-        # polarity produced ZERO diagnostics — a gate the instrument specified
-        # silently enforcing nothing. This ERROR names the root cause and lists
-        # the affected gates; it groups (does not replace) the symptom findings,
-        # which stay per-location and actionable. Structural — no solver calls.
-        for var_name, locations in builder.get_frozen_variable_gates().items():
-            loc_list = ", ".join(f"'{loc}'" for loc in locations)
-            issues.append(
-                {
-                    "item_id": "codeInit",
-                    "severity": "error",
-                    "type": "frozen_variable",
-                    "message": (
-                        f"Variable '{var_name}' is initialized in codeInit and read by the "
-                        f"condition(s) of {len(locations)} item(s)/block(s) ({loc_list}) but "
-                        f"never assigned by any codeBlock — it always holds its initial "
-                        f"value, so every gate on it is statically decided (always true or "
-                        f"always false) while looking conditional."
-                    ),
-                    "suggestion": (
-                        f"If '{var_name}' is an external value (prefill, sample file, "
-                        f"roster, proxy flag), model it as a normal question with a real "
-                        f"input domain, mark that item 'external: true', and gate on its "
-                        f"outcome — the platform pre-answers it at survey init from the "
-                        f"respondent record when a value is available and asks it otherwise; "
-                        f"if it is meant to be derived, add a codeBlock that actually "
-                        f"produces it; if it is a true constant, fold it into the predicates "
-                        f"and drop the dead gate."
-                    ),
-                }
-            )
-
         # One warning per ITEM, not per postcondition predicate (#167): an item
         # that restates its min in one condition and its max in another (or has
         # the same bound in two conditions) is a single authoring defect, but
@@ -2908,9 +2887,46 @@ class ValidationProcessor:
                     ),
                 }
             )
-        return issues
 
-    def _authoring_issues(self) -> list[dict[str, Any]]:
+    def _frozen_variable_issues(self, issues: list[dict[str, Any]]) -> None:
+        """ERROR per frozen variable a condition reads (#169).
+
+        One initialized in codeInit and never reassigned by any codeBlock is a
+        constant, so every condition that reads it is statically decided while
+        looking conditional. The classifier uses that fact for reachability
+        (``get_reachability_base``), which shows an always-false gate only as its
+        downstream ``unreachable_item`` errors and an always-true one not at all.
+        This names the root cause and lists the affected gates, beside those
+        findings, which stay per location. Structural — no solver calls.
+        """
+        for var_name, locations in self.engine.static_builder.get_frozen_variable_gates().items():
+            loc_list = ", ".join(f"'{loc}'" for loc in locations)
+            issues.append(
+                {
+                    "item_id": "codeInit",
+                    "severity": "error",
+                    "type": "frozen_variable",
+                    "message": (
+                        f"Variable '{var_name}' is initialized in codeInit and read by the "
+                        f"condition(s) of {len(locations)} item(s)/block(s) ({loc_list}) but "
+                        f"never assigned by any codeBlock — it always holds its initial "
+                        f"value, so every gate on it is statically decided (always true or "
+                        f"always false) while looking conditional."
+                    ),
+                    "suggestion": (
+                        f"If '{var_name}' is an external value (prefill, sample file, "
+                        f"roster, proxy flag), model it as a normal question with a real "
+                        f"input domain, mark that item 'external: true', and gate on its "
+                        f"outcome — the platform pre-answers it at survey init from the "
+                        f"respondent record when a value is available and asks it otherwise; "
+                        f"if it is meant to be derived, add a codeBlock that actually "
+                        f"produces it; if it is a true constant, fold it into the predicates "
+                        f"and drop the dead gate."
+                    ),
+                }
+            )
+
+    def _authoring_issues(self, issues: list[dict[str, Any]]) -> None:
         """Build the authoring warnings: a Comment that asks, a Roster whose
         ``subjectFrom`` names an item that can never answer, a
         questionnaire-level condition nothing will ever evaluate, and the three
@@ -2925,7 +2941,6 @@ class ValidationProcessor:
         instrument that runs, just not as its own wording promises, so they
         must not reach the publish gate.
         """
-        issues: list[dict[str, Any]] = []
 
         # --- Word lists that cannot read the language (#2200) -------------
         # The inscription arm of ``comment_titled_as_question`` and the whole of
@@ -3099,7 +3114,6 @@ class ValidationProcessor:
                 issues.extend(self._combinable_none_option_issues(item, postconditions, self.language))
 
         issues.extend(self._out_of_scale_ordering_issues())
-        return issues
 
     def _conditions(self) -> list[tuple[str, str, str]]:
         """Every block and item condition as ``(owner id, kind, predicate)``, in document order.
@@ -3515,13 +3529,18 @@ class ValidationProcessor:
         """
         from askalot_qml.core.quality_metrics import compute_quality_report
 
+        if issues is None:
+            issues = self.to_issues()
+        classifications = self.get_item_classifications()
         return compute_quality_report(
             state=self.state,
             topology=self.engine.topology,
             builder=self.engine.static_builder,
-            classifications=self.get_item_classifications(),
+            # A part of the verdicts is no ground for a grade.
+            classifications={} if _ITEM_VERDICTS in self._failed_checks else classifications,
             postcondition_records=self._get_postcondition_records(),
-            issues=self.to_issues() if issues is None else issues,
+            issues=issues,
+            hygiene_checked=_HYGIENE not in self._failed_checks,
         )
 
     def get_statistics(self) -> dict[str, Any]:
