@@ -24,9 +24,17 @@ from z3 import Solver, is_true, sat, unknown, unsat
 from askalot_qml.z3.static_builder import StaticBuilder
 
 
+def _value(model: Any, expr: Any) -> Any:
+    """``expr`` under ``model``, which may live in another Z3 context
+    (``SolverBudget.model``)."""
+    if model.ctx is not expr.ctx:
+        expr = expr.translate(model.ctx)
+    return model.eval(expr, model_completion=True)
+
+
 def _witness_value(model: Any, expr: Any) -> int | str:
     """A model's value for one variable: its integer, else its printed form."""
-    value = model.eval(expr, model_completion=True)
+    value = _value(model, expr)
     try:
         return value.as_long()
     except (AttributeError, ValueError):
@@ -104,7 +112,7 @@ class GlobalFormula:
 
         if result == sat:
             # Extract witness (example valid completion)
-            model = solver.model()
+            model = self.builder.solver_budget.model(solver)
             witness = self._extract_witness(model)
             return GlobalFormulaResult(
                 satisfiable=True,
@@ -132,7 +140,8 @@ class GlobalFormula:
         Extract a witness (example valid assignment) from Z3 model.
 
         Args:
-            model: Z3 model from satisfiable check
+            model: Z3 model from satisfiable check, in the builder's context
+                or another (``SolverBudget.model``)
 
         Returns:
             Dictionary mapping variable names to values
@@ -140,7 +149,7 @@ class GlobalFormula:
         witness = {}
 
         def chosen(choice: Any) -> bool:
-            return choice is not None and is_true(model.eval(choice, model_completion=True))
+            return choice is not None and is_true(_value(model, choice))
 
         def none_answer(item_id: str) -> bool:
             # Skipped (#1769) or shown and left blank (#1784): the item reads None.

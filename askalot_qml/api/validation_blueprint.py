@@ -21,10 +21,10 @@ timeout. A validation also stops at the first phase boundary past
 ``time_cap_seconds`` (``503 validation_over_time``): a gthread cannot be killed,
 so the cap is checked between phases (load, graph, report, findings), and it
 also ends the analysis's solver budget (``z3/solver_budget.py``, #2399), so the
-Z3 phase stops within the cap plus one check rather than running to its end.
-Other work in a phase (lowering, the report) still runs to its end. The guard tree keeps its own solver
-budget (``core/qml_guard_tree.py``) and shares only the bound. Nothing outside
-the routes is bounded: the template catalog build calls ``validation_answer``
+Z3 phase stops with the cap rather than running to its end. Other work in a
+phase (lowering, the report) still runs to its end. The guard tree keeps its
+own solver budget (``core/qml_guard_tree.py``) and shares only the bound.
+Nothing outside the routes is capped: the template catalog build calls ``validation_answer``
 directly, and Portor's ``validate_qml_file`` and the publish gate drive
 ``ValidationProcessor`` themselves.
 
@@ -218,7 +218,7 @@ def _validation_payload(
     # O(items^2) solver work and this is the interactive edit-validate
     # loop, not the gate; the gate passes deep=True on its own path.
     validation_issues = processor.to_issues()
-    if deadline is not None and budget.cut_short:
+    if deadline is not None and budget.capped:
         # The cap ended a check of the report or the findings (#2399): its
         # ``undecided_check`` / ``global_unknown`` would be the cap's, not the
         # questionnaire's, so the answer is refused, not reported.

@@ -36,8 +36,9 @@ body, and ``POST /guard-tree``, the Tree view's on-demand answer for it:
   never run more than N answers at once, the overflow is answered ``503
   validation_busy`` with ``Retry-After`` within the wait, a validation past its
   time cap stops at a phase boundary (``503 validation_over_time``) and frees its
-  slot, the cap also bounds the solver checks themselves (#2399), and a
-  non-positive bound is refused at registration;
+  slot, the cap also bounds the solver checks themselves (#2399), an analysis
+  that used up its solver work within the cap is answered, not refused (#2762),
+  and a non-positive bound is refused at registration;
 - the validation answer carries no guard tree; ``POST /guard-tree`` answers it
   for the same body, refuses what ``/validation`` refuses, and is what
   ``guard_tree_answer`` answers;
@@ -509,6 +510,32 @@ class TestOnePassAnswersBoth:
         assert status == 400 and tree is None
 
 
+#: A gate Z3 cannot decide: factoring a product of two primes.
+_NONLINEAR_QML = """
+qmlVersion: "2.9"
+questionnaire:
+  title: Capped
+  blocks:
+    - id: main
+      kind: Group
+      items:
+        - id: q_a
+          kind: Question
+          title: A
+          input: {control: Editbox, min: 2, max: 3000000}
+        - id: q_b
+          kind: Question
+          title: B
+          input: {control: Editbox, min: 2, max: 3000000}
+        - id: r
+          kind: Question
+          title: R
+          precondition:
+            - predicate: q_a.outcome * q_b.outcome == 1000036000099
+          input: {control: Switch}
+"""
+
+
 class TestConcurrentValidationsAreBounded:
     """#2253 (D124): one bound per process for both routes, a short wait, then 503."""
 
@@ -576,43 +603,33 @@ class TestConcurrentValidationsAreBounded:
 
     def test_the_cap_bounds_the_solver_work_itself(self, monkeypatch):
         """#2399: a classification Z3 cannot finish answers ``503
-        validation_over_time`` within the cap plus one check, not after every
-        check has run its own timeout."""
-        nonlinear = """
-qmlVersion: "2.9"
-questionnaire:
-  title: Capped
-  blocks:
-    - id: main
-      kind: Group
-      items:
-        - id: q_a
-          kind: Question
-          title: A
-          input: {control: Editbox, min: 2, max: 3000000}
-        - id: q_b
-          kind: Question
-          title: B
-          input: {control: Editbox, min: 2, max: 3000000}
-        - id: r
-          kind: Question
-          title: R
-          precondition:
-            - predicate: q_a.outcome * q_b.outcome == 1000036000099
-          input: {control: Switch}
-"""
+        validation_over_time`` within the cap, not after every check has used
+        up its own time."""
         from askalot_qml.z3 import solver_budget
 
-        # A per-check timeout well past the cap, so only the cap can end the check.
-        monkeypatch.setattr(solver_budget, "CHECK_TIMEOUT_MS", 6_000)
+        # Far more time than the cap leaves, so only the cap can end the check.
+        monkeypatch.setattr(solver_budget, "SECOND_SECONDS", 60.0)
         app = self._app(max_concurrent=1, busy_wait_seconds=0.2, time_cap_seconds=1)
         with app.test_client() as client:
             started = time.monotonic()
-            resp = client.post(ROUTE, json={"content": nonlinear, "name": "doc.qml"})
+            resp = client.post(ROUTE, json={"content": _NONLINEAR_QML, "name": "doc.qml"})
             elapsed = time.monotonic() - started
 
         assert resp.status_code == 503 and resp.get_json()["error"] == "validation_over_time"
         assert elapsed < 2.5, f"the capped validation took {elapsed:.1f}s"
+
+    def test_work_used_up_within_the_cap_is_the_questionnaires_answer(self, monkeypatch):
+        """#2762: running out of solver work happens on every machine, so the
+        editor shows it as a finding instead of an over-time refusal."""
+        from askalot_qml.z3 import solver_budget
+
+        monkeypatch.setattr(solver_budget, "TOTAL_WORK", 100)
+        body, status = validation_answer(
+            _NONLINEAR_QML, "doc.qml", content_origin="editor", deadline=time.monotonic() + 60
+        )
+
+        assert status == 200
+        assert "validation_incomplete" in [i["type"] for i in body["validation_issues"]]
 
     def test_a_cap_that_ends_during_the_findings_refuses_the_answer(self, monkeypatch):
         """#2399: findings made after the cap would be the cap's, so the

@@ -61,7 +61,7 @@ REASON_NO_CLASSIFICATIONS = "no Z3 classifications"
 REASON_NO_NUMERIC_INPUTS = "no numeric-input items to bound"
 REASON_CHECKS_WITHHELD = "the logic check withheld every verdict"
 REASON_ORDER_CONFLICT = "an item is asked before what its conditions read"
-REASON_CHECKS_CUT_SHORT = "the logic check ran out of its time budget"
+REASON_CHECKS_CUT_SHORT = "the logic check did not finish"
 REASON_ALL_UNDECIDED = "the logic check left every item this dimension grades undecided"
 UNGRADED_REASON_SENTENCES: dict[str, str] = {
     REASON_NO_CLASSIFICATIONS: N_("Not graded: the logic check classified no items."),
@@ -74,9 +74,10 @@ UNGRADED_REASON_SENTENCES: dict[str, str] = {
         "Not graded: an item is asked before what its conditions read, so the logic "
         "check classified no item."
     ),
-    REASON_CHECKS_CUT_SHORT: N_(
-        "Not graded: the logic check ran out of its time budget, so it did not finish."
-    ),
+    REASON_CHECKS_CUT_SHORT: N_("Not graded: the logic check did not finish."),
+    # The reason as reports stored before #2762 word it: a report is not
+    # rewritten, and its reader still gets the translated sentence.
+    "the logic check ran out of its time budget": N_("Not graded: the logic check did not finish."),
     REASON_ALL_UNDECIDED: N_(
         "Not graded: the logic check left every item this dimension grades undecided."
     ),

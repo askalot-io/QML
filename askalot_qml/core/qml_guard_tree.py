@@ -113,6 +113,7 @@ from z3 import (
     BoolVal,
     CheckSatResult,
     Const,
+    Context,
     ExprRef,
     ForAll,
     Implies,
@@ -321,11 +322,22 @@ class QMLGuardTree:
     # Bounded Z3 checks
     # ------------------------------------------------------------------
 
-    def _start_solver(self) -> None:
+    def _start_solver(self, guards: list[dict[str, Any]]) -> None:
         """One solver holding the reachability base, and the base's conjuncts
-        that mention an abstraction symbol, for ``_sat_for_every_abstraction``."""
-        base = self.builder.get_reachability_base()
-        self._solver = Solver(ctx=self.builder.ctx)
+        that mention an abstraction symbol, for ``_sat_for_every_abstraction``.
+
+        In a Z3 context of its own, into which the guards' formulas are moved:
+        these checks run by the clock, and what they leave in a context would
+        make the validation's own checks there, which count work
+        (``z3/solver_budget.py``), depend on the machine's load.
+        """
+        ctx = Context()
+        for guard in guards:
+            guard["formula"] = guard["formula"].translate(ctx)
+            guard["witness"] = guard["witness"].translate(ctx)
+            guard["abstractions"] = {n: c.translate(ctx) for n, c in guard["abstractions"].items()}
+        base = self.builder.get_reachability_base().translate(ctx)
+        self._solver = Solver(ctx=ctx)
         self._solver.add(base)
         parts: list[BoolRef] = []
         for conjunct in _conjuncts(base):
@@ -333,7 +345,7 @@ class QMLGuardTree:
             if abstract:
                 parts.append(conjunct)
                 self._base_abstractions.update(abstract)
-        self._base_abstract = And(*parts) if parts else BoolVal(True, self.builder.ctx)
+        self._base_abstract = And(*parts) if parts else BoolVal(True, ctx)
 
     def _spent(self) -> bool:
         """Whether the build's budget has run out (and ``budget_exhausted`` set).
@@ -522,7 +534,7 @@ class QMLGuardTree:
         """The guard tree (shape in ``qml_diagram_ir``'s module docstring)."""
         self._deadline = time.monotonic() + self.budget_ms / 1000
         trunk, guards = self._group()
-        self._start_solver()
+        self._start_solver(guards)
 
         for guard in guards:
             guard["status"] = self._status(guard)

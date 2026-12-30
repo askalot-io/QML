@@ -495,21 +495,25 @@ class TestUndecidedVerdictsAreNotGraded:
     def test_a_model_cut_short_grades_its_classification_dimensions_not_applicable(self, monkeypatch):
         from askalot_qml.z3 import solver_budget
 
-        # A deadline that has passed by the first check: nothing is solved.
-        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 1e-9)
+        # Work that is used up by the first check: nothing is decided.
+        monkeypatch.setattr(solver_budget, "TOTAL_WORK", 1)
         report = _report_of(_BOUNDED_EDITBOXES_QML)
 
         for name in _CLASSIFICATION_DIMENSIONS:
             dimension = report["dimensions"][name]
             assert dimension["grade"] == GRADE_NA, (name, dimension)
             assert dimension["metrics"] == {"reason": REASON_CHECKS_CUT_SHORT}
-        assert REASON_CHECKS_CUT_SHORT in UNGRADED_REASON_SENTENCES
+        assert str(UNGRADED_REASON_SENTENCES[REASON_CHECKS_CUT_SHORT]) == "Not graded: the logic check did not finish."
+        # The limit is not only one of time, and a stored report keeps the reason.
+        assert REASON_CHECKS_CUT_SHORT == "the logic check did not finish"
+        # A report stored under the reason's former wording reads as the same sentence.
+        stored = "the logic check ran out of its time budget"
+        assert UNGRADED_REASON_SENTENCES[stored] == UNGRADED_REASON_SENTENCES[REASON_CHECKS_CUT_SHORT]
 
     def test_an_item_whose_check_is_undecided_is_left_out_of_the_counts(self, monkeypatch):
         from askalot_qml.z3 import solver_budget
 
-        monkeypatch.setattr(solver_budget, "CHECK_TIMEOUT_MS", 300)
-        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 20.0)
+        monkeypatch.setattr(solver_budget, "SECOND_SECONDS", 0.3)
         report = _report_of(_NONLINEAR_GATE_QML)
 
         diversity = report["dimensions"]["path_diversity"]["metrics"]

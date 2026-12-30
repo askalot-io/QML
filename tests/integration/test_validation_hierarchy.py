@@ -16,15 +16,22 @@ reachability base):
 - The full base still carries the frozen constant, so a postcondition on a frozen
   variable still fires the INFEASIBLE / globally-false machinery.
 
-And the solver budget (#2561): a nonlinear gate Z3 cannot decide returns within
-the budget with an ``undecided_check`` warning and no verdict, its linear twin
-keeps its verdict, a check past the deadline answers ``unknown`` unsolved, an
-exhausted whole-analysis budget blocks publication (``validation_incomplete``),
-and an undecided check never becomes an ``unreachable_item``, INFEASIBLE,
+And the solver budget (#2561, #2762), which asks in two steps: a linear check is
+decided by counted work, with the same answer and the same count under real CPU
+load; a nonlinear one goes on to a short second step on the clock, which still
+proves an item no answer reaches, and whose copy leaves no work and no trace in
+the analysis's own Z3 context; what neither step decides is an
+``undecided_check`` warning and no verdict; a first step the clock ends goes on
+to the second and is never an answer itself, and that clock counts the solving
+thread's processor time and leaves a capped analysis time for second steps; used-up work, and used-up seconds,
+which both steps share, block publication (``validation_incomplete``, which says so
+when it can depend on load), and so do a level of the hierarchy that fails and a
+check no thread can be started to time; a check past a caller's cap answers ``unknown`` unsolved; and
+an undecided check never becomes an ``unreachable_item``, INFEASIBLE,
 dead-code, unsafe-reference or conflicting-item finding. A gate Z3 itself
 leaves undecided is solved once per analysis, in the classifier and in Level 4,
-yet recorded for every item behind it, while an ``unknown`` the deadline caused
-is asked again (#2629).
+yet recorded for every item behind it, while an ``unknown`` the analysis's end
+caused is asked again (#2629).
 
 And Level 4's monotone prefix (#2041): an item's own implication is not in its
 accumulated check, the prefix keeps every earlier implication and asserts each
@@ -35,6 +42,7 @@ Reference: askalot-io/docs thesis/chapters/comprehensive_validation.tex
 """
 
 import copy
+import os
 import unittest
 from pathlib import Path
 
@@ -661,8 +669,7 @@ class TestSolverBudget:
     def _short_budget(self, monkeypatch):
         from askalot_qml.z3 import solver_budget
 
-        monkeypatch.setattr(solver_budget, "CHECK_TIMEOUT_MS", 300)
-        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 20.0)
+        monkeypatch.setattr(solver_budget, "SECOND_SECONDS", 0.3)
 
     @staticmethod
     def _gate(target: int):
@@ -696,44 +703,519 @@ class TestSolverBudget:
         engine = QMLEngine(QMLState(QMLLoader(schema_path=None).load_from_string(_NONLINEAR_GATE_QML.format(target=12))))
         assert ItemClassifier(engine.static_builder).classify_item("r")["precondition"]["status"] == "CONDITIONAL"
 
-    def test_an_undecided_check_is_never_a_verdict(self):
+    #: One linear check of about a second (eight answers, all different, out of
+    #: seven), solved by the budget in a process of its own: prints the answer
+    #: and the work it took.
+    _LINEAR_CHECK = """
+from askalot_qml.z3 import solver_budget
+from z3 import Context, Ints, Solver
+ctx = Context()
+answers = Ints(" ".join(f"q{i}" for i in range(8)), ctx)
+solver = Solver(ctx=ctx)
+solver.add(answers[0] <= 2, *[a >= 0 for a in answers], *[a <= 6 for a in answers])
+solver.push()
+solver.add(*[a != b for i, a in enumerate(answers) for b in answers[:i]])
+budget = solver_budget.SolverBudget(first_seconds=600, second_seconds=0.001)
+before = solver_budget._work_done(solver)
+print(budget.check(solver, item_id="q", what="reachability"), solver_budget._work_done(solver) - before)
+"""
+
+    @pytest.mark.skipif(not hasattr(os, "sched_getaffinity"), reason="this system cannot bind a process to a core")
+    @pytest.mark.slow  # solves for about a second, twice, once against three busy processes
+    def test_a_linear_check_reads_the_same_under_cpu_load(self):
+        """#2762: three busy processes on the same core leave the check a quarter
+        of it. A limit in seconds would run out; one in work does not."""
+        import subprocess
+        import sys
+
+        core = {min(os.sched_getaffinity(0))}
+
+        def on_the_core():
+            os.sched_setaffinity(0, core)
+            os.nice(19)
+
+        def start(code: str) -> subprocess.Popen:
+            return subprocess.Popen(
+                [sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, preexec_fn=on_the_core
+            )
+
+        quiet = start(self._LINEAR_CHECK).communicate(timeout=60)[0]
+        busy: list = []
+        try:
+            for _ in range(3):
+                busy.append(start("while True: pass"))
+            loaded = start(self._LINEAR_CHECK).communicate(timeout=120)[0]
+        finally:
+            for process in busy:
+                process.kill()
+                process.communicate()
+
+        assert quiet.startswith("unsat ")
+        assert loaded == quiet
+
+    @staticmethod
+    def _gated_by(predicate: str, ranges=((2, 3_000_000), (2, 3_000_000), (2, 3_000_000))) -> str:
+        """A questionnaire of three Editboxes and one item behind ``predicate``,
+        which names their answers a, b and c."""
+        import re
+
+        items = "".join(
+            f"""
+        - id: q_{name}
+          kind: Question
+          title: {name}
+          input: {{control: Editbox, min: {low}, max: {high}}}"""
+            for name, (low, high) in zip("abc", ranges, strict=True)
+        )
+        gate = re.sub(r"\b([abc])\b", r"q_\1.outcome", predicate)
+        return f"""
+qmlVersion: "2.9"
+questionnaire:
+  title: Hard gate
+  blocks:
+    - id: main
+      kind: Group
+      items:{items}
+        - id: r
+          kind: Question
+          title: Gated
+          precondition:
+            - predicate: "{gate}"
+          input: {{control: Switch}}
+"""
+
+    @pytest.mark.parametrize(
+        "never",
+        [
+            "(a+b+c)*(a+b+c) > 3*(a*a+b*b+c*c)",
+            "a*a < 0",
+            "(a-b)*(a-b) < 0",
+            "a*a + b*b < 2*a*b",
+            "a*b > 10000",
+            "a*a == 50",
+        ],
+    )
+    def test_a_nonlinear_gate_no_answer_satisfies_is_an_error(self, never):
+        """The second step proves what counted work leaves open."""
+        from askalot_qml.core.publish_gate import evaluate_publish_gate_content
+
+        result = evaluate_publish_gate_content(self._gated_by(never, ((0, 100), (0, 100), (1, 100))))
+
+        assert not result.ok
+        assert [(i["item_id"], i["type"]) for i in result.errors] == [("r", "unreachable_item")]
+
+    @pytest.mark.parametrize(
+        "hard",
+        ["a*a + b*b == 24000001", "a*b == 400000009", "a*a*a == b*b*b + 1"],
+    )
+    def test_a_gate_neither_step_decides_is_one_warning_soon(self, hard):
+        """Each of these held the gate for a minute or more under a limit of
+        counted work alone."""
+        import time
+
+        from askalot_qml.core.publish_gate import evaluate_publish_gate_content
+
+        started = time.monotonic()
+        result = evaluate_publish_gate_content(self._gated_by(hard))
+
+        assert result.ok, result.errors
+        assert [(i["item_id"], i["type"]) for i in result.issues] == [("r", "undecided_check")]
+        assert "how busy the server is" in result.issues[0]["message"]
+        assert time.monotonic() - started < 10.0
+
+    def _hard_check(self):
+        """A solver over two answers, and a gate neither step decides."""
+        from z3 import Context, Ints, Solver
+
+        ctx = Context()
+        a, b = Ints("a b", ctx)
+        solver = Solver(ctx=ctx)
+        solver.add(a > 1, b > 1, a < 3_000_000, b < 3_000_000)
+        return solver, a * b == 1000036000099, a
+
+    def test_a_second_step_leaves_no_trace_in_the_analysis(self):
+        """How long the second step runs changes nothing a later check of the
+        analysis is counted by."""
+        from askalot_qml.z3.solver_budget import SolverBudget, _work_done
+        from z3 import sat, unknown
+
+        used = []
+        for seconds in (0.01, 0.5):
+            solver, hard, a = self._hard_check()
+            budget = SolverBudget(second_seconds=seconds)
+            assert budget.check_gate(solver, hard, scope="s", item_id="r", what="reachability") == unknown
+            assert budget.check_gate(solver, a > 5, scope="s", item_id="q", what="reachability") == sat
+            used.append(_work_done(solver))
+
+        assert used[0] == used[1]
+
+    def test_a_check_past_the_shared_seconds_was_not_tried(self):
+        """Past the seconds the analysis's checks share, none is made, an easy
+        one included: the analysis is incomplete, and the unknown is not kept
+        as the gate's."""
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import unknown, unsat
+
+        solver, hard, a = self._hard_check()
+        b = hard.arg(0).arg(1)
+        never = (a - b) * (a - b) < 0
+        assert SolverBudget().check_gate(solver, never, scope="s", item_id="n", what="reachability") == unsat
+        budget = SolverBudget(second_seconds=0.1, total_seconds=0.05)
+        assert budget.check_gate(solver, hard, scope="s", item_id="r", what="reachability") == unknown
+        assert budget.check_gate(solver, never, scope="s", item_id="n", what="reachability") == unknown
+        assert budget.check_gate(solver, a > 5, scope="s", item_id="q", what="reachability") == unknown
+        assert budget.undecided == {"r": ["reachability"], "n": ["reachability"], "q": ["reachability"]}
+        assert budget.out_of_seconds and budget.cut_short and budget.load_dependent
+        assert not budget.out_of_work
+        assert budget._gate_answers == {}
+
+    def test_both_steps_draw_on_one_total(self):
+        """What a check's first step uses is taken from its second step too, so
+        an analysis ends at the total and not at one total for each step."""
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import unknown
+
+        solver, slow = self._slow_check()
+        budget = SolverBudget(first_seconds=0.3, second_seconds=0.3, total_seconds=0.4)
+
+        assert budget.check_gate(solver, slow, scope="s", item_id="r", what="reachability") == unknown
+        assert budget.out_of_seconds
+        assert 0.4 <= budget._spent < 0.55
+
+    @pytest.mark.parametrize("used_up", ["seconds", "work"])
+    def test_an_incomplete_analysis_blocks_and_says_whether_load_matters(self, monkeypatch, used_up):
+        """Conditions never tried are refused; that checking again may help is
+        said only where a clock had a part in it."""
+        from askalot_qml.z3 import solver_budget
+
+        limit, value = ("TOTAL_SECONDS", 0.1) if used_up == "seconds" else ("TOTAL_WORK", 1_000)
+        monkeypatch.setattr(solver_budget, limit, value)
+        result, _ = self._gate(1000036000099)
+
+        assert not result.ok
+        assert [i["type"] for i in result.errors] == ["validation_incomplete"]
+        assert ("checking again may help" in result.errors[0]["message"]) == (used_up == "seconds")
+
+    @pytest.mark.parametrize("pushed", [True, False])
+    def test_a_first_step_never_turns_to_the_tactic_solver(self, pushed):
+        """The tactic solver gives up by wall time. Z3 would ask it about a
+        check without a push and about one its own search leaves open, and it
+        would spend all of the check's work on this product."""
+        from askalot_qml.z3.solver_budget import SolverBudget, _work_done
+        from z3 import unknown
+
+        solver, hard, _ = self._hard_check()
+        if pushed:
+            solver.push()
+        solver.add(hard)
+        before = _work_done(solver)
+
+        assert SolverBudget()._first_step(solver, 4_000_000) == (unknown, True)
+        assert _work_done(solver) - before < 100_000
+
+    @staticmethod
+    def _slow_check():
+        """A solver over three answers, and a linear gate over numbers near
+        10^18: Z3 spends seconds on it and hardly any counted work."""
+        from z3 import Context, Ints, Or, Solver
+
+        ctx = Context()
+        a, b, c = Ints("a b c", ctx)
+        solver = Solver(ctx=ctx)
+        solver.add(*[x >= 2 for x in (a, b, c)], *[x <= 1_000_000_000 for x in (a, b, c)])
+        solver.add(Or(6 + b * 953273 <= 599443834, c + c * 159063 <= 264493225))
+        return solver, b + (b + a * 211307) * 788563 == 851231773618868532
+
+    @pytest.mark.parametrize("second_step_decides", [True, False])
+    def test_a_first_step_the_clock_ends_is_no_answer(self, second_step_decides):
+        """What comes back is the second step's answer, or undecided."""
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import unknown, unsat
+
+        solver, slow = self._slow_check()
+        budget = SolverBudget(first_seconds=0.2)
+        first: list = []
+        real = budget._first_step
+        budget._first_step = lambda *args: first.append(real(*args)) or first[-1]
+        answer = unsat if second_step_decides else unknown
+        budget._second_step = lambda *args: (answer, True)
+
+        assert budget.check_gate(solver, slow, scope="s", item_id="r", what="reachability") == answer
+        assert first == [(unknown, True)] and budget._gave_up
+        assert 0.2 <= budget._spent < 1.0
+        assert budget.undecided == ({} if second_step_decides else {"r": ["reachability"]})
+        assert not budget.cut_short
+
+    def test_first_steps_share_the_analysis_seconds(self):
+        """Counted work does not bound time, so first steps draw on the
+        analysis's seconds too. Past them no check is made, an easy one
+        included, and the unknown is not kept as the gate's."""
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import Int, unknown
+
+        solver, slow = self._slow_check()
+        budget = SolverBudget(first_seconds=0.2, total_seconds=0.3)
+        asked: list = []
+        budget._second_step = lambda *args: asked.append(args) or (unknown, True)
+        gates = (slow, slow.arg(0) == 851231773618868533, Int("a", solver.ctx) > 5)
+        for item_id, gate in zip("rst", gates, strict=True):
+            assert budget.check_gate(solver, gate, scope="s", item_id=item_id, what="reachability") == unknown
+
+        assert len(asked) == 1, "a first step cut below its share is not followed by a second"
+        assert budget.undecided == {"r": ["reachability"], "s": ["reachability"], "t": ["reachability"]}
+        assert budget.out_of_seconds and budget.load_dependent and not budget.out_of_work
+        assert len(budget._gate_answers) == 1
+
+    def test_a_cap_leaves_hard_checks_their_second_step(self):
+        """Under the editor's cap, first steps are short, so that four such
+        gates are answered with a warning each inside its 40 seconds."""
+        import time
+
+        from askalot_qml.z3 import solver_budget
+        from z3 import unknown
+
+        solver, slow = self._slow_check()
+        budget = solver_budget.SolverBudget(first_seconds=5.0)
+        budget.end_by(time.monotonic() + 100)
+
+        assert budget.check_gate(solver, slow, scope="s", item_id="r", what="reachability") == unknown
+        both = solver_budget.CAPPED_FIRST_SECONDS + solver_budget.SECOND_SECONDS
+        assert 0.95 * both <= budget._spent < 2 * both
+        assert not budget.cut_short
+
+    def test_the_first_step_clock_stands_still_while_its_thread_waits(self):
+        """Processor time, read from another thread: waiting for a busy machine
+        uses none of a check's share."""
+        import threading
+        import time
+
+        from askalot_qml.z3.solver_budget import _thread_clock
+
+        if not hasattr(time, "pthread_getcpuclockid"):
+            pytest.skip("this system has no clock of another thread's processor time")
+        clock = _thread_clock()
+
+        def read() -> float:
+            seen: list = []
+            reader = threading.Thread(target=lambda: seen.append(clock()))
+            reader.start()
+            reader.join()
+            return seen[0]
+
+        started = read()
+        time.sleep(0.3)
+        waited = read() - started
+        until = time.thread_time() + 0.3
+        while time.thread_time() < until:
+            pass
+
+        assert waited < 0.1
+        assert read() - started >= 0.3
+
+    def test_a_first_step_is_ended_by_that_clock(self, monkeypatch):
+        """Not by the wall clock: here the thread gets the processor only at
+        the fourth reading, long after the check's share has passed on the wall."""
+        from askalot_qml.z3 import solver_budget
+        from z3 import unknown
+
+        readings: list = []
+
+        def clock() -> float:
+            readings.append(None)
+            return 1.0 if len(readings) > 3 else 0.0
+
+        monkeypatch.setattr(solver_budget, "_thread_clock", lambda: clock)
+        solver, slow = self._slow_check()
+        solver.push()
+        solver.add(slow)
+
+        assert solver_budget._check_within(solver, 0.05) == (unknown, 1.0, True)
+
+    def test_a_check_no_thread_can_time_leaves_the_analysis_incomplete(self, monkeypatch):
+        """At the system's thread limit nothing could end the check, so it is
+        not made, and an item no answer reaches does not pass for that."""
+        import threading
+
+        from askalot_qml.core.publish_gate import evaluate_publish_gate_content
+
+        never = self._gated_by("a + b < 0")
+        assert [i["type"] for i in evaluate_publish_gate_content(never).errors] == ["unreachable_item"]
+        real = threading.Thread.start
+
+        def start(thread):
+            if thread.name == "z3-step-1":
+                raise RuntimeError("can't start new thread")
+            real(thread)
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+        result = evaluate_publish_gate_content(never)
+
+        assert not result.ok
+        assert [i["type"] for i in result.errors] == ["validation_incomplete"]
+        assert "checking again may help" in result.errors[0]["message"]
+
+    def test_the_watching_thread_ends_when_its_start_is_interrupted(self, monkeypatch):
+        import threading
+
+        from askalot_qml.z3.solver_budget import _check_within
+        from z3 import Int, Solver
+
+        real = threading.Thread.start
+
+        def start(thread):
+            real(thread)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(threading.Thread, "start", start)
+        solver = Solver()
+        solver.add(Int("x") > 0)
+        with pytest.raises(KeyboardInterrupt):
+            _check_within(solver, 5.0)
+
+        assert "z3-step-1" not in [thread.name for thread in threading.enumerate()]
+
+    @pytest.mark.parametrize("level", ["ItemClassifier", "GlobalFormula", "QMLEngine", "PathBasedValidator"])
+    def test_a_level_that_fails_blocks_publication(self, monkeypatch, level):
+        """What the level would have found is missing, and an error among it
+        must not pass as none."""
+        from askalot_qml.core.publish_gate import evaluate_publish_gate_content
+        from askalot_qml.z3.global_formula import GlobalFormula
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("a fault in the checker")
+
+        owner, method = {
+            "ItemClassifier": (ItemClassifier, "classify_all_items"),
+            "GlobalFormula": (GlobalFormula, "check"),
+            "QMLEngine": (QMLEngine, "has_cycles"),
+            "PathBasedValidator": (PathBasedValidator, "validate"),
+        }[level]
+        sound = self._gated_by("a > 5")
+        assert evaluate_publish_gate_content(sound).ok
+        monkeypatch.setattr(owner, method, fail)
+
+        result = evaluate_publish_gate_content(sound)
+
+        assert not result.ok
+        assert [i["type"] for i in result.errors] == ["validation_incomplete"]
+
+    def test_a_cap_that_passes_while_the_copy_is_built_leaves_the_check_undecided(self, monkeypatch):
+        """The time left is read when the second search starts, so no answer is
+        found past the cap."""
+        import time
+
+        from askalot_qml.z3 import solver_budget
+        from z3 import Context, unknown
+
+        solver, hard, _ = self._hard_check()
+        easy = hard.arg(0) == 6
+        budget = solver_budget.SolverBudget()
+        budget._first_step = lambda *args: (unknown, True)
+        budget.end_by(time.monotonic() + 0.2)
+        monkeypatch.setattr(solver_budget, "Context", lambda: time.sleep(0.3) or Context())
+
+        assert budget.check_gate(solver, easy, scope="s", item_id="r", what="reachability") == unknown
+        assert budget.capped and not budget.out_of_seconds
+
+    def test_a_model_is_read_before_the_next_check(self):
+        """The budget keeps the last check's model only, and says so rather
+        than read another solver's."""
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import Int, Solver, sat, unknown
+
+        x = Int("x")
+        first, second = Solver(), Solver()
+        first.add(x == 42)
+        second.add(x == 7)
+        budget = SolverBudget()
+        budget._first_step = lambda *args: (unknown, True)
+        assert budget.check(first, item_id=None, what="global") == sat
+        assert budget.model(first).num_sorts() == 0 and "42" in str(budget.model(first))
+        assert budget.check(second, item_id=None, what="global") == sat
+
+        with pytest.raises(RuntimeError, match="before the next check"):
+            budget.model(first)
+
+    def test_no_solver_on_the_validation_path_tracks_an_assertion(self):
+        """The second step copies assertions, and Z3 does not show the
+        assumption behind a tracked one, so the budget cannot refuse such a
+        solver itself: the copy would drop it and could answer ``sat``."""
+        import ast
+
+        import askalot_qml
+
+        package = Path(askalot_qml.__file__).parent
+        found = [
+            f"{path.relative_to(package)}:{node.lineno}"
+            for path in sorted(package.rglob("*.py"))
+            for node in ast.walk(ast.parse(path.read_text()))
+            if isinstance(node, ast.Attribute) and node.attr in ("assert_and_track", "unsat_core")
+        ]
+
+        assert found == []
+
+    def test_the_witness_of_a_second_step_is_read(self):
+        """A completion the second step finds lives in another Z3 context."""
+        from askalot_qml.z3.global_formula import GlobalFormula
+        from z3 import unknown
+
+        processor = self._processor(
+            {
+                "id": "a",
+                "input": {"control": "Editbox", "min": 1, "max": 100},
+                "postcondition": [{"predicate": "a.outcome is not None"}, {"predicate": "a.outcome == 42"}],
+            }
+        )
+        processor.engine.static_builder.solver_budget._first_step = lambda solver, work: (unknown, True)
+
+        result = GlobalFormula(processor.engine.static_builder).check()
+
+        assert result.status == "SAT"
+        assert result.witness["a.outcome"] == 42
+
+    def test_the_guard_tree_uses_none_of_the_analysis_work(self):
+        """The tree's checks run by the clock, in a Z3 context of their own."""
+        from askalot_qml.z3.solver_budget import _work_done
+        from z3 import Solver
+
+        def used(*, tree: bool) -> int:
+            processor = ValidationProcessor(
+                QMLState(QMLLoader(schema_path=None).load_from_string(_NONLINEAR_GATE_QML.format(target=1000036000099)))
+            )
+            processor.get_item_classifications()
+            solver = Solver(ctx=processor.engine.static_builder.ctx)
+            before = _work_done(solver)
+            if tree:
+                assert processor.get_guard_tree()["checks"]["run"] > 0
+            return _work_done(solver) - before
+
+        assert used(tree=True) - used(tree=False) < 1_000
+
+    def test_a_check_past_the_cap_is_not_solved(self):
         import time
 
         from askalot_qml.z3.solver_budget import SolverBudget
         from z3 import Int, Solver, sat, unknown
 
-        class _CountingSolver:
-            """A real solver that counts the checks it is asked to run."""
-
-            def __init__(self):
-                self.solver = Solver()
-                self.solver.add(Int("x") > 0)
-                self.checks = 0
-
-            def set(self, *args):
-                self.solver.set(*args)
-
-            def check(self):
-                self.checks += 1
-                return self.solver.check()
-
-        budget = SolverBudget(check_timeout_ms=1_000, total_seconds=0.5)
-        solver = _CountingSolver()
+        solver = Solver()
+        solver.add(Int("x") > 0)
+        budget = SolverBudget()
         assert budget.check(solver, item_id="q", what="reachability") == sat
+        budget.end_by(time.monotonic())
+        asked: list = []
+        budget._first_step = budget._second_step = lambda *args: asked.append(args)
 
-        time.sleep(0.6)
-
-        # Past the deadline a check is not solved at all, and answers unknown.
         assert budget.check(solver, item_id="q", what="dead_code") == unknown
-        assert solver.checks == 1
+        assert asked == []
         assert budget.undecided == {"q": ["dead_code"]}
+        assert budget.capped and not budget.out_of_work
 
     def test_running_out_of_the_whole_budget_blocks_publication(self, monkeypatch):
         """Owner, 2026-11-27: one hard check is a warning, but an analysis whose
         whole budget ran out is unfinished, so it is a blocking error."""
         from askalot_qml.z3 import solver_budget
 
-        monkeypatch.setattr(solver_budget, "TOTAL_SECONDS", 0.5)
+        monkeypatch.setattr(solver_budget, "TOTAL_WORK", 1_000)
         result, _ = self._gate(1000036000099)
 
         assert not result.ok
@@ -762,7 +1244,7 @@ class TestSolverBudget:
     @staticmethod
     def _undecide(processor: ValidationProcessor, *, what: str, times: int) -> None:
         """Make the first ``times`` checks named ``what`` answer unknown, unsolved,
-        as a Z3 timeout would (not the whole-analysis deadline)."""
+        as a check neither step decides would (not the analysis's end)."""
         from z3 import unknown
 
         budget = processor.engine.static_builder.solver_budget
@@ -773,7 +1255,7 @@ class TestSolverBudget:
             if what == _what and left["n"] > 0:
                 left["n"] -= 1
                 budget._record(item_id, what)
-                return unknown, False
+                return unknown, True
             return real(solver, item_id=item_id, what=what)
 
         budget._check = _check
@@ -814,21 +1296,22 @@ class TestSolverBudget:
         assert undecided.get("c") == ["reachability"]
         assert statuses["c"]["precondition"]["status"] == "CONDITIONAL"
 
-    def test_a_gate_the_deadline_cut_short_is_not_remembered(self):
-        """Past the whole-analysis deadline a gate answers unknown unsolved,
-        and that answer is not kept as the gate's."""
+    @pytest.mark.parametrize("end", ["cap", "work"])
+    def test_a_gate_the_analysis_end_cut_short_is_not_remembered(self, end):
+        """A gate the cap or the used-up work left open got less than its
+        share, so its ``unknown`` is not kept as the gate's."""
         import time
 
         from askalot_qml.z3.solver_budget import SolverBudget
-        from z3 import Int, Solver, unknown
+        from z3 import unknown
 
-        budget = SolverBudget(total_seconds=0.05)
-        solver = Solver()
-        budget.check(solver, item_id=None, what="warm")
-        time.sleep(0.1)
+        solver, hard, _ = self._hard_check()
+        budget = SolverBudget(second_seconds=30, total_work=250_000_000 if end == "cap" else 50)
+        if end == "cap":
+            budget.end_by(time.monotonic() + 0.2)
 
-        assert budget.check_gate(solver, Int("x") > 0, scope="s", item_id="b", what="reachability") == unknown
-        assert budget.cut_short
+        assert budget.check_gate(solver, hard, scope="s", item_id="r", what="reachability") == unknown
+        assert (budget.capped, budget.out_of_work) == (end == "cap", end == "work")
         assert budget._gate_answers == {}
 
     def test_a_withheld_budget_answers_a_remembered_gate_unknown(self):
@@ -858,7 +1341,7 @@ class TestSolverBudget:
         assert budget.check_gate(wide, x > 0, scope="s", item_id="b", what="reachability") == sat
         assert budget.check_gate(narrow, x > 0, scope="s", item_id="b", what="reachability") == unsat
 
-    def test_an_answer_the_deadline_left_open_is_asked_again(self):
+    def test_an_answer_the_analysis_end_left_open_is_asked_again(self):
         """An ``unknown`` because the whole analysis ran out says nothing about
         the gate, so the next ask solves it."""
         from askalot_qml.z3.solver_budget import SolverBudget
@@ -869,7 +1352,7 @@ class TestSolverBudget:
         x = Int("x")
         gate = x > 0
         real = budget._check
-        answers = iter([(unknown, True)])
+        answers = iter([(unknown, False)])
 
         def _check(solver, *, item_id, what):
             for answer in answers:
@@ -1085,7 +1568,7 @@ class TestLevel4MonotonePrefix:
                 calls[item_id] = calls.get(item_id, 0) + 1
                 if calls[item_id] == 2:
                     budget._record(item_id, what)
-                    return unknown, False
+                    return unknown, True
             return real(solver, item_id=item_id, what=what)
 
         budget._check = _check

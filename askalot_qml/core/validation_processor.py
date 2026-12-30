@@ -781,6 +781,9 @@ class ValidationProcessor:
         self._proposal: ProposedOrder | None = None
         # Whether computing the proposed order failed (``get_proposed_order``).
         self._order_check_failed = False
+        #: Whether a level of the validation hierarchy failed, so that its
+        #: findings are missing (``_hierarchy_issues`` reports it).
+        self._level_failed = False
 
         # The guard tree (#1970), built at most once per build and only when
         # asked (``get_guard_tree``): its Z3 checks are bounded per check and per
@@ -828,6 +831,7 @@ class ValidationProcessor:
         except Exception as e:
             self.logger.error(f"Z3 validation failed: {e}", exc_info=True)
             self._classifications = {}
+            self._level_failed = True
 
         return self._classifications
 
@@ -1599,19 +1603,20 @@ class ValidationProcessor:
     def _undecided_check_issues(self) -> list[dict[str, Any]]:
         """One ``undecided_check`` WARNING per item a bounded check left open (#2561).
 
-        A check that ran out of its budget (``z3/solver_budget.py``), or that Z3
-        itself answered ``unknown``, claims nothing: the item keeps the
+        A check neither step of ``z3/solver_budget.py`` decided claims nothing: the item keeps the
         CONDITIONAL / CONSTRAINING reading and no finding is made from it. This
         warning is how that becomes visible (owner decision D163, 2026-11-27):
         it never blocks publication. Undecided whole-questionnaire checks are
         reported by Level 2 as ``global_unknown`` and are not repeated here.
 
-        The one exception is the whole-analysis budget running out
-        (``SolverBudget.cut_short``): every check after it went unmade, easy
-        ones too, so the analysis is unfinished and a real error may be
-        missing. That is one ``validation_incomplete`` ERROR, which blocks
-        publication (owner, 2026-11-27); the editor's capped route refuses
-        such an answer outright (``503 validation_over_time``).
+        The one exception is an analysis that ended before every check was made
+        (``SolverBudget.cut_short``): a check that was never tried may hide a
+        real error. That is one
+        ``validation_incomplete`` ERROR, which blocks publication (owner,
+        2026-11-27). Where a clock had a part in it (``load_dependent``, #2762)
+        the finding says that checking again may help; the editor's capped
+        route refuses an answer its cap cut short outright
+        (``503 validation_over_time``).
         """
         budget = self.engine.static_builder.solver_budget
         issues: list[dict[str, Any]] = []
@@ -1642,7 +1647,7 @@ class ValidationProcessor:
             # its walk's order (#2829), which the builder's invariant guard
             # reports: one ``undecided_check`` for the questionnaire, not one
             # per item, because the cause is the model, not an item.
-            # No check was made, so, as when the time budget runs out, a
+            # No check was made, so, as when the analysis's work runs out, a
             # real error may be missing: ``validation_incomplete`` blocks
             # publication (owner, 2026-12-16).
             return [
@@ -1675,19 +1680,23 @@ class ValidationProcessor:
                 }
             ]
         if budget.cut_short:
-            # The whole-analysis budget ran out (owner, 2026-11-27): checks
-            # after it were not made at all, easy ones included, so an
-            # undecided finding no longer marks a hard condition but an
-            # unfinished analysis, and errors may be missing. That blocks.
+            # Some checks were never tried (owner, 2026-11-27), so an undecided
+            # finding no longer marks a hard condition but an unfinished
+            # analysis, and errors may be missing. That blocks.
             issues.append(
                 {
                     "item_id": None,
                     "severity": "error",
                     "type": "validation_incomplete",
                     "message": (
-                        "The logic check ran out of its time budget before it finished, so "
-                        "some items were not checked and the questionnaire's soundness is "
-                        "unknown."
+                        "The logic check reached its limit before it finished, so some items "
+                        "were not checked and the questionnaire's soundness is unknown."
+                        + (
+                            " How far it gets can depend on how busy the server is, so checking "
+                            "again may help."
+                            if budget.load_dependent
+                            else ""
+                        )
                     ),
                     "suggestion": (
                         "Simplify the conditions the undecided_check warnings name (products "
@@ -1705,8 +1714,8 @@ class ValidationProcessor:
                     "severity": "warning",
                     "type": "undecided_check",
                     "message": (
-                        f"The logic check could not decide (it ran out of time, or the solver "
-                        f"gave up) {words} "
+                        f"The logic check could not decide (the solver gave up, or needed "
+                        f"more time than one check gets, which can depend on how busy the server is) {words} "
                         f"for '{item_id}', so nothing is claimed about it: it is treated as "
                         "possibly shown and its checks as possibly failing."
                     ),
@@ -2352,10 +2361,10 @@ class ValidationProcessor:
           asking order; gated behind ``deep`` so it never slows the
           interactive validate loop (only the publish gate opts in).
 
-        Each level is wrapped defensively (log + skip on failure) so a single
-        solver hiccup degrades coverage rather than nuking the whole issue list —
-        matching :meth:`get_item_classifications`, which swallows Z3 errors the
-        same way.
+        Each level is wrapped, as :meth:`get_item_classifications` is, so a fault
+        in one keeps the findings of the others. What it would have found is then
+        missing, so the analysis is unfinished: one blocking
+        ``validation_incomplete`` says so.
         """
         from askalot_qml.z3.global_formula import GlobalFormula
 
@@ -2413,6 +2422,7 @@ class ValidationProcessor:
                     )
         except Exception as e:
             self.logger.warning(f"Global satisfiability check failed: {e}", exc_info=True)
+            self._level_failed = True
 
         # Level 3 — dependency cycles.
         try:
@@ -2441,6 +2451,7 @@ class ValidationProcessor:
                     )
         except Exception as e:
             self.logger.warning(f"Cycle detection failed: {e}", exc_info=True)
+            self._level_failed = True
 
         # File-order conflicts. Unlike the levels around it, this check fails
         # closed: a crash would let a blocked questionnaire through, so it is
@@ -2498,7 +2509,21 @@ class ValidationProcessor:
                     )
             except Exception as e:
                 self.logger.warning(f"Path-based dead-code check failed: {e}", exc_info=True)
+                self._level_failed = True
 
+        if self._level_failed:
+            issues.append(
+                {
+                    "item_id": None,
+                    "severity": "error",
+                    "type": "validation_incomplete",
+                    "message": (
+                        "Part of the logic check failed, so some items were not checked and the "
+                        "questionnaire's soundness is unknown."
+                    ),
+                    "suggestion": "Check again; if this persists, report the questionnaire to support.",
+                }
+            )
         return issues
 
     def _file_order_conflict_issues(self) -> list[dict[str, Any]]:

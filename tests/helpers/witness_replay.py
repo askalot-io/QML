@@ -245,7 +245,11 @@ def replay_gates(doc: dict[str, Any]) -> list[Replay]:
             for want, formula in ((True, gate), (False, Not(gate))):
                 solver = Solver(ctx=builder.ctx)
                 solver.add(builder.get_reachability_base(), formula, *ties)
-                if builder.solver_budget.check(solver, item_id=item_id, what="witness") != sat:
+                # Asked of Z3 itself, not through the analysis's budget: the
+                # replay wants a model, not a verdict, and the share of models
+                # the runtime stops was measured on the ones this call picks.
+                solver.set("timeout", 10_000)
+                if solver.check() != sat:
                     replays.append(Replay(item_id, want, NO_MODEL))
                     continue
                 answers = _answers(builder, solver.model())
