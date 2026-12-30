@@ -117,12 +117,34 @@ class PathBasedValidator:
         # (StaticBuilder.item_implication): a wider P_i would assume Q_i where
         # the real gate is false and report a reachable item as dead code.
         base = self.builder.get_domain_base()
-        compiled_conditions: dict[str, tuple[BoolRef, BoolRef]] = {
-            iid: (
-                self.builder.compile_conditions(iid, details["preconditions"], kind="precondition"),
-                self.builder.item_implication(iid),
-            )
+        gates: dict[str, BoolRef] = {
+            iid: self.builder.compile_conditions(iid, details["preconditions"], kind="precondition")
             for iid, details in self.builder.item_details.items()
+        }
+
+        # A None test of an earlier item X is a free choice of its own condition
+        # (``answered@X#n``). The accumulated check ties it to whether the walk
+        # left X unanswered, so an item asked only where X was left blank is
+        # dead when X refuses a blank. An item the walk may skip and ask later
+        # is left out: a condition run between the two finds it unanswered and a
+        # later one answered, which one choice per walk cannot hold.
+        position = {
+            iid: place for place, iid in enumerate(topological_order) if not self.builder.may_be_asked_later(iid)
+        }
+
+        implications = {iid: self.builder.item_implication(iid) for iid in gates}
+        # Searching a formula for its None tests costs as much as reading it, so
+        # only the items that have one are searched.
+        none_tested = self.builder.items_with_none_tests()
+
+        def by_world(iid: str, formula: BoolRef) -> BoolRef:
+            if iid not in none_tested:
+                return formula
+            return self.builder.none_tests_by_world(formula, position, skippable=True)
+
+        #: item id -> (P_i, P_i as the accumulated check reads it, P_i ⇒ Q_i)
+        compiled_conditions: dict[str, tuple[BoolRef, BoolRef, BoolRef]] = {
+            iid: (gate, by_world(iid, gate), by_world(iid, implications[iid])) for iid, gate in gates.items()
         }
 
         # Two solvers, each asserting B once. ``base_solver`` holds only B and
@@ -166,7 +188,7 @@ class PathBasedValidator:
 
             compiled = compiled_conditions.get(item_id)
             if compiled is not None:
-                prefix_solver.add(compiled[1])
+                prefix_solver.add(compiled[2])
 
         has_dead_code = len(dead_code_items) > 0
         message = (
@@ -188,7 +210,7 @@ class PathBasedValidator:
         predecessors: list[str],
         base_solver: Solver,
         prefix_solver: Solver,
-        compiled_conditions: dict[str, tuple[BoolRef, BoolRef]],
+        compiled_conditions: dict[str, tuple[BoolRef, BoolRef, BoolRef]],
     ) -> ItemReachabilityResult:
         """
         Check accumulated reachability for a single item.
@@ -202,7 +224,8 @@ class PathBasedValidator:
             prefix_solver: Solver holding B and the implications of every
                 item before this one in the topological order, i.e. A_i. The
                 caller adds this item's implication after the check.
-            compiled_conditions: Pre-compiled (P_i, P_i ⇒ Q_i) per item.
+            compiled_conditions: Per item, P_i, P_i with its None tests tied to
+                the walk (``none_tests_by_world``) and P_i ⇒ Q_i.
 
         Returns:
             ItemReachabilityResult for this item
@@ -218,7 +241,7 @@ class PathBasedValidator:
             )
 
         # First, get per-item precondition status (pre-compiled in validate()).
-        P_i, _ = compiled_conditions[item_id]
+        P_i, P_i_by_world, _ = compiled_conditions[item_id]
 
         per_item_status = self._per_item_status(item_id, P_i, base_solver)
         if per_item_status is None:
@@ -258,7 +281,7 @@ class PathBasedValidator:
 
         # Check SAT(A_i ∧ P_i): the prefix solver already holds A_i.
         with pushed(prefix_solver):
-            prefix_solver.add(P_i)
+            prefix_solver.add(P_i_by_world)
             accumulated_result = self.builder.solver_budget.check(prefix_solver, item_id=item_id, what="dead_code")
         accumulated_reachable = accumulated_result != unsat
         accumulated_undecided = accumulated_result == unknown

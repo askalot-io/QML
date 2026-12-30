@@ -13,7 +13,7 @@ import copy
 import functools
 import itertools
 import logging
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Literal
 
@@ -33,6 +33,7 @@ from z3 import (
     Or,
     Solver,
     Sum,
+    is_bool,
     is_const,
     is_false,
     is_true,
@@ -57,6 +58,7 @@ from askalot_qml.predicate_ast import (
     outcome_reads,
     outcome_ref_name,
     parse_condition,
+    surely_read_names,
 )
 from askalot_qml.z3.grammar import (
     FOLD_TOO_LONG,
@@ -332,9 +334,9 @@ def _sandbox_names() -> frozenset[str]:
 _RUNNER_NAMES = frozenset({"__output__"})
 
 
-def _constant_names(expr: ExprRef) -> set[str]:
-    """The names of the uninterpreted constants ``expr`` mentions."""
-    names: set[str] = set()
+def _constants(expr: ExprRef) -> dict[str, ExprRef]:
+    """The uninterpreted constants ``expr`` mentions, by name."""
+    found: dict[str, ExprRef] = {}
     seen: set[int] = set()
     stack = [expr]
     while stack:
@@ -343,9 +345,14 @@ def _constant_names(expr: ExprRef) -> set[str]:
             continue
         seen.add(node.get_id())
         if is_const(node) and node.decl().kind() == Z3_OP_UNINTERPRETED:
-            names.add(node.decl().name())
+            found[node.decl().name()] = node
         stack.extend(node.children())
-    return names
+    return found
+
+
+def _constant_names(expr: ExprRef) -> set[str]:
+    """The names of the uninterpreted constants ``expr`` mentions."""
+    return set(_constants(expr))
 
 
 def _ssa_symbol(var_name: str, version: int) -> str:
@@ -1460,6 +1467,12 @@ class _CodeReads:
         builder._code_raise_count += 1
         return Int(f"unknown@{self._context}#{builder._code_raise_count}", builder.ctx)
 
+    def stop_before(self, statement: ast.stmt) -> BoolRef | None:
+        """When the block stops before it reaches ``statement``; ``None`` when
+        it never does here."""
+        stops = [part for part in (self._halted_before(statement), *self._halted_within(statement)) if part is not None]
+        return self._builder._disjoin(stops) if stops else None
+
     def stop(self, statement: ast.stmt) -> BoolRef | None:
         """When the block stops at or before ``statement`` (a raise in it
         or before it, ``guarded``); ``None`` when it never does here.
@@ -2029,9 +2042,12 @@ class StaticBuilder:
         # names any code assigns (``_assigned_names``, computed once), and the
         # per-predicate choices of a variable read raising (``_unbound_reads``).
         self._binding_versions: set[tuple[str, int]] = set()
-        # Per (item, variable), when each assignment of its codeBlock runs once
-        # the block is reached; None where the model cannot tell (``binds_when``).
-        self._assignment_runs: dict[tuple[str, str], list[BoolRef | None]] = {}
+        # Per (item, variable), when the walk through its codeBlock takes the
+        # branches that hold each assignment and each read of the variable, and
+        # when the assignment runs, no statement having stopped the block; None
+        # where the model cannot tell (``binds_when``, ``reads_when``).
+        self._assignment_runs: dict[tuple[str, str], list[tuple[BoolRef | None, BoolRef | None]]] = {}
+        self._code_read_paths: dict[tuple[str, str], list[BoolRef | None]] = {}
         self._non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
         self._blank_non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
         self._answer_nones: frozenset[str] | None = None
@@ -2093,7 +2109,7 @@ class StaticBuilder:
         self._late_written_cache: dict[
             str, tuple[set[str], dict[_AnswerKey, list[ExprRef | tuple[ExprRef, ExprRef]]], dict[str, list[int]]]
         ] = {}
-        self._re_askable_items: frozenset[str] | None = None
+        self._re_askable_items: dict[bool, frozenset[str]] = {}
         self._climbing: frozenset[str] | None = None
         # #2259: per item, when each codeBlock store before the walk asks it
         # happened (``_note_pre_store``), by statement; and whether the block
@@ -3996,6 +4012,7 @@ class StaticBuilder:
         either, binds unverified versions and may stop its unit."""
         for statement in statements:
             self._widen_walrus_targets(statement, context_id, parent_map)
+            self._note_reads(statement, path, context_id, reads)
             outside = self._code_outside(statement)
             # No formula stands for a statement outside the grammar, nor for
             # one inside it that reads what no number stands for.
@@ -4545,7 +4562,7 @@ class StaticBuilder:
                     )
                     rhs_deps.update(enclosing_deps)
                     self._assignment_runs.setdefault((context_id, var_name), []).append(
-                        None if self._block_unheld else self._runs_when(path, reads.stop(node))
+                        (self._held_path(path), None if self._block_unheld else self._runs_when(path, reads.stop(node)))
                     )
                     old = reads.old_value(var_name)
                     value = self._lower_code_value(value_node, context_id, reads)
@@ -4594,6 +4611,7 @@ class StaticBuilder:
                 deps = self._extract_dependencies_from_ast(node.value) | enclosing_deps
                 for name in ast.walk(target):
                     if isinstance(name, ast.Name) and name.id not in self.item_vars:
+                        self._assignment_runs.setdefault((context_id, name.id), []).append((None, None))
                         self._register_variable_assignment(
                             name.id, None, set(deps), context_id, unverified=outside or TUPLE_UNPACKING
                         )
@@ -4767,7 +4785,8 @@ class StaticBuilder:
             var_name = target.id
             if var_name not in self.item_vars:
                 # It reads the variable first, so it never binds an unset one.
-                self._assignment_runs.setdefault((context_id, var_name), []).append(BoolVal(False, self.ctx))
+                never = BoolVal(False, self.ctx)
+                self._assignment_runs.setdefault((context_id, var_name), []).append((never, never))
                 # Dependencies: RHS + current variable value + enclosing conditions
                 rhs_deps = self._extract_dependencies_from_ast(node.value)
                 rhs_deps.update(enclosing_deps)
@@ -4886,6 +4905,7 @@ class StaticBuilder:
             widened.setdefault(name, set())
         for var_name, deps in widened.items():
             if var_name not in self.item_vars:
+                self._assignment_runs.setdefault((context_id, var_name), []).append((None, None))
                 self._register_variable_assignment(var_name, None, deps, context_id, unverified=construct)
 
     def _widen_code_targets(
@@ -4938,6 +4958,7 @@ class StaticBuilder:
             if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name)
         }
         for name in sorted(names - set(self.item_vars)):
+            self._assignment_runs.setdefault((context_id, name), []).append((None, None))
             self._register_variable_assignment(name, None, set(), context_id, unverified=WALRUS)
 
     def _lower_code_value(self, node: ast.AST, context_id: str, reads: _CodeReads) -> ExprRef | None:
@@ -4973,12 +4994,47 @@ class StaticBuilder:
         """An assignment runs on its branch, unless the block stopped first."""
         return self._conjoin([part for part in (path, None if stop is None else Not(stop)) if part is not None])
 
-    def binds_when(self, item_id: str, name: str) -> BoolRef | None:
-        """When ``item_id``'s codeBlock, once it runs, binds variable ``name``,
-        over the world's skip and blank choices; ``None`` when a statement the
-        model does not hold whole may stop the block, or binds the name."""
-        runs = self._assignment_runs.get((item_id, name))
-        return None if not runs or any(run is None for run in runs) else self._disjoin(runs)
+    def _held_path(self, path: BoolRef | None) -> BoolRef | None:
+        """The branches a statement sits on, or ``None`` when a test of theirs is
+        a free choice (``branch@``), which says nothing of when they are taken."""
+        if path is None:
+            return BoolVal(True, self.ctx)
+        return None if any(name.startswith("branch@") for name in _constant_names(path)) else path
+
+    def _any_known(self, held: list[BoolRef | None]) -> tuple[BoolRef, bool]:
+        known = [formula for formula in held if formula is not None]
+        return self._disjoin(known) if known else BoolVal(False, self.ctx), bool(held) and len(known) == len(held)
+
+    def binds_when(self, item_id: str, name: str, *, stops: bool = True) -> tuple[BoolRef, bool]:
+        """``(when item_id's codeBlock certainly binds variable name, whether
+        that is every time it does)``, once the block runs, over the world's skip
+        and blank choices. The second is False when a statement the model does
+        not hold whole may stop the block before an assignment, or binds the
+        name itself. Without ``stops``, only the branches count: a statement
+        that raises on a missing answer is taken as having run."""
+        return self._any_known([run if stops else path for path, run in self._assignment_runs.get((item_id, name), [])])
+
+    def reads_when(self, item_id: str, name: str) -> tuple[BoolRef, bool]:
+        """``(when item_id's codeBlock certainly reads variable name, whether that
+        is every time it does)``, by the branches holding the reads and the
+        statements before them that may stop the block. The second is False when
+        one sits where Python may not evaluate it."""
+        return self._any_known(self._code_read_paths.get((item_id, name), []))
+
+    def _note_reads(self, statement: ast.stmt, path: BoolRef | None, context_id: str, reads: _CodeReads) -> None:
+        """Record on which branches ``statement`` reads each variable, no
+        statement before it having stopped the block. The branches of an
+        ``if`` are statements of their own."""
+        whole = statement.test if isinstance(statement, ast.If) else statement
+        names = sorted(name_reads(whole) - set(self.item_details))
+        if not names or context_id == "__init__":
+            return
+        sure = surely_read_names(whole)
+        held = self._held_path(path)
+        if held is not None:
+            held = self._runs_when(held, reads.stop_before(statement))
+        for name in names:
+            self._code_read_paths.setdefault((context_id, name), []).append(held if name in sure else None)
 
     def _binds_for_certain(
         self, statement: ast.stmt, path: BoolRef | None, context_id: str, reads: _CodeReads
@@ -8305,6 +8361,17 @@ class StaticBuilder:
             if (minted := self.answered_mint(name)) is not None and minted[0] not in written
         ]
 
+    def raise_choices(self, formula: BoolRef) -> list[BoolRef]:
+        """The Bools of ``formula`` that stand for a raise or a missing value
+        the model only bounds (``_CodeReads._bounded_raise``,
+        ``_variable_raise_choice``, ``_not_asked_yet_choice``): a world that
+        needs one true need not be a real walk."""
+        return [
+            constant
+            for name, constant in sorted(_constants(formula).items())
+            if is_bool(constant) and name.startswith(("raised@", "unbound@", "none@"))
+        ]
+
     def answered_by_world(self, item_id: str, *, skippable: bool) -> BoolRef | None:
         """Whether ``item_id`` holds an answer, as the world's choices state it
         once the walk is past it (#2046): neither skipped (``_skipped_choice``,
@@ -8327,6 +8394,28 @@ class StaticBuilder:
         if key not in self._answered_by_world:
             self._answered_by_world[key] = self._world_answered(item_id, skippable)
         return self._answered_by_world[key]
+
+    def items_with_none_tests(self) -> frozenset[str]:
+        """The items a condition of whose own minted an ``answered@X#n`` so far."""
+        return frozenset(context for _, context in self._answered_minted.values())
+
+    def none_tests_by_world(self, formula: BoolRef, position: Mapping[str, int], *, skippable: bool) -> BoolRef:
+        """``formula`` with each ``answered@X#n`` a lowering minted replaced by
+        X's answeredness as the world's choices state it
+        (``answered_by_world``), for an X that ``position`` puts before the item
+        whose condition minted it (``answered_mint``): the walk is past X there.
+        Every other minted symbol is kept, one whose X or whose condition's item
+        ``position`` does not list among them, which only leaves the formula wider."""
+        replacements = []
+        for name in sorted(_constant_names(formula)):
+            if (minted := self.answered_mint(name)) is None:
+                continue
+            read, context = minted
+            if read not in position or context not in position or position[read] >= position[context]:
+                continue
+            if (answered := self.answered_by_world(read, skippable=skippable)) is not None:
+                replacements.append((Bool(name, self.ctx), answered))
+        return substitute(formula, *replacements) if replacements else formula
 
     def _world_answered(self, item_id: str, skippable: bool) -> BoolRef | None:
         if not self._answerable(item_id) or self._is_scoped(item_id) or item_id in self._code_written_items():
@@ -8499,20 +8588,28 @@ class StaticBuilder:
         self._late_written_cache[item_id] = (written - accumulators, answers, stepped)
         return self._late_written_cache[item_id]
 
-    def _re_askable(self, item_id: str) -> bool:
+    def may_be_asked_later(self, item_id: str) -> bool:
+        """``_re_askable`` for a reader outside the builder, a Roster's own
+        ``iterateOver`` among the gates: a mask that changes opens the Roster,
+        and what waits for it, after their place. Read once the build is complete."""
+        return self._re_askable(item_id, masks=True)
+
+    def _re_askable(self, item_id: str, *, masks: bool = False) -> bool:
         """Whether the walk may skip ``item_id`` at its place and ask it later
         (#2260): it is gated, and its gate reads a variable or an answer a
         codeBlock may write after its place (``_late_written``), or the answer
         of an item the walk asks after its place (#2835). Computed for every
         item at once, as a fixed point: a re-askable item's codeBlock and
-        answer come after the place of every item before it too."""
-        if self._re_askable_items is None:
+        answer come after the place of every item before it too. With
+        ``masks`` a Roster member's gate holds its ``iterateOver`` as well."""
+        if masks not in self._re_askable_items:
             position = self._navigation_index()
             gates = {}
             for item in self.item_order:
                 tree_reads: set[str] = set()
                 answer_reads: set[str] = set()
-                for predicate in self._gate_predicates(item):
+                mask = (self.state.get_item(item) or {}).get("_roster_iterate_over") if masks else None
+                for predicate in (*self._gate_predicates(item), *([str(mask)] if mask else [])):
                     tree = self._parsed(predicate, "eval")
                     if tree is not None:
                         tree_reads |= name_reads(tree)
@@ -8549,8 +8646,8 @@ class StaticBuilder:
                     ):
                         re_askable.add(item)
                         changed = True
-            self._re_askable_items = frozenset(re_askable)
-        return item_id in self._re_askable_items
+            self._re_askable_items[masks] = frozenset(re_askable)
+        return item_id in self._re_askable_items[masks]
 
     def _climbing_counters(self) -> frozenset[str]:
         """Accumulators whose writers the walk always asks at their place, in
@@ -8789,26 +8886,37 @@ class StaticBuilder:
         self._blank_acceptances[item_id] = accept
         return accept
 
-    def blank_answer(self, item_id: str, *, block_only: bool = False) -> tuple[BoolRef, BoolRef] | None:
+    def blank_answer(
+        self, item_id: str, *, block_only: bool = False, removed: frozenset[int] = frozenset()
+    ) -> tuple[BoolRef, BoolRef] | None:
         """``(where refused, where accepted)``: what ``item_id``'s own
         postconditions make of a blank (#3195), a gated Roster item's included,
         whose ``_blank_acceptance`` is unbounded for a reason that is not its
         check. None when one of them did not lower on a blank: it may refuse
         one, so neither can be proven. ``block_only`` asks it of the conditions
-        its block puts on it alone. Read once the build is complete."""
-        world, lowered, whole = self._own_check_on_a_blank(item_id, block_only=block_only)
+        its block puts on it alone, ``removed`` of the conditions at those
+        indices where every other one accepts the blank: what taking them away
+        would change. Read once the build is complete."""
+        world, lowered, whole = self._own_check_on_a_blank(item_id, block_only=block_only, only=removed or None)
         if not whole:
             return None
+        if removed:
+            others = frozenset(range(len(self.item_details[item_id]["postconditions"]))) - removed
+            _, kept, whole = self._own_check_on_a_blank(item_id, only=others)
+            if not whole:
+                return None
+            world += kept
         accepted = self._conjoin(lowered)
         return self._conjoin([*world, Not(accepted)]), self._conjoin([*world, accepted])
 
     def _own_check_on_a_blank(
-        self, item_id: str, *, block_only: bool = False
+        self, item_id: str, *, block_only: bool = False, only: frozenset[int] | None = None
     ) -> tuple[list[BoolRef], list[BoolRef], bool]:
         """``(what holds of the versions read, each postcondition's acceptance,
         whether every postcondition is among them)`` for ``item_id`` submitted
         blank (``_blank_acceptance``): the first is no part of the check, so a
-        refusal must not negate it."""
+        refusal must not negate it. ``only``: of the postconditions at these
+        indices."""
         world: list[BoolRef] = []
         parts: list[BoolRef] = []
         predicates = [
@@ -8816,6 +8924,7 @@ class StaticBuilder:
             for idx, condition in enumerate(self.item_details[item_id]["postconditions"])
             if (predicate := condition.get("predicate", ""))
             and not (block_only and self.condition_owner(item_id, "postcondition", idx)[1] != "block")
+            and (only is None or idx in only)
         ]
         if (
             item_id in self.item_vars
@@ -9820,7 +9929,7 @@ class StaticBuilder:
         )[0]
 
     def compile_conditions_exactly(
-        self, item_id: str, conditions: list[dict[str, Any]], *, kind: ConditionKind
+        self, item_id: str, conditions: list[dict[str, Any]], *, kind: ConditionKind, record_gaps: bool = True
     ) -> tuple[BoolRef, bool]:
         """``(conjunction of the conditions that lowered, whether every one did)``.
 
@@ -9841,9 +9950,11 @@ class StaticBuilder:
         proves, stand. Every condition left out is recorded as a coverage gap
         here, so the withheld verdict is never silent (#1815). Where an inexact
         P is an ASSUMPTION rather than the thing classified, see
-        :meth:`item_implication`.
+        :meth:`item_implication`. A caller whose ``conditions`` are not the
+        item's whole list passes ``record_gaps=False``: a gap is recorded by
+        its place in that list.
         """
-        return self._compile_conditions(item_id, conditions, kind, record_gaps=True)
+        return self._compile_conditions(item_id, conditions, kind, record_gaps=record_gaps)
 
     def compile_postcondition_truth(self, item_id: str, conditions: list[dict[str, Any]]) -> BoolRef:
         """The postconditions all evaluate True (not merely accepted).
@@ -10023,6 +10134,13 @@ class StaticBuilder:
         later = And(candidates, later) if kind == "postcondition" else Implies(candidates, later)
         # A verdict the later state withholds is reported too (#1815).
         return If(here, formula, later), exact and later_exact, _merge_gaps(gaps, later_gaps)
+
+    def late_state(self, item_id: str) -> BoolRef:
+        """What holds of the state ``item_id``'s conditions read when the walk
+        asks it later (``_late_versions``). A compile of some of its preconditions
+        only implies them there (``_lower_conditions``), so a reader that asks where
+        they held assumes this beside it. Read after such a compile."""
+        return self._late_candidates.get(item_id, BoolVal(True, self.ctx))
 
     def _place_gate(
         self, item_id: str

@@ -16,11 +16,23 @@ import logging
 import operator
 import re
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from typing import Any, Literal, NamedTuple
 
 from babel import Locale, UnknownLocaleError
-from z3 import And, Bool, BoolRef, CheckSatResult, Implies, Not, Solver, sat, unsat
+from z3 import (
+    And,
+    Bool,
+    BoolRef,
+    BoolVal,
+    CheckSatResult,
+    Implies,
+    Not,
+    Solver,
+    sat,
+    unknown,
+    unsat,
+)
 
 from askalot_qml.core import display_text
 from askalot_qml.core.asking_order import (
@@ -754,6 +766,42 @@ _REQUIRED_ONLY = "answer checks that only make a question required"
 type BlankRefusal = Literal["never", "sometimes", "always"]
 
 
+#: What is known of a variable read with no value certain: a walk leaves it
+#: unset, or whether one does was not checked.
+type _Unset = Literal["unset", "unchecked"]
+
+
+class _ReadSite(NamedTuple):
+    """Where a variable is read: ``kind`` (precondition, postcondition,
+    codeBlock or iterateOver) of the ``scope`` (item, block or Roster) ``owner``,
+    the conditions that held ``before`` the read, the item's postconditions
+    ``checked`` before it, and the reading condition."""
+
+    kind: str
+    owner: str
+    scope: str
+    before: list[dict[str, Any]]
+    checked: list[dict[str, Any]]
+    condition: dict[str, Any] | None
+
+
+#: What the runtime does with the NameError of an unset variable, by where it is
+#: read (FlowProcessor._UNEVALUATABLE_CONDITION_POLICY, _execute_code_block and
+#: _enter_roster_pass).
+_UNSET_CONSEQUENCE = {
+    "precondition": "the precondition raises NameError and the item is skipped (recorded degraded)",
+    "postcondition": "the postcondition raises NameError and the answer is accepted "
+    "unchecked (recorded critical, which excludes the survey from datasets)",
+    "codeBlock": "the codeBlock stops at the read and leaves what follows it "
+    "unassigned (recorded critical, which excludes the survey from datasets)",
+    "iterateOver": "the iterateOver raises NameError and the Roster asks nobody (recorded informational)",
+}
+
+
+#: What a check that only warns asks about, as ``_unreached_issues`` counts it.
+type _Unreached = Literal["read", "reference", "blank"]
+
+
 class _Lint(NamedTuple):
     """One lint of ``to_issues``: a method that appends its findings to the
     list it is given, so what it proved before a failure is kept."""
@@ -817,7 +865,11 @@ class ValidationProcessor:
         self._uninitialized_code_reads: set[tuple[str, str]] = set()
         #: What ``_refuses_a_blank`` answered, per question asked: a block's
         #: postcondition asks it of the same item for each of its neighbours.
-        self._blank_refusals: dict[tuple[str, bool], BlankRefusal | None] = {}
+        self._blank_refusals: dict[tuple[str, bool, frozenset[int]], BlankRefusal | None] = {}
+
+        #: What the checks that only warn did not get to before their
+        #: allowance ended (``SolverBudget.warnings_ended``), by what was left out.
+        self._unreached: dict[_Unreached, set[Any]] = {}
 
         # The guard tree (#1970), built at most once per build and only when
         # asked (``get_guard_tree``): its Z3 checks are bounded per check and per
@@ -913,6 +965,37 @@ class ValidationProcessor:
                 }
             )
         return issues
+
+    def _unreached_issues(self) -> list[dict[str, Any]]:
+        """One ``check_not_run`` WARNING with how much the checks that only warn
+        did not get to. It never blocks: no error can be missing."""
+        words: dict[_Unreached, tuple[str, str]] = {
+            "read": ("read of a variable", "reads of a variable"),
+            "reference": ("read of another item's answer", "reads of another item's answer"),
+            "blank": ("test of a blank answer", "tests of a blank answer"),
+        }
+        left = [
+            f"{len(self._unreached[what])} {one if len(self._unreached[what]) == 1 else many}"
+            for what, (one, many) in words.items()
+            if self._unreached.get(what)
+        ]
+        if not left:
+            return []
+        return [
+            {
+                "item_id": None,
+                "severity": "warning",
+                "type": "check_not_run",
+                "message": (
+                    f"The checks that only warn reached their limit before they got to {_ordinals(left)}, so a "
+                    f"warning about those may be missing here. Every check that can block publication was made."
+                ),
+                "suggestion": (
+                    "This does not block publication. A variable with a start value in codeInit needs no such "
+                    "check, so adding start values leaves more of the limit for the rest."
+                ),
+            }
+        ]
 
     def get_guard_tree(self) -> dict[str, Any]:
         """The questionnaire's guard tree, for the diagram's Tree view (``POST /guard-tree``).
@@ -1080,12 +1163,20 @@ class ValidationProcessor:
         # What an earlier call left: a check that failed then is made again here.
         self._failed_checks.clear()
         self._blank_refusals.clear()
+        self._unreached.clear()
+        # The solver checks that can block come first, on the whole budget: the
+        # item verdicts, which the lints read, and the levels above them. What
+        # only warns follows on an allowance of its own (``_run_lint``).
+        self.get_item_classifications()
+        levels: list[dict[str, Any]] = []
+        self._hierarchy_issues(levels, deep=deep)
         for lint in self._LINTS:
             self._run_lint(lint, issues)
-        self._hierarchy_issues(issues, deep=deep)
+        issues.extend(levels)
         # After every solver check, which has then run under the budget.
         self._run_lint(self._UNDECIDED_LINT, issues)
         issues.extend(self._failed_check_issues())
+        issues.extend(self._unreached_issues())
         return issues
 
     #: The lints, in the order they run. A lint added here is guarded, and the
@@ -1112,7 +1203,9 @@ class ValidationProcessor:
     _UNDECIDED_LINT = _Lint("_undecided_check_issues", "conditions it could not decide", blocking=True)
 
     def _run_lint(self, lint: _Lint, issues: list[dict[str, Any]]) -> None:
-        with self._guarded(lint.looks_for, blocking=lint.blocking):
+        builder = self.engine.static_builder
+        allowance = nullcontext() if lint.blocking else builder.solver_budget.for_warnings(builder.ctx)
+        with self._guarded(lint.looks_for, blocking=lint.blocking), allowance:
             getattr(self, lint.method)(issues)
 
     def _classification_issues(self, issues: list[dict[str, Any]]) -> None:
@@ -1613,9 +1706,12 @@ class ValidationProcessor:
             if other["id"] in read - {item_id} and self._refuses_a_blank(other["id"], block_only=True) != "never"
         ]
 
-    def _refuses_a_blank(self, item_id: str, *, block_only: bool = False) -> BlankRefusal | None:
+    def _refuses_a_blank(
+        self, item_id: str, *, block_only: bool = False, removed: frozenset[int] = frozenset()
+    ) -> BlankRefusal | None:
         """Whether ``item_id``'s own postconditions (``block_only``: those its
-        block puts on it) refuse a blank on the walks that ask it (#3195):
+        block puts on it; ``removed``: those at these indices, where the others
+        accept a blank) refuse a blank on the walks that ask it (#3195):
         ``always`` makes the question required, ``sometimes`` only where other
         answers have it so. None when the solver left it open or the check
         failed: nothing is claimed then.
@@ -1626,17 +1722,20 @@ class ValidationProcessor:
         every blank passes answers ``never``: an undecided or failed check must not lead
         to the advice to remove it.
         """
-        key = (item_id, block_only)
+        key = (item_id, block_only, removed)
         if key not in self._blank_refusals:
-            self._blank_refusals[key] = self._ask_blank_refusal(item_id, block_only=block_only)
+            self._blank_refusals[key] = self._ask_blank_refusal(item_id, block_only=block_only, removed=removed)
         return self._blank_refusals[key]
 
-    def _ask_blank_refusal(self, item_id: str, *, block_only: bool) -> BlankRefusal | None:
+    def _ask_blank_refusal(
+        self, item_id: str, *, block_only: bool, removed: frozenset[int]
+    ) -> BlankRefusal | None:
         """The solver's answer to ``_refuses_a_blank``."""
         answer: BlankRefusal | None = None
-        with self._guarded(_REQUIRED_ONLY, blocking=False):
-            builder = self.engine.static_builder
-            blank = builder.blank_answer(item_id, block_only=block_only)
+        builder = self.engine.static_builder
+        budget = builder.solver_budget
+        with self._guarded(_REQUIRED_ONLY, blocking=False), budget.for_warnings(builder.ctx):
+            blank = builder.blank_answer(item_id, block_only=block_only, removed=removed)
             if blank is None:
                 return None
             solver = Solver(ctx=builder.ctx)
@@ -1650,7 +1749,7 @@ class ValidationProcessor:
             def possible(outcome: BoolRef) -> CheckSatResult:
                 with pushed(solver):
                     solver.add(outcome)
-                    return builder.solver_budget.check(solver, item_id=item_id, what="blank_answer")
+                    return budget.check(solver, item_id=item_id, what="blank_answer")
 
             refused, accepted = blank
             found = possible(refused)
@@ -1661,6 +1760,8 @@ class ValidationProcessor:
                 answer = "sometimes"
                 if possible(accepted) == unsat:
                     answer = "always"
+            if budget.warnings_ended and answer in (None, "sometimes"):
+                self._unreached.setdefault("blank", set()).add((item_id, block_only, removed))
         return answer
 
     def _duplicate_id_issues(self, issues: list[dict[str, Any]]) -> None:
@@ -2180,6 +2281,7 @@ class ValidationProcessor:
         # one block, each keyed to an item that declares nothing. Report a
         # block-sourced condition once, against the block.
         reported: set[tuple[str, str, str]] = set()
+        left: set[tuple[str, str, str]] = set()
 
         for owner_id, details in builder.item_details.items():
             for kind in ("preconditions", "postconditions"):
@@ -2197,7 +2299,9 @@ class ValidationProcessor:
                         if (declared_by, predicate, referenced) in reported:
                             continue
                         before = _gate(owner_id)[:idx] if kind == "preconditions" else _gate(owner_id)
-                        if is_guaranteed(owner_id, referenced, before):
+                        if builder.solver_budget.warnings_ended or is_guaranteed(owner_id, referenced, before):
+                            if builder.solver_budget.warnings_ended:
+                                left.add((declared_by, predicate, referenced))
                             continue
                         reported.add((declared_by, predicate, referenced))
                         condition_kind = kind[:-1]  # 'preconditions' -> 'precondition'
@@ -2237,6 +2341,8 @@ class ValidationProcessor:
                                 ),
                             }
                         )
+        if left:
+            self._unreached["reference"] = left
 
     def _uninitialized_read_issues(self, issues: list[dict[str, Any]]) -> None:
         """Report a codeBlock variable read where it may not hold a value (#1024).
@@ -2247,8 +2353,9 @@ class ValidationProcessor:
         passes it. At runtime such a read raises ``NameError`` — since #1021
         the state chain makes that the honest outcome instead of a stale value —
         and what follows depends on the site: a precondition skips its item
-        (``degraded``), a postcondition accepts the answer unchecked and a
-        codeBlock stops part-way (both ``critical``). This lint moves the
+        (``degraded``), a postcondition accepts the answer unchecked, a
+        codeBlock stops part-way (both ``critical``) and a Roster's iterateOver
+        asks nobody (``informational``). This lint moves the
         finding to publish time, and a block-level condition is reported once,
         against the block.
 
@@ -2258,7 +2365,10 @@ class ValidationProcessor:
         respondent can reach the read with no assignment having run. Path-
         sensitive on purpose — a read gated on the same condition as the
         assignment (``q_b.outcome > 5 and risk == 1``) is safe and is not
-        flagged. Exempt: names codeInit binds (always defined), names the
+        flagged. What that leaves silent is judged by the builder's lowering of
+        each codeBlock (``judged``): its nested branches and the missing answers
+        it stops at; where the model does not hold what decides it, the finding
+        says that it was not checked. Exempt: names codeInit binds (always defined), names the
         reader's own codeBlock binds (a self-accumulator or a read after its
         own assignment), and names no codeBlock binds (``undefined_name``'s).
 
@@ -2343,7 +2453,8 @@ class ValidationProcessor:
             return Bool(f"drawn@{item_id}", builder.ctx)
 
         def asked(item_id: str) -> Any:
-            """Where the walk asked ``item_id``, so where its codeBlock ran."""
+            """Where the walk asked ``item_id``, so where its codeBlock ran (its
+            gate does not hold where code answered it first)."""
             return gate(item_id) if builder._plain_writer(item_id) else And(gate(item_id), drawn(item_id))
 
         # The Z3 lowering drops a predicate it cannot express whole (#1164: one
@@ -2377,9 +2488,8 @@ class ValidationProcessor:
                 exact_gates[item_id] = exact
             return exact_gates[item_id]
 
-        def readable_unassigned(reader: str, name: str, before: list[dict[str, Any]]) -> bool:
-            """Can a respondent reach *reader* with no earlier assigner of *name* run?
-            ``before``: the conditions that held before the read.
+        def readable_unassigned(reader: str, name: str, site: _ReadSite) -> bool:
+            """Can a respondent reach *site* with no earlier assigner of *name* run?
             A solver failure (reported, ``_guarded``), or a reader gate Z3 cannot
             fully express, answers False — no finding on evidence the solver
             never produced."""
@@ -2388,7 +2498,11 @@ class ValidationProcessor:
             with self._guarded(_UNSET_READS, blocking=False):
                 with pushed(solver):
                     solver.add(gate(reader))
-                    held = builder.compile_conditions(reader, before, kind="precondition")
+                    held = builder.compile_conditions(reader, site.before, kind="precondition")
+                    if site.kind == "codeBlock":
+                        sure, every = builder.reads_when(reader, name)
+                        if every:
+                            solver.add(sure)
                     earlier = [assigner for assigner in assigners[name] if order[assigner] < order[reader]]
                     solver.add(held)
                     solver.add([Not(ran(assigner, name)) for assigner in earlier])
@@ -2411,150 +2525,264 @@ class ValidationProcessor:
                     return builder.solver_budget.check(solver, item_id=reader, what="uninitialized_read") == sat
             return False
 
-        # CodeBlocks and conditions whose reads the builder's lowering has to
-        # settle: they test an answer against ``None`` or count with a power, or
-        # read a variable such a block sets. They are verified, so no
-        # ``inexact_condition`` stands on a condition that reads an unset variable.
-        followed: set[str] = set()
-        followed_names: set[str] = set()
+        def exact(item_id: str) -> bool:
+            """Whether the model holds the item's gate whole."""
+            if item_id not in whole_gates:
+                preconditions = builder.item_details[item_id].get("preconditions") or []
+                whole_gates[item_id] = builder.compile_conditions_exactly(item_id, preconditions, kind="precondition")[1]
+            return whole_gates[item_id]
 
-        def follows(tree: ast.AST) -> bool:
-            return (
-                bool(none_test_operands(tree) or name_reads(tree) & followed_names)
-                or any(isinstance(node, ast.Pow) for node in ast.walk(tree))
-            )
+        def refusal_unknown(item_id: str) -> bool:
+            """Whether a check of the item may refuse a blank where the model cannot tell."""
+            if item_id not in unknown_refusals:
+                unknown_refusals[item_id] = (
+                    bool(builder.item_details[item_id]["postconditions"]) and builder.blank_answer(item_id) is None
+                )
+            return unknown_refusals[item_id]
 
-        for item_id in sorted(code_trees, key=order.__getitem__):
-            tree = code_trees[item_id]
-            if follows(tree):
-                followed.add(item_id)
-                followed_names |= own_bound[item_id]
+        budget = builder.solver_budget
+        whole_gates: dict[str, bool] = {}
+        unknown_refusals: dict[str, bool] = {}
+        # The walk up to the reader. An item asked before it was skipped where its
+        # gate did not hold; readers are judged in the walk's order, so the ties
+        # only grow.
+        world = Solver(ctx=builder.ctx)
+        world.add(builder.get_full_base())
+        walked = [
+            item_id for item_id in sorted(builder.item_details, key=lambda i: order.get(i, len(order)))
+            if item_id in order and builder._plain_writer(item_id)
+        ]
+        tied = 0
+        walked_raises: list[BoolRef] = []
 
-        def left_unset(reader: str, name: str, before: list[dict[str, Any]], condition: tuple[str, dict] | None) -> bool:
-            """Can the read of *name* follow codeBlocks that all left it unset?
-            ``_assignment_guard`` counts a None-tested branch, and a block that may
-            stop part-way, as assigning; where a form ``follows`` names is
-            involved each earlier block is judged by the builder's own lowering
-            (``binds_when``).
-            Where that cannot tell, a ``condition`` (its kind and itself) is
-            reported unless it is already left out as unverified; a codeBlock's
-            read (``None``) is not."""
-            earlier = [a for a in assigners[name] if order[a] < order[reader]]
-            own = [*builder.item_details[reader]["preconditions"], *builder.item_details[reader]["postconditions"]]
-            if followed.isdisjoint(earlier) and not (
-                condition is not None and any(follows(tree) for c in own if (tree := _parsed_condition(c)) is not None)
-            ):
-                return False
-            held, exact = builder.compile_conditions_exactly(reader, before, kind="precondition")
-            if not exact or (
-                condition is not None
-                and not builder.compile_conditions_exactly(reader, [condition[1]], kind=condition[0])[1]
-            ):
-                return False
-            bound = {a: builder.binds_when(a, name) for a in earlier}
-            if condition is None and None in bound.values():
-                return False
-            ran_and_bound = [And(asked(a), when) for a, when in bound.items() if when is not None]
-            world = Solver(ctx=builder.ctx)
-            world.add(builder.get_full_base(), held, *(Not(formula) for formula in ran_and_bound))
-            for formula in (held, *ran_and_bound):
-                for answered, read in builder.answered_reads(formula):
-                    if (known := builder.answered_by_world(read, skippable=True)) is not None:
+        def tie_none_tests(*formulas: BoolRef) -> None:
+            """Tie each None test in *formulas* to whether the walk left the
+            item it tests unanswered: it is a free choice of its own otherwise."""
+            for formula in formulas:
+                for answered, item_id in builder.answered_reads(formula):
+                    if (known := builder.answered_by_world(item_id, skippable=True)) is not None:
                         world.add(answered == known)
-            for item_id in builder.item_details:
-                if builder._plain_writer(item_id) and order.get(item_id, len(order)) < order[reader]:
-                    world.add(Bool(f"skipped@{item_id}", builder.ctx) == Not(gate(item_id)))
-            return builder.solver_budget.check(world, item_id=reader, what="uninitialized_read") == sat
+                    else:
+                        world.add(Implies(answered, asked(item_id)))
 
-        # What the runtime does with the NameError depends on where the read is
-        # (FlowProcessor._UNEVALUATABLE_CONDITION_POLICY and _execute_code_block).
-        consequence = {
-            "precondition": "the precondition raises NameError and the item is skipped "
-            "(recorded degraded)",
-            "postcondition": "the postcondition raises NameError and the answer is accepted "
-            "unchecked (recorded critical, which excludes the survey from datasets)",
-            "codeBlock": "the codeBlock stops at the read and leaves what follows it "
-            "unassigned (recorded critical, which excludes the survey from datasets)",
-        }
+        def walk_to(reader: str) -> None:
+            nonlocal tied
+            while tied < len(walked) and order[walked[tied]] < order[reader]:
+                item_id = walked[tied]
+                if exact(item_id):
+                    world.add(Bool(f"skipped@{item_id}", builder.ctx) == Not(gate(item_id)))
+                    tie_none_tests(gate(item_id))
+                    walked_raises.extend(builder.raise_choices(gate(item_id)))
+                tied += 1
+
+        def judged(reader: str, name: str, site: _ReadSite) -> _Unset | Literal["unreached"] | None:
+            """Whether every earlier codeBlock that sets *name* can have left it
+            unset where *site* reads it, by the builder's own lowering of the
+            branches it takes and of the answers it stops at: ``unset`` when a
+            walk does, ``unchecked`` when that rests on something the model does
+            not hold. None when it is set on every walk, or left undecided
+            (``undecided_check`` reports it); ``unreached`` when the checks that
+            only warn have no allowance left to tell."""
+            earlier = [a for a in assigners[name] if order[a] < order[reader]]
+            if not earlier and site.kind == "codeBlock":
+                return None  # ``code_reads_later`` names what sets it.
+            if any(
+                not builder.item_details[a]["preconditions"] and builder._plain_writer(a) and builder._code_answered(a) is None
+                and certainly_binds(code_trees[a], name, None, builder.item_vars)
+                for a in earlier
+            ):
+                return None
+            if budget.warnings_ended:
+                return "unreached"
+            # Neither list is the reader's own, so neither records a gap: the
+            # classifier has recorded those of its conditions.
+            held, whole = builder.compile_conditions_exactly(reader, site.before, kind="precondition", record_gaps=False)
+            if site.checked:
+                # The runtime reads on only past a check that did not refuse.
+                passed, sure = builder.compile_conditions_exactly(reader, site.checked, kind="postcondition", record_gaps=False)
+                held, whole = And(held, passed), whole and sure
+            read: BoolRef = BoolVal(True, builder.ctx)
+            if site.kind == "codeBlock":
+                sure, every = builder.reads_when(reader, name)
+                whole = whole and every
+                read = sure if every else read
+            elif site.kind == "iterateOver":
+                whole = whole and site.owner not in builder.unmodelled_masks
+            elif site.condition is not None:
+                whole = whole and builder.compile_conditions_exactly(
+                    reader, [site.condition], kind=site.kind, record_gaps=False
+                )[1]
+            set_there = []
+            for assigner in earlier:
+                # A block that stops at a missing answer is the codeBlock's own
+                # failure, recorded where it happens, and the Roster asks nobody
+                # after it: the way the guide's ``2 ** n - 1`` treats no count.
+                when, every = builder.binds_when(assigner, name, stops=site.kind != "iterateOver")
+                whole = whole and every and exact(assigner)
+                if exact(assigner):
+                    set_there.append(And(asked(assigner), when))
+            walk_to(reader)
+            with pushed(world):
+                world.add(held, read, builder.late_state(reader), *(Not(formula) for formula in set_there))
+                tie_none_tests(held, read, *set_there)
+                found = budget.check(world, item_id=reader, what="uninitialized_read")
+                if found != sat:
+                    return "unreached" if found == unknown and budget.warnings_ended else None
+                if not whole:
+                    return "unchecked"
+                # A walk that rests on a blank, a skip or a raise the model could
+                # not judge need not exist.
+                doubtful = [
+                    Not(Bool(f"{choice}@{item_id}", builder.ctx))
+                    for item_id in walked[:tied]
+                    for choice, unsure in (("blank", refusal_unknown(item_id)), ("skipped", not exact(item_id)))
+                    if unsure
+                ]
+                raises = [choice for formula in (held, read, *set_there) for choice in builder.raise_choices(formula)]
+                doubtful += [Not(choice) for choice in (*walked_raises, *raises)]
+                if not doubtful:
+                    return "unset"
+                world.add(doubtful)
+                certain = budget.check(world, item_id=reader, what="uninitialized_read")
+                if certain == unknown:
+                    return "unreached" if budget.warnings_ended else None
+                return "unset" if certain == sat else "unchecked"
 
         # A block-level condition sits in the composed list of every member, so
-        # it is reported once, against the block, as _condition_reference_issues does.
-        reported: set[tuple[str, str, str]] = set()
-
-        for reader in sorted(builder.item_details, key=lambda i: order.get(i, len(order))):
-            if reader not in order:
+        # it is reported once, against the block, as _condition_reference_issues
+        # does; one member's proof that the read can fail wins over another's doubt.
+        reads = [
+            (reader, name, site)
+            for reader in sorted(builder.item_details, key=lambda i: order.get(i, len(order)))
+            if reader in order
+            for name, site in self._variable_reads(reader, candidates, code_trees.get(reader), own_bound.get(reader))
+        ]
+        found: dict[tuple[str, str, str], tuple[_Unset, str, _ReadSite]] = {}
+        # Every read first gets the question that costs least: a warning it
+        # gives must not depend on what the costlier one leaves of the allowance.
+        for reader, name, site in reads:
+            if budget.warnings_ended:
+                break
+            key = (site.owner, site.kind, name)
+            if key not in found and site.kind != "iterateOver" and readable_unassigned(reader, name, site):
+                found[key] = ("unset", reader, site)
+        unreached: set[tuple[str, str, str]] = set()
+        for reader, name, site in reads:
+            key = (site.owner, site.kind, name)
+            if key in found and found[key][0] == "unset":
                 continue
-            details = builder.item_details[reader]
-            # variable -> {(site kind, declaring item or block, scope word):
-            # per condition reading it there, what held before that read, and the
-            # condition with its kind (None for a codeBlock)}
-            sites: dict[str, dict[tuple[str, str, str], list[tuple[list[dict[str, Any]], tuple[str, dict] | None]]]] = {}
-            gate_conditions = details.get("preconditions") or []
-            for kind in ("precondition", "postcondition"):
-                for idx, condition in enumerate(details.get(f"{kind}s") or []):
-                    predicate = condition.get("predicate", "")
-                    if not predicate:
-                        continue
-                    try:
-                        tree = ast.parse(predicate, mode="eval")
-                    except SyntaxError:
-                        continue
-                    site = (kind, *builder.condition_owner(reader, kind, idx))
-                    for name in _free_reads(tree) & candidates:
-                        gated = kind == "precondition"
-                        before = [
-                            *(gate_conditions[:idx] if gated else gate_conditions),
-                            *_operands_before(tree.body, name, gate=gated),
-                        ]
-                        sites.setdefault(name, {}).setdefault(site, []).append((before, (kind, condition)))
-            if reader in code_trees:
-                for name in (_free_reads(code_trees[reader]) - own_bound[reader]) & candidates:
-                    sites.setdefault(name, {}).setdefault(("codeBlock", reader, "item"), [(gate_conditions, None)])
+            verdict = None
+            with self._guarded(_UNSET_READS, blocking=False):
+                verdict = judged(reader, name, site)
+            if verdict == "unreached":
+                unreached.add(key)
+            elif verdict is not None and (key not in found or verdict == "unset"):
+                found[key] = (verdict, reader, site)
+        if left := unreached - found.keys():
+            self._unreached["read"] = left
+        place = {(site.owner, site.kind, name): i for i, (_, name, site) in reversed(list(enumerate(reads)))}
+        found = dict(sorted(found.items(), key=lambda entry: place[entry[0]]))
 
-            for name in sorted(sites):
-                pending = [
-                    site
-                    for site, reads in sites[name].items()
-                    if (site[1], site[0], name) not in reported
-                    and any(
-                        readable_unassigned(reader, name, before) or left_unset(reader, name, before, condition)
-                        for before, condition in reads
-                    )
-                ]
-                if not pending:
+        for (owner, kind, name), (verdict, reader, site) in found.items():
+            if verdict == "unchecked":
+                self._say_unchecked(issues, site, name)
+                continue
+            later = sorted(a for a in assigners[name] if order[a] >= order[reader])
+            earlier = sorted(a for a in assigners[name] if order[a] < order[reader])
+            causes = "skipped by its precondition, assigned on one branch only, or its codeBlock stopped at a missing answer"
+            where = (
+                "it is assigned only by "
+                + ", ".join("its own codeBlock" if a == reader else repr(a) for a in later)
+                + ", which runs after the read"
+                if not earlier
+                else f"a respondent can reach it without {', '.join(repr(a) for a in earlier)} "
+                f"having assigned it ({causes})"
+            )
+            if kind == "codeBlock":
+                self._uninitialized_code_reads.add((owner, name))
+            issues.append(
+                {
+                    "item_id": owner,
+                    "severity": "warning",
+                    "type": "uninitialized_read",
+                    "message": (
+                        f"The {kind} of {site.scope} '{owner}' reads variable "
+                        f"'{name}', but {where}. At runtime {_UNSET_CONSEQUENCE[kind]}."
+                    ),
+                    "suggestion": (
+                        f"Give '{name}' a value on every path before '{owner}' — "
+                        f"assign a default in codeInit (e.g. '{name} = 0') or on both "
+                        f"branches — or gate '{owner}' on the same condition as "
+                        f"the assignment. Where only a missing answer leaves it unset, "
+                        f"a postcondition that refuses a blank there is enough."
+                    ),
+                }
+            )
+
+    def _variable_reads(
+        self, reader: str, candidates: set[str], code: ast.Module | None, own_bound: set[str] | None
+    ) -> Iterator[tuple[str, _ReadSite]]:
+        """Each read *reader* makes of a variable in *candidates*, by name: in
+        its conditions, in its codeBlock (*code*, less the names *own_bound* it
+        binds itself) and, for the first item of a Roster, in the iterateOver."""
+        builder = self.engine.static_builder
+        reads: list[tuple[str, _ReadSite]] = []
+        details = builder.item_details[reader]
+        gates = details.get("preconditions") or []
+        for kind in ("precondition", "postcondition"):
+            for idx, condition in enumerate(details.get(f"{kind}s") or []):
+                if (tree := _parsed_condition(condition)) is None:
                     continue
-                later = sorted(a for a in assigners[name] if order[a] >= order[reader])
-                earlier = sorted(a for a in assigners[name] if order[a] < order[reader])
-                where = (
-                    "it is assigned only by "
-                    + ", ".join("its own codeBlock" if a == reader else repr(a) for a in later)
-                    + ", which runs after the read"
-                    if not earlier
-                    else f"a respondent can reach it without {', '.join(repr(a) for a in earlier)} "
-                    f"having assigned it (skipped by its precondition, or assigned on one "
-                    f"branch only)"
-                )
-                for kind, declared_by, scope in pending:
-                    reported.add((declared_by, kind, name))
-                    if kind == "codeBlock":
-                        self._uninitialized_code_reads.add((declared_by, name))
-                    issues.append(
-                        {
-                            "item_id": declared_by,
-                            "severity": "warning",
-                            "type": "uninitialized_read",
-                            "message": (
-                                f"The {kind} of {scope} '{declared_by}' reads variable "
-                                f"'{name}', but {where}. At runtime {consequence[kind]}."
-                            ),
-                            "suggestion": (
-                                f"Give '{name}' a value on every path before '{declared_by}' — "
-                                f"assign a default in codeInit (e.g. '{name} = 0') or on both "
-                                f"branches — or gate '{declared_by}' on the same condition as "
-                                f"the assignment."
-                            ),
-                        }
-                    )
+                gated = kind == "precondition"
+                owner, scope = builder.condition_owner(reader, kind, idx)
+                for name in _free_reads(tree) & candidates:
+                    before = [*(gates[:idx] if gated else gates), *_operands_before(tree, name, gate=gated)]
+                    checked = [] if gated else details["postconditions"][:idx]
+                    reads.append((name, _ReadSite(kind, owner, scope, before, checked, condition)))
+        if code is not None:
+            for name in (_free_reads(code) - (own_bound or set())) & candidates:
+                reads.append((name, _ReadSite("codeBlock", reader, "item", gates, [], None)))
+        item = self.state.get_item(reader) or {}
+        block_id = item.get("_roster_block_id")
+        if block_id and self.state.get_items_by_block(block_id)[0]["id"] == reader:
+            mask = _parsed_condition({"predicate": str(item.get("_roster_iterate_over"))})
+            # Where the block's own gate fails nobody is asked, so an unset mask
+            # changes nothing there.
+            before = [c for idx, c in enumerate(gates) if builder.condition_owner(reader, "precondition", idx)[1] == "block"]
+            for name in _free_reads(mask) & candidates if mask is not None else ():
+                reads.append((name, _ReadSite("iterateOver", block_id, "Roster", before, [], None)))
+        yield from sorted(reads, key=lambda read: read[0])
+
+    @staticmethod
+    def _say_unchecked(issues: list[dict[str, Any]], site: _ReadSite, name: str) -> None:
+        """Say that whether *name* is set where *site* reads it was not checked:
+        in the finding that already names what was left out there (``skipped_condition``,
+        ``inexact_condition``), else in one of its own."""
+        beside = [
+            issue
+            for issue in issues
+            if issue["item_id"] == site.owner and issue["type"] in ("skipped_condition", "inexact_condition")
+        ]
+        if beside:
+            finding = next((issue for issue in beside if f"has a {site.kind} " in issue["message"]), beside[0])
+            finding["message"] += (
+                f" Whether variable '{name}' is set when the {site.kind} reads it was not checked either: "
+                f"if it is not, {_UNSET_CONSEQUENCE[site.kind]}."
+            )
+            return
+        issues.append(
+            {
+                "item_id": site.owner,
+                "severity": "warning",
+                "type": "uninitialized_read",
+                "message": (
+                    f"The {site.kind} of {site.scope} '{site.owner}' reads variable '{name}', and whether it is set "
+                    f"by then was not checked: a condition or a codeBlock that decides it is in a form the static "
+                    f"validator does not verify. If it is not set, {_UNSET_CONSEQUENCE[site.kind]}."
+                ),
+                "suggestion": f"Give '{name}' a value in codeInit (e.g. '{name} = 0'), so it is set on every path.",
+            }
+        )
 
     def _hierarchy_issues(self, issues: list[dict[str, Any]], *, deep: bool) -> None:
         """Surface validation-hierarchy Levels 2–4 as graded issues.
@@ -2862,29 +3090,53 @@ class ValidationProcessor:
         # the same bound in two conditions) is a single authoring defect, but
         # analyze_postconditions yields one record per predicate — dedup here so
         # the item is flagged once.
-        seen_duplicate_bound: set[str] = set()
+        duplicated: dict[str, set[int]] = {}
         for record in self._get_postcondition_records():
-            if not record["duplicate_input_bound"]:
-                continue
-            item_id = record["item_id"]
-            if item_id in seen_duplicate_bound:
-                continue
-            seen_duplicate_bound.add(item_id)
+            if record["duplicate_input_bound"]:
+                item_id = record["item_id"]
+                # A record counts the item's own checks; the builder's list
+                # starts with its block's.
+                own = (self.state.get_item(item_id) or {}).get("postcondition") or []
+                composed = self.engine.static_builder.item_details[item_id]["postconditions"]
+                duplicated.setdefault(item_id, set()).add(len(composed) - len(own) + record["condition_idx"])
+        for item_id, conditions in duplicated.items():
+            # A comparison with a missing answer fails, so the check may be what
+            # makes the question required, though it repeats the control's limits.
+            refuses = self._refuses_a_blank(item_id, removed=frozenset(conditions))
+            restates = (
+                f"Item '{item_id}' has a postcondition that restates its input control's min/max bounds"
+            )
+            if refuses == "never":
+                message = (
+                    f"Item '{item_id}' has a postcondition that merely restates "
+                    f"its input control's min/max bounds — the control's domain "
+                    f"already enforces them, so the rule constrains nothing new."
+                )
+                suggestion = (
+                    f"Remove the postcondition, or replace it with a "
+                    f"cross-question constraint that ties '{item_id}' to another "
+                    f"answer."
+                )
+            else:
+                if refuses == "always":
+                    message = f"{restates}: all it does is refuse a blank, which makes the question required."
+                    keep = f"Keep the postcondition if '{item_id}' must be answered."
+                else:
+                    message = (
+                        f"{restates}. The logic check could not tell whether it refuses a blank, which "
+                        f"would make the question required."
+                    )
+                    keep = f"Keep the postcondition if '{item_id}' must be answered: without it a blank may pass."
+                suggestion = (
+                    f"{keep} To check the answer itself, add a constraint that ties '{item_id}' to another answer."
+                )
             issues.append(
                 {
                     "item_id": item_id,
                     "severity": "warning",
                     "type": "duplicate_input_bound",
-                    "message": (
-                        f"Item '{item_id}' has a postcondition that merely restates "
-                        f"its input control's min/max bounds — the control's domain "
-                        f"already enforces them, so the rule constrains nothing new."
-                    ),
-                    "suggestion": (
-                        f"Remove the postcondition, or replace it with a "
-                        f"cross-question constraint that ties '{item_id}' to another "
-                        f"answer."
-                    ),
+                    "message": message,
+                    "suggestion": suggestion,
                 }
             )
 

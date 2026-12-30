@@ -285,28 +285,6 @@ class QMLGuardTree:
             formula, *[(c, Const(f"guard_tree@{i}", c.sort())) for i, c in enumerate(minted)]
         )
 
-    def _answered_by_world(self, formula: BoolRef, position: dict[str, int], *, skippable: bool) -> BoolRef:
-        """``formula`` with each ``answered@X#n`` a lowering minted replaced by
-        X's answeredness as the world's choices state it
-        (``StaticBuilder.answered_by_world``), for an X that comes before the
-        item whose condition minted it (``StaticBuilder.answered_mint``) in
-        navigation order and that no code writes (#2046); and, unless
-        ``skippable``, for an X with no gate. Every other minted symbol is kept
-        (module docstring).
-        """
-        replacements = []
-        for name, symbol in _constants(formula).items():
-            mint = self.builder.answered_mint(name)
-            if mint is None:
-                continue
-            read, context = mint
-            if read not in position or context not in position or position[read] >= position[context]:
-                continue
-            answered = self.builder.answered_by_world(read, skippable=skippable)
-            if answered is not None:
-                replacements.append((symbol, answered))
-        return substitute(formula, *replacements) if replacements else formula
-
     def _ordered_items(self) -> list[str]:
         """Item ids in navigation order, then any item the order does not list."""
         item_ids = [i["id"] for i in self.state.get_items() if i.get("id")]
@@ -500,8 +478,8 @@ class QMLGuardTree:
             formula, exact = self.builder.compile_conditions_exactly(
                 item_id, conditions, kind="precondition"
             )
-            proof = self._answered_by_world(formula, position, skippable=True)
-            witness = self._answered_by_world(formula, position, skippable=False)
+            proof = self.builder.none_tests_by_world(formula, position, skippable=True)
+            witness = self.builder.none_tests_by_world(formula, position, skippable=False)
             constants = _constants(proof)
             canonical = self._canonical(proof, constants)
             same_text = by_text.setdefault(key, [])

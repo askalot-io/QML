@@ -11,6 +11,7 @@ evaluates and the validator proves:
 - the ceiling on unfolded values, taken before anything is written out
 - every node of an unfolded part is a new one
 - ``sum()`` keeps raising on an empty answer and on text
+- ``surely_read_names``: the names a statement loads whenever it runs
 
 These unit tests compare source text and evaluate both forms with plain Python
 over small answers, so the oracle is Python's own fold.
@@ -21,7 +22,12 @@ import itertools
 from types import SimpleNamespace
 
 import pytest
-from askalot_qml.predicate_ast import MAX_UNFOLDED_VALUES, declared_lengths, parse_condition
+from askalot_qml.predicate_ast import (
+    MAX_UNFOLDED_VALUES,
+    declared_lengths,
+    parse_condition,
+    surely_read_names,
+)
 
 LENGTHS = declared_lengths(
     [
@@ -188,3 +194,26 @@ def test_an_expression_read_for_its_value_keeps_all_and_any_as_calls():
 @pytest.mark.unit
 def test_an_item_whose_lists_are_not_lists_declares_no_length():
     assert declared_lengths([{"id": "m", "kind": "MatrixQuestion", "rows": 2, "columns": ["x"]}]) == {("m", "columns"): 1}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("statement", "sure"),
+    [
+        ("y = x + k", {"x", "k"}),
+        ("y = x and k", {"x"}),
+        ("y = x if k else z", {"k"}),
+        ("y = x < k < z", {"x", "k"}),
+        ("y = [x for i in k]", {"k"}),
+        ("y = lambda: x", set()),
+        ("for i in k:\n    y = x", {"k"}),
+        ("while k:\n    y = x", {"k"}),
+        ("try:\n    y = x\nexcept ValueError:\n    y = k", set()),
+        ("try:\n    y = x\nexcept* ValueError:\n    y = k", set()),
+        ("assert x, k", {"x"}),
+        ("y: x = k", {"k"}),
+        ("x = 1", set()),
+    ],
+)
+def test_only_a_name_python_always_loads_is_surely_read(statement, sure):
+    assert surely_read_names(ast.parse(statement).body[0]) == sure

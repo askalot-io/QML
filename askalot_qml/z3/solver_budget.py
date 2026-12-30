@@ -72,6 +72,15 @@ it used up ``TOTAL_WORK`` or ``TOTAL_SECONDS``, is incomplete and does block
 (``validation_incomplete``; owner, 2026-11-27). Whether a clock had a part
 in that is ``load_dependent``, and the finding says so.
 
+**A check that can only warn never costs a verdict.** A lint asks its checks
+inside :meth:`SolverBudget.for_warnings`, on an allowance of its own
+(``WARNING_WORK``, counted like the rest; ``WARNING_SECONDS`` bounds what the
+count does not). ``ValidationProcessor.to_issues`` makes them after every check
+that can block. When that allowance ends (``warnings_ended``), or a caller's cap
+passes, a check answers ``unknown`` unsolved, the analysis stays complete, and
+the lint counts what it did not get to for one ``check_not_run`` warning. Neither
+allowance is charged for the work the other does.
+
 The budget belongs to a ``StaticBuilder`` (``builder.solver_budget``), which is
 already the one owner of an analysis's Z3 context, so every solver owner
 (``ItemClassifier``, ``GlobalFormula``, ``PathBasedValidator``, the lint
@@ -99,6 +108,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from z3 import BoolRef, BoolVal, CheckSatResult, Context, ModelRef, Solver, sat, unknown
 
@@ -123,6 +133,13 @@ SECOND_SECONDS = 2.0
 #: What both steps of all checks of one analysis may use together, in seconds:
 #: processor time of step 1 and wall-clock time of step 2.
 TOTAL_SECONDS = 180.0
+
+#: Solver work the checks that can only warn may use together, in the same units:
+#: seven times what the costliest real questionnaire needs for them.
+WARNING_WORK = 40_000_000
+
+#: What both steps of those checks may use together, in seconds, as ``TOTAL_SECONDS``.
+WARNING_SECONDS = 20.0
 
 #: Why a budget withholds every verdict: the model was lowered in another
 #: order than its walk asks (#2829), a fault of the checker.
@@ -203,6 +220,30 @@ def _check_within(solver: Solver, seconds: float) -> tuple[CheckSatResult, float
     return result, clock() - started, interrupted.is_set() and result == unknown
 
 
+@dataclass
+class _Allowance:
+    """What one kind of check may use, and how far it got."""
+
+    work: int
+    seconds: float
+    #: The context's work count at which the share is used up; set by the first check.
+    work_end: int | None = None
+    #: The context's work count when the other allowance took over, if it has.
+    paused_at: int | None = None
+    #: Seconds used so far, by both steps.
+    spent: float = 0.0
+    #: Whether a step 1 was given up on the clock.
+    gave_up: bool = False
+    out_of_work: bool = False
+    out_of_seconds: bool = False
+    capped: bool = False
+
+    @property
+    def cut_short(self) -> bool:
+        """Whether a check was left untried, whatever used up its share."""
+        return self.out_of_work or self.out_of_seconds or self.capped
+
+
 class SolverBudget:
     """Bounds every solver check of one analysis and remembers what it left undecided."""
 
@@ -214,41 +255,35 @@ class SolverBudget:
         first_seconds: float | None = None,
         second_seconds: float | None = None,
         total_seconds: float | None = None,
+        warning_work: int | None = None,
+        warning_seconds: float | None = None,
     ):
         # The module constants are read here, not bound as defaults, so a test
         # can shorten them for every builder an analysis creates.
         self.check_work = CHECK_WORK if check_work is None else check_work
-        self.total_work = TOTAL_WORK if total_work is None else total_work
         self.first_seconds = FIRST_SECONDS if first_seconds is None else first_seconds
         self.second_seconds = SECOND_SECONDS if second_seconds is None else second_seconds
-        self.total_seconds = TOTAL_SECONDS if total_seconds is None else total_seconds
-        seconds = min(self.first_seconds, self.second_seconds, self.total_seconds)
-        if min(self.check_work, self.total_work) < 1 or seconds <= 0:
+        self._verdicts = _Allowance(
+            TOTAL_WORK if total_work is None else total_work,
+            TOTAL_SECONDS if total_seconds is None else total_seconds,
+        )
+        self._warnings = _Allowance(
+            WARNING_WORK if warning_work is None else warning_work,
+            WARNING_SECONDS if warning_seconds is None else warning_seconds,
+        )
+        works = (self.check_work, self._verdicts.work, self._warnings.work)
+        seconds = (self.first_seconds, self.second_seconds, self._verdicts.seconds, self._warnings.seconds)
+        if min(works) < 1 or min(seconds) <= 0:
             raise ValueError("a solver budget needs positive limits")
-        #: The context's work count at which the analysis has used its share;
-        #: set by the first check.
-        self._work_end: int | None = None
+        #: The allowance the next check draws on (``for_warnings``).
+        self._allowance = self._verdicts
         #: The instant a caller capped the analysis at (``end_by``), if any.
         self._deadline: float | None = None
-        #: Seconds of ``total_seconds`` used so far, by both steps.
-        self._spent = 0.0
-        #: Whether a step 1 was given up on the clock.
-        self._gave_up = False
         #: The solver checked last, and its model when step 2 found one.
         self._last_checked: Solver | None = None
         self._second_model: ModelRef | None = None
         #: item id (``None`` for a whole-questionnaire check) -> names of the checks left undecided, in order.
         self.undecided: dict[str | None, list[str]] = {}
-        #: Whether the analysis used up its work, so later checks were not made.
-        self.out_of_work = False
-        #: Whether a check did not get its share of seconds for one of its steps,
-        #: because the analysis's other checks had used them, or was not made
-        #: because no thread could be started to time it.
-        self.out_of_seconds = False
-        #: Whether a caller's cap (``end_by``) left a check undecided. The
-        #: caller then refuses the answer, because its undecided findings would
-        #: be the cap's, not the questionnaire's.
-        self.capped = False
         #: (scope, solver id, formula AST id) -> (the solver, the formula, its
         #: answer) for every gate asked, except an ``unknown`` the analysis's
         #: end caused. The solver and the formula are held so neither id can be
@@ -265,15 +300,85 @@ class SolverBudget:
         return self.withheld_reason is not None
 
     @property
+    def total_work(self) -> int:
+        """Solver work the checks that can block may use together."""
+        return self._verdicts.work
+
+    @property
+    def total_seconds(self) -> float:
+        """Seconds the checks that can block may use together."""
+        return self._verdicts.seconds
+
+    @property
+    def warning_work(self) -> int:
+        """Solver work the checks that can only warn may use together."""
+        return self._warnings.work
+
+    @property
+    def warning_seconds(self) -> float:
+        """Seconds the checks that can only warn may use together."""
+        return self._warnings.seconds
+
+    @property
+    def out_of_work(self) -> bool:
+        """Whether the analysis used up its work, so later checks were not made."""
+        return self._verdicts.out_of_work
+
+    @property
+    def out_of_seconds(self) -> bool:
+        """Whether a check did not get its share of seconds for one of its steps,
+        because the analysis's other checks had used them, or was not made
+        because no thread could be started to time it."""
+        return self._verdicts.out_of_seconds
+
+    @property
+    def capped(self) -> bool:
+        """Whether a caller's cap (``end_by``) left a check undecided. The
+        caller then refuses the answer, because its undecided findings would
+        be the cap's, not the questionnaire's."""
+        return self._verdicts.capped
+
+    @property
     def cut_short(self) -> bool:
-        """Whether a check was left untried, whatever used up its share."""
-        return self.out_of_work or self.out_of_seconds or self.capped
+        """Whether a check that can block was left untried, whatever used up its share."""
+        return self._verdicts.cut_short
 
     @property
     def load_dependent(self) -> bool:
         """Whether a clock had a part in how far the analysis got, so that the
         same content can get further on a less busy machine."""
-        return self.out_of_seconds or self.capped or self._gave_up
+        verdicts = self._verdicts
+        return verdicts.out_of_seconds or verdicts.capped or verdicts.gave_up
+
+    @property
+    def warnings_ended(self) -> bool:
+        """Whether the checks that can only warn have no allowance left: a
+        caller stops asking, and counts what it leaves out."""
+        return self._warnings.cut_short
+
+    @contextmanager
+    def for_warnings(self, ctx: Context) -> Iterator[None]:
+        """Checks made inside can only warn: they draw on an allowance of their
+        own, never leave the analysis incomplete, and none of the work done
+        inside is charged to the checks that can block. ``ctx`` is the
+        analysis's context."""
+        outer = self._allowance
+        self._draw_on(self._warnings, ctx)
+        try:
+            yield
+        finally:
+            self._draw_on(outer, ctx)
+
+    def _draw_on(self, allowance: _Allowance, ctx: Context) -> None:
+        """Make ``allowance`` the one in use. Z3 counts work per context, so the
+        end of an allowance moves on by what was done while the other was in use."""
+        if allowance is self._allowance:
+            return
+        now = _work_done(Solver(ctx=ctx))
+        self._allowance.paused_at = now
+        if allowance.work_end is not None and allowance.paused_at is not None:
+            allowance.work_end += now - allowance.paused_at
+        self._allowance = allowance
 
     def withhold(self, reason: str) -> None:
         """Answer every later check ``unknown`` without solving it.
@@ -360,10 +465,13 @@ class SolverBudget:
         if self.withheld:
             self._record(item_id, what)
             return unknown, True
+        mine = self._allowance
+        if mine is self._warnings and mine.cut_short:
+            return unknown, False
         before = _work_done(solver)
-        if self._work_end is None:
-            self._work_end = before + self.total_work
-        work = min(self.check_work, self._work_end - before)
+        if mine.work_end is None:
+            mine.work_end = before + mine.work
+        work = min(self.check_work, mine.work_end - before)
         finished = work > 0 and self._seconds_left() > 0
         if finished:
             result, tried = self._first_step(solver, work)
@@ -374,18 +482,26 @@ class SolverBudget:
                 if tried:
                     result, tried = self._second_step(solver)
                 if not tried and self._seconds_left() > 0:
-                    self.out_of_seconds = True
-                    self._record(item_id, what)
+                    mine.out_of_seconds = True
+                    self._record_untried(item_id, what)
                     return unknown, False
             if result != unknown:
                 return result, True
         if self._seconds_left() <= 0:
-            self.capped = True
+            mine.capped = True
             finished = False
         elif not finished:
-            self.out_of_work = True
-        self._record(item_id, what)
+            mine.out_of_work = True
+        if finished:
+            self._record(item_id, what)
+        else:
+            self._record_untried(item_id, what)
         return unknown, finished
+
+    def _record_untried(self, item_id: str | None, what: str) -> None:
+        """A check that can only warn is counted by its lint, not named per item."""
+        if self._allowance is self._verdicts:
+            self._record(item_id, what)
 
     def _first_step(self, solver: Solver, work: int) -> tuple[CheckSatResult, bool]:
         """``(answer, tried)`` within ``work`` units, without the parts of Z3 that run
@@ -394,7 +510,7 @@ class SolverBudget:
         share = self.first_seconds
         if self._deadline is not None:
             share = min(share, CAPPED_FIRST_SECONDS)
-        seconds = min(share, self.total_seconds - self._spent)
+        seconds = min(share, self._allowance.seconds - self._allowance.spent)
         if seconds <= 0:
             return unknown, False
         for stage in _NONLINEAR_STAGES:
@@ -406,15 +522,15 @@ class SolverBudget:
         if outcome is None:
             return unknown, False
         result, used, given_up = outcome
-        self._spent += used
-        self._gave_up |= given_up
+        self._allowance.spent += used
+        self._allowance.gave_up |= given_up
         return result, not (given_up and seconds < share)
 
     def _second_step(self, solver: Solver) -> tuple[CheckSatResult, bool]:
         """``(answer, tried)`` of the whole of Z3, on a copy (module docstring); not
         ``tried`` when it stayed open on less than a check's share of seconds."""
         started = time.monotonic()
-        seconds = min(self.second_seconds, self.total_seconds - self._spent)
+        seconds = min(self.second_seconds, self._allowance.seconds - self._allowance.spent)
         if min(seconds, self._seconds_left()) <= 0:
             return unknown, False
         ctx = Context()
@@ -432,7 +548,7 @@ class SolverBudget:
         if left > 0:
             copy.set("timeout", _milliseconds(left))
             result = copy.check()
-        self._spent += time.monotonic() - started
+        self._allowance.spent += time.monotonic() - started
         if result == sat:
             self._second_model = copy.model()
         return result, result != unknown or seconds >= self.second_seconds

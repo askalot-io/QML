@@ -171,6 +171,35 @@ def name_reads(tree: ast.AST) -> set[str]:
     }
 
 
+def surely_read_names(tree: ast.AST) -> set[str]:
+    """The bare names Python loads whenever it evaluates *tree*: not one a
+    short-circuit, a ternary, a comprehension, a ``lambda`` or the body of a
+    compound statement may leave out."""
+    if isinstance(tree, ast.Name):
+        return {tree.id} if isinstance(tree.ctx, ast.Load) else set()
+    parts: list[ast.AST]
+    match tree:
+        case ast.BoolOp():
+            parts = [tree.values[0]]
+        case ast.IfExp() | ast.If() | ast.While() | ast.Assert():
+            parts = [tree.test]
+        case ast.Compare():
+            parts = [tree.left, tree.comparators[0]]
+        case ast.ListComp() | ast.SetComp() | ast.DictComp() | ast.GeneratorExp():
+            parts = [tree.generators[0].iter]
+        case ast.For():
+            parts = [tree.iter]
+        case ast.Match():
+            parts = [tree.subject]
+        case ast.AnnAssign():
+            parts = [] if tree.value is None else [tree.value]
+        case ast.Lambda() | ast.FunctionDef() | ast.With() | ast.Try() | ast.TryStar():
+            parts = []
+        case _:
+            parts = list(ast.iter_child_nodes(tree))
+    return {name for part in parts for name in surely_read_names(part)}
+
+
 def outcome_reads(tree: ast.AST) -> set[str]:
     """Every item whose ``.outcome`` the tree reads."""
     return {name for node in ast.walk(tree) if (name := outcome_ref_name(node))}

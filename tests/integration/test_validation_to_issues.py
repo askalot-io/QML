@@ -10,7 +10,11 @@ severity (error/warning), machine type, human message, and suggestion:
 - A NEVER-reachable item surfaces as an ``unreachable_item`` ``error``.
 - A tautological postcondition surfaces as a ``warning``, not an ``error``; one
   that refuses a blank makes the question required (one that refuses some
-  blanks only can), so its finding does not advise removing it (#3195).
+  blanks only can), so its finding does not advise removing it (#3195), nor does
+  the one on a check that repeats its control's limits (#3203).
+- A variable a codeBlock may leave unset where it is read, on a branch, at a
+  missing answer or in a Roster's mask, is an ``uninitialized_read``; where the
+  model does not hold what decides it, the finding says it was not checked (#3199).
 - A check that raises is said in the result (#3188): one whose finding could
   block publication blocks it (``validation_incomplete``), any other is a
   ``check_not_run`` ``warning``, and both name what was looked for. What was
@@ -232,7 +236,7 @@ from askalot_qml.core.validation_processor import (
     _denies_every_other_option,
     _none_unsafe_item_references,
 )
-from askalot_qml.models.qml_state import SOURCE_SYNTHETIC, QMLState
+from askalot_qml.models.qml_state import SOURCE_RESPONDENT, SOURCE_SYNTHETIC, QMLState
 from askalot_qml.z3.global_formula import GlobalFormula
 from askalot_qml.z3.item_classifier import ItemClassifier
 from askalot_qml.z3.solver_budget import WITHHELD_ORDER_UNCHECKED, SolverBudget
@@ -635,6 +639,40 @@ def _uninitialized_read_issues(*items: str, init: str = "", blocks: str = "") ->
     return [i for i in processor.to_issues() if i["type"] == "uninitialized_read"]
 
 
+def _name_errors(qml: str, answers: tuple[Any, ...] = (2, 9, None)) -> set[str]:
+    """The items at which some walk of *qml*, over *answers* to every item,
+    records a ``NameError``."""
+    found: set[str] = set()
+
+    def walk(state: QMLState) -> None:
+        shown = FlowProcessor.from_cached_state(state).get_current_item(state)
+        found.update(w["item_id"] for w in state.get("warnings") or [] if "NameError" in str(w))
+        if shown is None or shown["id"] in state.get("walked", ()):
+            return
+        for answer in answers:
+            after = QMLState(copy.deepcopy(dict(state)))
+            if FlowProcessor.from_cached_state(after).process_item(after, shown["id"], answer, source=SOURCE_RESPONDENT)["success"]:
+                after["walked"] = [*state.get("walked", ()), shown["id"]]
+                walk(after)
+
+    start = QMLState(QMLLoader(schema_path=None).load_from_string(qml))
+    FlowProcessor(start)
+    walk(start)
+    return found
+
+
+def _says_unset(qml: str, name: str) -> list[tuple[str, str]]:
+    """``(item, "unset" | "unchecked")`` per finding that says variable *name*
+    may be unset or was not checked."""
+    issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+    return [
+        (issue["item_id"], "unchecked" if unchecked else "unset")
+        for issue in issues
+        if f"variable '{name}'" in issue["message"]
+        and ((unchecked := "was not checked" in issue["message"]) or issue["type"] == "uninitialized_read")
+    ]
+
+
 def _uninitialized_reads(*items: str, init: str = "") -> set[tuple[str, str]]:
     """(reader, variable) for every ``uninitialized_read`` the questionnaire yields."""
     return {
@@ -998,12 +1036,21 @@ class TestUninitializedVariableRead:
         )
         assert found == set()
 
-    def test_both_branches_assigning_is_not_flagged(self):
-        found = _uninitialized_reads(
-            _item("q_b", _code("if q_b.outcome > 5:\n    risk = 1\nelse:\n    risk = 0")),
-            _item("q_c", _gate("risk == 1")),
-        )
-        assert found == set()
+    @pytest.mark.parametrize(
+        "code",
+        [
+            "if q_b.outcome > 5:\n    risk = 1\nelse:\n    risk = 0",
+            "if q_b.outcome > 5:\n    risk = 1\nif q_b.outcome <= 5:\n    risk = 0",
+        ],
+        ids=["both_branches", "complementary"],
+    )
+    def test_a_code_that_assigns_for_every_answer_leaves_only_a_blank(self, code):
+        """``None > 5`` raises, so a blank ``q_b`` takes neither branch; a check
+        that refuses the blank leaves nothing to report."""
+        for check, flagged in (("", {("q_c", "risk")}), (_check("q_b.outcome is not None"), set())):
+            items = _item("q_b", check + _code(code)), _item("q_c", _gate("risk == 1"))
+            assert _uninitialized_reads(*items) == flagged
+            assert bool(_name_errors(_main_block(*items))) is bool(flagged)
 
     def test_a_codeinit_default_exempts_the_variable(self):
         found = _uninitialized_reads(
@@ -1013,30 +1060,18 @@ class TestUninitializedVariableRead:
         )
         assert found == set()
 
-    def test_a_reader_gate_z3_cannot_express_is_not_judged(self):
+    def test_a_reader_gate_z3_cannot_express_is_not_claimed(self):
         """A reader gate the solver drops would read as True and flag a read the
-        gate protects; the lint says nothing rather than something false."""
-        found = _uninitialized_reads(
-            _item("q_b", _code("if q_b.outcome > 5:\n    risk = 1")),
-            _item("q_c", _gate("str(q_b.outcome) == '9' and risk == 1")),
-        )
-        assert found == set()
+        gate protects; the gate's own finding says that it was not checked."""
+        items = _item("q_b", _code("if q_b.outcome > 5:\n    risk = 1")), _item("q_c", _gate("str(q_b.outcome) == '9' and risk == 1"))
+        assert _uninitialized_reads(*items) == set()
+        assert _says_unset(_main_block(*items), "risk") == [("q_c", "unchecked")]
 
     def test_a_comprehension_local_is_not_a_read(self):
         found = _uninitialized_reads(
             _item("q_b", _code("x = 1")),
             _item("q_c", _gate("any(x > 1 for x in [q_b.outcome])")),
             _item("q_z", _code("x = 2")),
-        )
-        assert found == set()
-
-    def test_complementary_one_branch_assignments_are_not_flagged(self):
-        found = _uninitialized_reads(
-            _item(
-                "q_b",
-                _code("if q_b.outcome > 5:\n    risk = 1\nif q_b.outcome <= 5:\n    risk = 0"),
-            ),
-            _item("q_c", _gate("risk == 1")),
         )
         assert found == set()
 
@@ -1251,6 +1286,213 @@ class TestUninitializedVariableRead:
             _item("start", _code("x += 1")), _item("other", _code("k = 1 if start.outcome is None else 0")), _item("reader", _gate(read))
         )
         assert "reader" in [i["item_id"] for i in issues]
+
+    _READS = {"precondition": _gate("x == 5"), "postcondition": _check("x == 5"), "codeBlock": _code("y = x")}
+    _SET_ON_2 = _item("w", _gate("s.outcome == 2") + _code("x = 1"))
+
+    @pytest.mark.parametrize("site", _READS)
+    @pytest.mark.parametrize(
+        ("code", "said"),
+        [
+            ("x = s.outcome + 1", "unset"),
+            ("if s.outcome == 2:\n    if s.outcome != 9:\n        x = 5\nif s.outcome == 9:\n    x = 5", "unset"),
+            ("for k in range(s.outcome - 2):\n    x = 5", "unchecked"),
+            ("x = 4 // s.outcome", "unchecked"),
+            ("try:\n    x = s.outcome + 1\nexcept TypeError:\n    k = 1", "unchecked"),
+        ],
+        ids=["arithmetic", "nested_if", "loop", "floor_division", "try"],
+    )
+    def test_code_that_may_not_reach_its_assignment_is_said(self, site, code, said):
+        """#3199 A: a blank ``s`` stops the block or takes no branch. A form the
+        model does not hold claims nothing and says so."""
+        items = _item("s"), _item("o", _code(code)), _item("r", self._READS[site])
+        assert _says_unset(_main_block(*items), "x") == [("r", said)]
+        assert "r" in _name_errors(_main_block(*items))
+        assert _says_unset(_main_block(*items, init="x = 0"), "x") == []
+
+    def test_a_loop_that_may_assign_too_is_not_claimed_to_leave_it_unset(self):
+        items = _item("s"), _item("o", _code("if s.outcome == 2:\n    x = 1\nfor k in [1]:\n    x = k")), _item("r", _code("y = x"))
+        assert _says_unset(_main_block(*items), "x") == [("r", "unchecked")]
+        assert _name_errors(_main_block(*items)) == set()
+
+    @pytest.mark.parametrize("target", ["x, k", "[x, *k]"])
+    def test_an_unpacking_that_may_assign_too_is_not_claimed_to_leave_it_unset(self, target):
+        items = _item("s"), _item("o", _code(f"if s.outcome == 2:\n    x = 1\n{target} = [1, 2]")), _item("r", _code("y = x"))
+        assert _says_unset(_main_block(*items), "x") == [("r", "unchecked")]
+        assert _name_errors(_main_block(*items)) == set()
+
+    def test_judging_a_read_records_no_gap_of_its_own(self):
+        """The verification grade counts the gaps, each by its condition's place."""
+        reader = _gate("s.outcome == 2 and str(s.outcome) == '2' and x == 1", "s.outcome != 9")
+        items = _item("s"), _item("o", _gate("s.outcome == 2") + _code("x = 1")), _item("r", reader)
+        processor = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(_main_block(*items))))
+        processor.to_issues()
+        gaps = processor.engine.static_builder.coverage_gaps["r"]
+        assert [(gap["kind"], gap["condition_idx"]) for gap in gaps] == [("precondition", 0)]
+
+    def test_a_check_that_refuses_the_blank_leaves_nothing_unset(self):
+        for check, said in (("s.outcome is not None", []), ("s.outcome != 7", [("r", "unset")])):
+            items = _item("s", _check(check)), _item("o", _code("x = s.outcome + 1")), _item("r", _gate("x == 5"))
+            assert _says_unset(_main_block(*items), "x") == said
+            assert bool(_name_errors(_main_block(*items))) is bool(said)
+
+    def test_a_check_that_may_refuse_the_blank_is_not_claimed_either_way(self):
+        """The check is outside the grammar, so whether ``s`` can be blank is unknown."""
+        check = _check("s.outcome is not None and str(s.outcome) != '7'")
+        items = _item("s", check), _item("o", _code("x = s.outcome + 1")), _item("r", _gate("x == 5"))
+        assert _says_unset(_main_block(*items), "x") == [("r", "unchecked")]
+        assert _name_errors(_main_block(*items)) == set()
+
+    @pytest.mark.parametrize(
+        "gate",
+        [
+            "w.outcome is not None or x == 1",
+            "str(s.outcome) == '9' and x == 1",
+            "(w.outcome is None and s.outcome == 2) or x == 1",
+            "x == 1 if w.outcome is None else s.outcome == 9",
+            "not (w.outcome is None and x == 1)",
+            "r.outcome is None and x == 1",
+        ],
+    )
+    def test_a_gate_that_is_not_verified_names_the_variable_it_reads(self, gate):
+        """#3199 B: one sentence in the finding that says the gate was left out."""
+        items = _item("s"), self._SET_ON_2, _item("r", _gate(gate))
+        assert _says_unset(_main_block(*items), "x") == [("r", "unchecked")]
+        issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(_main_block(*items)))).to_issues()
+        assert [i["type"] for i in issues if i["item_id"] == "r"] == ["skipped_condition"]
+        assert "r" in _name_errors(_main_block(*items))
+        assert _says_unset(_main_block(*items, init="x = 0"), "x") == []
+
+    def test_a_read_its_own_gate_protects_stays_silent(self):
+        items = _item("s"), self._SET_ON_2, _item("r", _gate("s.outcome == 2 and x == 1"))
+        assert _says_unset(_main_block(*items), "x") == []
+        assert _name_errors(_main_block(*items)) == set()
+
+    @pytest.mark.parametrize("gate", [("s.outcome == 2 and x == 1",), ("s.outcome == 2", "x == 1")])
+    def test_a_later_store_into_an_answer_does_not_open_the_gate(self, gate):
+        """The walk may ask ``r`` after ``t``, where what guards the read holds as well."""
+        items = _item("s"), self._SET_ON_2, _item("r", _gate(*gate)), _item("t", _code("u.outcome = 2")), _item("u")
+        assert _says_unset(_main_block(*items), "x") == []
+        assert _name_errors(_main_block(*items)) == set()
+
+    @pytest.mark.parametrize(
+        ("sets", "opens", "said"),
+        [
+            (_SET_ON_2, "s.outcome == 2", []),
+            (_SET_ON_2, "s.outcome == 9", [("r", "unset")]),
+            (_item("w", _code("x = s.outcome + 1")), "s.outcome is not None", []),
+            (_item("w", _code("x = s.outcome + 1")), "w.outcome == 2", [("r", "unset")]),
+        ],
+    )
+    def test_a_reader_asked_after_a_later_item_is_judged_in_that_state(self, sets, opens, said):
+        """``k`` opens ``r``'s gate, so the walk asks ``r`` after it."""
+        gate = _gate("v == 2", opens, "x == 1") + _code("v += 10")
+        items = _item("s", _code("v += 1")), sets, _item("r", gate), _item("k", _gate("v < 9") + _code("v += 1"))
+        assert _says_unset(_main_block(*items, init="v = 0"), "x") == said
+        assert ("r" in _name_errors(_main_block(*items, init="v = 0"))) is bool(said)
+
+    def test_a_read_on_the_branch_that_sets_the_variable_is_silent(self):
+        branch = "if s.outcome == 2:\n    "
+        for read, said in ((branch + "y = x", []), ("y = x", [("r", "unset")])):
+            items = _item("s", _code(branch + "x = 1")), _item("r", _code(read))
+            assert _says_unset(_main_block(*items), "x") == said
+            assert bool(_name_errors(_main_block(*items))) is bool(said)
+
+    @pytest.mark.parametrize(("first", "said"), [("s.outcome is not None", []), ("r.outcome is not None", [("r", "unset")])])
+    def test_a_check_that_refused_keeps_a_later_one_from_reading(self, first, said):
+        checks = f'          postcondition:\n            - predicate: "{first}"\n            - predicate: "x == 3"\n'
+        items = _item("s", _code("x = s.outcome + 1")), _item("r", checks)
+        assert _says_unset(_main_block(*items), "x") == said
+        assert bool(_name_errors(_main_block(*items))) is bool(said)
+
+    def test_an_item_code_answered_first_sets_nothing(self):
+        """``w`` is never asked, so its codeBlock never runs and the Roster asks nobody."""
+        roster = "    - id: team\n      kind: Roster\n      title: T\n      iterateOver: x\n      labels: {1: a, 2: b}\n      items:\n" + _item("p")
+        for first, said in (("w.outcome = 2", [("team", "unset")]), ("k = 2", [])):
+            qml = _main_block(_item("c", _code(first)), _item("w", _code("x = 1"))) + roster
+            assert _says_unset(qml, "x") == said
+            assert bool(_name_errors(qml, (2,))) is bool(said)
+
+    @pytest.mark.parametrize("site", _READS)
+    def test_an_assigner_behind_an_unverified_gate_is_said_at_the_reader(self, site):
+        """#3199 C: the reader has no other finding, so it gets one of its own."""
+        items = _item("s"), _item("o", _gate("str(s.outcome) == '2'") + _code("x = 5")), _item("r", self._READS[site])
+        assert _says_unset(_main_block(*items), "x") == [("r", "unchecked")]
+        assert "r" in _name_errors(_main_block(*items))
+        assert _says_unset(_main_block(*items, init="x = 0"), "x") == []
+
+    @pytest.mark.parametrize(
+        ("code", "said"),
+        [
+            ("if s.outcome is not None:\n    y = x", []),
+            ("if s.outcome == 9:\n    y = x", []),
+            ("if s.outcome is None:\n    y = x", [("r", "unset")]),
+            # Whether Python reaches the read is not followed inside a ternary.
+            ("y = x if s.outcome is not None else 0", [("r", "unchecked")]),
+        ],
+    )
+    def test_a_codeblock_reads_only_on_the_branch_it_takes(self, code, said):
+        items = _item("s"), _item("o", _code("x = s.outcome + 1")), _item("r", _code(code))
+        assert _says_unset(_main_block(*items), "x") == said
+        assert ("r" in _name_errors(_main_block(*items))) is (("r", "unset") in said)
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            _gate("c.outcome == 2 and x == 5"),
+            _gate("c.outcome == 2") + _code("y = x"),
+            # The blank that leaves ``x`` unset stops this block before the read.
+            _code("z = s.outcome + 1\ny = x"),
+        ],
+        ids=["gate", "codeBlock", "stopped_before_the_read"],
+    )
+    def test_a_read_no_walk_reaches_unset_is_silent(self, reader):
+        """``c`` is asked only where ``s`` was answered, which its own gate says."""
+        items = _item("s"), _item("o", _code("x = s.outcome + 1")), _item("c", _gate("s.outcome is not None")), _item("r", reader)
+        assert _says_unset(_main_block(*items), "x") == []
+        assert _name_errors(_main_block(*items)) == set()
+
+    @pytest.mark.parametrize(
+        "items",
+        [
+            (_item("a", _gate("s.outcome == 2") + _code("k = 1")), _item("o", _gate("s.outcome == 2") + _code("x = k")), _item("r", _gate("s.outcome == 2 and x == 1"))),
+            (_item("o", _code("if s.outcome == 2:\n    j = s.outcome + 1\nx = 1")), _item("r", _gate("x == 1"))),
+        ],
+        ids=["a_variable_that_may_be_unset", "a_raise_on_a_branch"],
+    )
+    def test_a_raise_the_model_only_bounds_is_not_claimed(self, items):
+        """No walk stops the block, but the model holds only what may cause it."""
+        qml = _main_block(_item("s"), *items)
+        assert _says_unset(qml, "x") == [("r", "unchecked")]
+        assert _name_errors(qml) == set()
+
+    @pytest.mark.parametrize(
+        ("code", "said"),
+        [
+            ("m = 2 ** n.outcome - 1", []),
+            ("if n.outcome is not None:\n    m = 3", [("team", "unset")]),
+            ("for k in range(n.outcome):\n    m = 3", [("team", "unchecked")]),
+        ],
+        ids=["guide_form", "branch", "loop"],
+    )
+    def test_a_roster_mask_a_branch_leaves_unset_is_said(self, code, said):
+        """#3199 E: the Roster asks nobody then. The guide's own form stops at a
+        blank count, which its codeBlock records, and gets no warning."""
+        count = _item("n", _code(code)).replace(
+            "control: Radio\n            labels:\n              2: Low\n              9: High", "control: Editbox\n            min: 0\n            max: 3"
+        )
+        roster = "    - id: team\n      kind: Roster\n      title: T\n      iterateOver: m\n      labels: {1: a, 2: b, 4: c}\n      items:\n" + _item("p")
+        assert _says_unset(_main_block(count) + roster, "m") == said
+        assert _name_errors(_main_block(count) + roster, (2, None)) == {"p"}
+        assert _says_unset(_main_block(count, init="m = 0") + roster, "m") == []
+
+    def test_a_roster_mask_both_branches_set_names_the_missing_answer(self):
+        """``None > 5`` raises, so only a blank leaves ``m`` unset: neither a gate nor a branch does."""
+        roster = "    - id: team\n      kind: Roster\n      title: T\n      iterateOver: m\n      labels: {1: a, 2: b}\n      items:\n" + _item("p")
+        code = _code("if n.outcome > 5:\n    m = 3\nelse:\n    m = 1")
+        [finding] = _uninitialized_read_issues(_item("n", code), blocks=roster)
+        assert finding["item_id"] == "team" and "stopped at a missing answer" in finding["message"]
+        assert _uninitialized_read_issues(_item("n", _check("n.outcome is not None") + code), blocks=roster) == []
 
     def test_the_finding_is_a_warning(self):
         finding = _uninitialized_read_issues(
@@ -5270,6 +5512,67 @@ class TestDuplicateInputBoundDedup:
         taut = [i for i in issues if i["type"] == "tautological_postcondition"]
         assert len(dup) == 1, f"expected one duplicate_input_bound, got {dup}"
         assert taut == [], f"tautological must be suppressed when duplicate_input_bound fires: {taut}"
+
+    @pytest.mark.parametrize(
+        ("checks", "said"),
+        [
+            (["n.outcome >= 0"], "makes the question required"),
+            (["n.outcome >= 0", "n.outcome <= 10"], "makes the question required"),
+            (["n.outcome <= 10", "a.outcome == 2 or n.outcome != 3"], "makes the question required"),
+            (["n.outcome >= 0", "a.outcome == 2 or n.outcome + 1 > 0"], "makes the question required"),
+            (["n.outcome >= 0", "n.outcome is not None"], None),
+            (["n.outcome >= 0", "n.outcome in [1, 2]"], None),
+        ],
+    )
+    def test_a_bound_that_is_what_refuses_a_blank_is_not_advised_away(self, checks, said):
+        """#3203: ``None >= 0`` refuses the blank, so without the check the
+        question is optional, unless another check refuses it as well."""
+        number = "control: Editbox\n            min: 0\n            max: 10"
+        radio = "control: Radio\n            labels:\n              2: Low\n              9: High"
+        conditions = "          postcondition:\n" + "".join(f'            - predicate: "{c}"\n' for c in checks)
+        qml = _main_block(_item("a"), _item("n", conditions).replace(radio, number))
+        document = QMLLoader(schema_path=None).load_from_string(qml)
+        [finding] = [i for i in ValidationProcessor(QMLState(document)).to_issues() if i["type"] == "duplicate_input_bound"]
+
+        assert ("Remove the postcondition" in finding["suggestion"]) is (said is None)
+        assert said is None or said in finding["message"]
+
+        def takes_a_blank(kept: list[str]) -> bool:
+            doc = copy.deepcopy(document)
+            doc["items"][1]["postcondition"] = [{"predicate": c} for c in kept]
+            state = QMLState(doc)
+            FlowProcessor(state)
+            process = FlowProcessor.from_cached_state(state).process_item
+            assert process(state, "a", 2, source=SOURCE_RESPONDENT)["success"]
+            return process(state, "n", None, source=SOURCE_RESPONDENT)["success"]
+
+        assert not takes_a_blank(checks)
+        assert takes_a_blank([c for c in checks if c not in ("n.outcome >= 0", "n.outcome <= 10")]) is (said is not None)
+
+    def test_a_bound_is_not_mistaken_for_its_blocks_check(self):
+        """The block's check comes first in the composed list and takes a blank."""
+        number = "control: Editbox\n            min: 0\n            max: 10"
+        radio = "control: Radio\n            labels:\n              2: Low\n              9: High"
+        qml = _main_block(_item("n", _check("n.outcome >= 0")).replace(radio, number)).replace(
+            "      items:\n", '      postcondition:\n        - predicate: "n.outcome != 3"\n      items:\n'
+        )
+        issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+        [finding] = [i for i in issues if i["type"] == "duplicate_input_bound"]
+        assert "makes the question required" in finding["message"]
+        assert "Remove" not in finding["suggestion"]
+
+    def test_a_bound_whose_blank_is_undecided_is_claimed_neither_way(self):
+        check = SolverBudget.check
+
+        def undecided(budget, solver, **asked):
+            return unknown if asked["what"] == "blank_answer" else check(budget, solver, **asked)
+
+        qml = _main_block(_item("n", _check("n.outcome >= 0")).replace("control: Radio\n            labels:\n              2: Low\n              9: High", "control: Editbox\n            min: 0\n            max: 10"))
+        with patch.object(SolverBudget, "check", undecided):
+            issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+        [finding] = [i for i in issues if i["type"] == "duplicate_input_bound"]
+        assert "could not tell whether it refuses a blank" in finding["message"]
+        assert "Remove" not in finding["suggestion"]
 
 
 @pytest.mark.integration

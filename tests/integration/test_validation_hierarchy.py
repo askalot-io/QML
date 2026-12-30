@@ -38,6 +38,12 @@ accumulated check, the prefix keeps every earlier implication and asserts each
 once, and each distinct gate, decided or undecided, is solved once and an
 undecided one recorded for every item behind it.
 
+And Level 4's None tests (#3202): an item asked only where an earlier one was
+left blank is dead code when that one refuses a blank, and not when it takes
+one, may be skipped, is answered or emptied by code or is asked later, behind
+a Roster too. And what can only warn: it is asked last, on an allowance of its
+own, and what it does not get to is counted in one warning that blocks nothing.
+
 Reference: askalot-io/docs thesis/chapters/comprehensive_validation.tex
 """
 
@@ -47,10 +53,12 @@ import unittest
 from pathlib import Path
 
 import pytest
+from askalot_qml.core.flow_processor import FlowProcessor
+from askalot_qml.core.publish_gate import evaluate_publish_gate_content
 from askalot_qml.core.qml_engine import QMLEngine
 from askalot_qml.core.qml_loader import QMLLoader
 from askalot_qml.core.validation_processor import ValidationProcessor
-from askalot_qml.models.qml_state import QMLState
+from askalot_qml.models.qml_state import SOURCE_RESPONDENT, QMLState
 from askalot_qml.z3 import (
     GlobalFormula,
     ItemClassifier,
@@ -880,7 +888,7 @@ questionnaire:
 
         assert budget.check_gate(solver, slow, scope="s", item_id="r", what="reachability") == unknown
         assert budget.out_of_seconds
-        assert 0.4 <= budget._spent < 0.55
+        assert 0.4 <= budget._verdicts.spent < 0.55
 
     @pytest.mark.parametrize("used_up", ["seconds", "work"])
     def test_an_incomplete_analysis_blocks_and_says_whether_load_matters(self, monkeypatch, used_up):
@@ -941,8 +949,8 @@ questionnaire:
         budget._second_step = lambda *args: (answer, True)
 
         assert budget.check_gate(solver, slow, scope="s", item_id="r", what="reachability") == answer
-        assert first == [(unknown, True)] and budget._gave_up
-        assert 0.2 <= budget._spent < 1.0
+        assert first == [(unknown, True)] and budget._verdicts.gave_up
+        assert 0.2 <= budget._verdicts.spent < 1.0
         assert budget.undecided == ({} if second_step_decides else {"r": ["reachability"]})
         assert not budget.cut_short
 
@@ -980,7 +988,7 @@ questionnaire:
 
         assert budget.check_gate(solver, slow, scope="s", item_id="r", what="reachability") == unknown
         both = solver_budget.CAPPED_FIRST_SECONDS + solver_budget.SECOND_SECONDS
-        assert 0.95 * both <= budget._spent < 2 * both
+        assert 0.95 * both <= budget._verdicts.spent < 2 * both
         assert not budget.cut_short
 
     def test_the_first_step_clock_stands_still_while_its_thread_waits(self):
@@ -1231,8 +1239,9 @@ questionnaire:
         assert not result.item_results["r"].is_dead_code
 
     @staticmethod
-    def _processor(*items: dict) -> ValidationProcessor:
+    def _processor(*items: dict, init: str = "") -> ValidationProcessor:
         doc = {
+            **({"codeInit": init} if init else {}),
             "title": "budget",
             "blocks": [{"id": "b1", "kind": "Group", "title": "B"}],
             "items": [{"blockId": "b1", "kind": "Question", "title": i["id"], **i} for i in items],
@@ -1579,6 +1588,245 @@ class TestLevel4MonotonePrefix:
         assert result.item_results["c"].per_item_status == "CONDITIONAL"
         assert budget.undecided.get("b") == ["reachability"]
         assert budget.undecided.get("c") == ["reachability"]
+
+
+class TestLevel4TiesNoneTestsToTheWalk:
+    """#3202: an item asked only where an earlier one was left blank is dead code
+    when that one refuses a blank. The accumulated check reads a None test as
+    whether the walk left the item unanswered; the per-item verdict does not."""
+
+    _RADIO = {"control": "Radio", "labels": {1: "one", 2: "two"}}
+
+    @classmethod
+    def _item(cls, item_id: str, *, gate: str = "", check: str = "", code: str = "") -> dict:
+        return {
+            "id": item_id,
+            "input": cls._RADIO,
+            **({"precondition": [{"predicate": gate}]} if gate else {}),
+            **({"postcondition": [{"predicate": check}]} if check else {}),
+            **({"codeBlock": code} if code else {}),
+        }
+
+    @staticmethod
+    def _dead(*items: dict, init: str = "") -> list[str]:
+        processor = TestSolverBudget._processor(*items, init=init)
+        assert not any(i["severity"] == "error" for i in processor.to_issues())
+        return [i["item_id"] for i in processor.to_issues(deep=True) if i["type"] == "accumulated_dead_code"]
+
+    @staticmethod
+    def _shown(*items: dict, init: str = "") -> set[str]:
+        """Every item some walk over 1, 2 and a blank shows."""
+        shown: set[str] = set()
+
+        def walk(state: QMLState) -> None:
+            item = FlowProcessor.from_cached_state(state).get_current_item(state)
+            if item is None or item["id"] in state.get("walked", ()):
+                return
+            shown.add(item["id"])
+            for answer in (1, 2, None):
+                after = QMLState(copy.deepcopy(dict(state)))
+                done = FlowProcessor.from_cached_state(after).process_item(after, item["id"], answer, source=SOURCE_RESPONDENT)
+                if done["success"]:
+                    after["walked"] = [*state.get("walked", ()), item["id"]]
+                    walk(after)
+
+        start = TestSolverBudget._processor(*items, init=init).state
+        FlowProcessor(start)
+        walk(start)
+        return shown
+
+    @pytest.mark.parametrize(
+        ("check", "dead"),
+        [("s.outcome is not None", True), ("s.outcome > 0", True), ("", False), ("s.outcome != 7", False)],
+    )
+    def test_a_blank_the_earlier_item_refuses_is_dead(self, check, dead):
+        items = self._item("s", check=check), self._item("r", gate="s.outcome is None")
+        assert self._dead(*items) == (["r"] if dead else [])
+        assert ("r" in self._shown(*items)) is not dead
+        verdicts = TestSolverBudget._processor(*items).get_item_classifications()
+        assert verdicts["r"]["precondition"]["status"] == "CONDITIONAL"
+
+    def test_a_later_check_on_the_answer_counts_too(self):
+        """``s`` takes a blank, but ``m`` lets nobody past who left it."""
+        items = self._item("s"), self._item("m", check="s.outcome is not None"), self._item("r", gate="s.outcome is None")
+        assert self._dead(*items) == ["r"]
+        assert "r" not in self._shown(*items)
+
+    def test_the_publish_gate_reports_it_and_stays_open(self):
+        qml = (
+            "qmlVersion: '2.0'\nquestionnaire:\n  title: t\n  blocks:\n    - id: b\n      title: B\n      items:\n"
+            "        - {id: s, kind: Question, title: s, input: {control: Radio, labels: {1: a, 2: b}},"
+            " postcondition: [{predicate: s.outcome is not None}]}\n"
+            "        - {id: r, kind: Question, title: r, input: {control: Radio, labels: {1: a, 2: b}},"
+            " precondition: [{predicate: s.outcome is None}]}\n"
+        )
+        result = evaluate_publish_gate_content(qml)
+        assert result.ok
+        assert [(i["type"], i["item_id"]) for i in result.issues] == [("accumulated_dead_code", "r")]
+
+    def test_code_that_empties_the_answer_keeps_the_item(self):
+        items = (
+            self._item("s", check="s.outcome is not None"),
+            self._item("c", code="s.outcome = None"),
+            self._item("r", gate="s.outcome is None"),
+        )
+        assert self._dead(*items) == []
+        assert "r" in self._shown(*items)
+
+    def test_code_that_answers_it_between_two_conditions_keeps_the_item(self):
+        """``m`` finds ``s`` blank, then stores a number into it, and ``r`` finds
+        it answered."""
+        items = self._item("s"), self._item("m", check="s.outcome is None", code="s.outcome = 1"), self._item("r", gate="s.outcome is not None")
+        assert self._dead(*items) == []
+        assert "r" in self._shown(*items)
+
+    def test_an_item_its_gate_may_skip_keeps_the_item(self):
+        items = (
+            self._item("a"),
+            self._item("s", gate="a.outcome == 1", check="s.outcome is not None"),
+            self._item("r", gate="s.outcome is None"),
+        )
+        assert self._dead(*items) == []
+        assert "r" in self._shown(*items)
+
+    def test_an_item_the_walk_asks_later_is_unanswered_and_then_answered(self):
+        """``x`` is skipped, ``m`` finds it unanswered, ``k`` opens its gate, and
+        ``r`` finds it answered: one state per walk would call ``r`` dead."""
+        items = (
+            self._item("s", code="v += 1"),
+            self._item("x", gate="v == 2", code="v += 10"),
+            self._item("m", check="x.outcome is None"),
+            self._item("k", gate="v < 9", code="v += 1"),
+            self._item("r", gate="x.outcome is not None"),
+        )
+        assert self._dead(*items, init="v = 0") == []
+        assert "r" in self._shown(*items, init="v = 0")
+
+    def test_an_item_behind_a_roster_that_opens_later_keeps_the_item(self):
+        """The Roster asks nobody at its place, so ``x`` is skipped; ``m`` changes
+        its mask, and the walk asks ``p`` and ``x`` after it."""
+        doc = {
+            "title": "t",
+            "blocks": [
+                {"id": "b1", "kind": "Group", "title": "B"},
+                {"id": "team", "kind": "Roster", "title": "R", "iterateOver": "s.outcome", "labels": {1: "one"}},
+                {"id": "b3", "kind": "Group", "title": "C"},
+            ],
+            "items": [
+                {**self._item("s"), "blockId": "b1", "input": {"control": "Editbox", "min": 0, "max": 1}},
+                {**self._item("p"), "blockId": "team", "_roster_block_id": "team", "_roster_iterate_over": "s.outcome", "_roster_labels": {1: "one"}},
+                {**self._item("x", gate="p.outcome is not None"), "blockId": "b3"},
+                {**self._item("m", check="x.outcome is None", code="s.outcome = 1"), "blockId": "b3"},
+                {**self._item("r", gate="x.outcome is not None"), "blockId": "b3"},
+            ],
+        }
+        doc["items"] = [{"kind": "Question", "title": i["id"], **i} for i in doc["items"]]
+        processor = ValidationProcessor(QMLState(copy.deepcopy(doc)))
+        assert [i["item_id"] for i in processor.to_issues(deep=True) if i["type"] == "accumulated_dead_code"] == []
+        state = QMLState(doc)
+        FlowProcessor(state)
+        for item_id, answer in (("s", 0), ("m", 1), ("p", 1), ("x", 1)):
+            current = FlowProcessor.from_cached_state(state).get_current_item(state)
+            assert current["id"] == item_id
+            assert FlowProcessor.from_cached_state(state).process_item(state, item_id, answer, source=SOURCE_RESPONDENT)["success"]
+        assert FlowProcessor.from_cached_state(state).get_current_item(state)["id"] == "r"
+
+
+class TestAWarningNeverCostsAVerdict:
+    """The checks that can only warn run last, on an allowance of their own."""
+
+    @staticmethod
+    def _solver():
+        from z3 import Context, Int, Solver
+
+        ctx = Context()
+        a = Int("a", ctx)
+        solver = Solver(ctx=ctx)
+        solver.add(a > 1, a < 9)
+        return ctx, solver, a
+
+    def test_neither_allowance_pays_for_the_other(self):
+        from askalot_qml.z3.solver_budget import SolverBudget, _work_done
+        from z3 import sat, unknown
+
+        ctx, solver, _ = self._solver()
+        budget = SolverBudget(total_work=10_000, warning_work=10_000)
+        assert budget.check(solver, item_id="a", what="reachability") == sat
+        with budget.for_warnings(ctx):
+            before = _work_done(solver)
+            while not budget.warnings_ended:
+                budget.check(solver, item_id="a", what="uninitialized_read")
+            assert _work_done(solver) - before >= 9_000
+            assert budget.check(solver, item_id="a", what="uninitialized_read") == unknown
+        assert budget.check(solver, item_id="b", what="reachability") == sat
+        assert not budget.cut_short and budget.undecided == {}
+
+    def test_a_cap_that_passes_in_a_warning_check_refuses_nothing(self):
+        import time
+
+        from askalot_qml.z3.solver_budget import SolverBudget
+        from z3 import unknown
+
+        ctx, solver, _ = self._solver()
+        budget = SolverBudget()
+        budget.end_by(time.monotonic() - 1)
+        with budget.for_warnings(ctx):
+            assert budget.check(solver, item_id="a", what="blank_answer") == unknown
+        assert budget.warnings_ended and not budget.capped
+
+    #: One thing for each check that only warns to ask, beside a real error.
+    _ITEMS = (
+        {"id": "s", "input": {"control": "Radio", "labels": {1: "one", 2: "two"}}},
+        {
+            "id": "o",
+            "input": {"control": "Radio", "labels": {1: "one", 2: "two"}},
+            "precondition": [{"predicate": "s.outcome == 1"}],
+            "codeBlock": "v = s.outcome + 1",
+        },
+        {
+            "id": "y",
+            "input": {"control": "Radio", "labels": {1: "one", 2: "two"}},
+            "precondition": [{"predicate": "o.outcome > 1"}, {"predicate": "v == 1"}],
+            "postcondition": [{"predicate": "y.outcome + 1 > 0"}],
+        },
+        {
+            "id": "never",
+            "input": {"control": "Radio", "labels": {1: "one", 2: "two"}},
+            "precondition": [{"predicate": "s.outcome == 7"}],
+        },
+    )
+
+    def test_they_come_after_every_check_that_can_block(self, monkeypatch):
+        from askalot_qml.z3.solver_budget import SolverBudget
+
+        asked: list[tuple[str, bool]] = []
+        real = SolverBudget._check
+
+        def noting(budget, solver, *, item_id, what):
+            asked.append((what, budget._allowance is budget._warnings))
+            return real(budget, solver, item_id=item_id, what=what)
+
+        monkeypatch.setattr(SolverBudget, "_check", noting)
+        TestSolverBudget._processor(*self._ITEMS).to_issues(deep=True)
+        only_warn = {"reference_safety", "uninitialized_read", "blank_answer"}
+        assert {what for what, _ in asked} >= only_warn | {"reachability", "global", "dead_code"}
+        assert all(apart == (what in only_warn) for what, apart in asked)
+        first = min(i for i, (what, _) in enumerate(asked) if what in only_warn)
+        assert all(what in only_warn for what, _ in asked[first:])
+
+    def test_what_they_did_not_get_to_is_counted_once_and_blocks_nothing(self, monkeypatch):
+        from askalot_qml.z3 import solver_budget
+
+        whole = TestSolverBudget._processor(*self._ITEMS).to_issues(deep=True)
+        monkeypatch.setattr(solver_budget, "WARNING_WORK", 1)
+        short = TestSolverBudget._processor(*self._ITEMS).to_issues(deep=True)
+
+        [said] = [i for i in short if i["type"] == "check_not_run"]
+        assert said["severity"] == "warning" and said["item_id"] is None
+        assert "1 read of a variable, 1 read of another item's answer and 1 test of a blank answer" in said["message"]
+        errors = [i for i in whole if i["severity"] == "error"]
+        assert errors and errors == [i for i in short if i["severity"] == "error"]
+        assert not [i for i in short if i["type"] in ("validation_incomplete", "undecided_check")]
 
 
 if __name__ == "__main__":
