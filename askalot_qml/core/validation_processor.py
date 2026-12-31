@@ -65,6 +65,8 @@ from askalot_qml.predicate_ast import (
     none_tested_outcomes,
     outcome_reads,
     outcome_ref_name,
+    surely_bound,
+    unbound_reads,
 )
 from askalot_qml.z3.item_classifier import ItemClassifier
 from askalot_qml.z3.solver_budget import WITHHELD_ORDER_UNCHECKED, WITHHELD_READS_AHEAD, pushed
@@ -863,6 +865,10 @@ class ValidationProcessor:
         #: Each ``(item, variable)`` a codeBlock finding of
         #: ``uninitialized_read`` names: the late-read lint leaves it that read.
         self._uninitialized_code_reads: set[tuple[str, str]] = set()
+        #: Each ``(item, variable)`` a codeBlock reads where nothing before it
+        #: sets the variable and the model cannot tell whether the read runs:
+        #: the late-read lint says what happens there.
+        self._reads_of_nothing: set[tuple[str, str]] = set()
         #: What ``_refuses_a_blank`` answered, per question asked: a block's
         #: postcondition asks it of the same item for each of its neighbours.
         self._blank_refusals: dict[tuple[str, bool, frozenset[int]], BlankRefusal | None] = {}
@@ -1066,9 +1072,14 @@ class ValidationProcessor:
             else:
                 what = f"the answer of '{late.name}', which is written after '{late.reader}'"
                 consequence = "no answer (None)"
-            message = (
-                f"The codeBlock of item '{late.reader}' reads {what}, so it reads {consequence} there."
-            )
+            message = f"The codeBlock of item '{late.reader}' reads {what}, "
+            if late.variable and (late.reader, late.name) in self._reads_of_nothing:
+                message += (
+                    f"and nothing sets it before: a read that is reached raises NameError, and unless the "
+                    f"codeBlock catches that, {_UNSET_CONSEQUENCE['codeBlock']}."
+                )
+            else:
+                message += f"so it reads {consequence} there."
             if late.conditions:
                 readers = ", ".join(f"'{item}'" for item in late.conditions)
                 message += (
@@ -1160,6 +1171,7 @@ class ValidationProcessor:
         """
         issues: list[dict[str, Any]] = []
         self._uninitialized_code_reads.clear()
+        self._reads_of_nothing.clear()
         # What an earlier call left: a check that failed then is made again here.
         self._failed_checks.clear()
         self._blank_refusals.clear()
@@ -2368,9 +2380,10 @@ class ValidationProcessor:
         flagged. What that leaves silent is judged by the builder's lowering of
         each codeBlock (``judged``): its nested branches and the missing answers
         it stops at; where the model does not hold what decides it, the finding
-        says that it was not checked. Exempt: names codeInit binds (always defined), names the
-        reader's own codeBlock binds (a self-accumulator or a read after its
-        own assignment), and names no codeBlock binds (``undefined_name``'s).
+        says that it was not checked. A read of a variable the same codeBlock
+        sets counts where nothing in the block has set it yet (``x = x + 1``,
+        ``unbound_reads``). Exempt: names codeInit always binds and
+        names nothing binds (``undefined_name``'s).
 
         WARNING: it never flips Portor's error-only ``is_valid`` gate, since
         instruments already in the field carry the shape.
@@ -2382,13 +2395,14 @@ class ValidationProcessor:
         order = {item_id: i for i, item_id in enumerate(self.engine.topology.topological_order)}
 
         init_code = self.state.get_code_init()
-        init_bound = (
-            StaticBuilder._collect_leaking_bound_names(ast.parse(init_code)) if init_code else set()
-        )
+        init_tree = ast.parse(init_code or "")
+        init_bound = surely_bound(init_tree)
+        # What codeInit sets on a branch or in a loop only: whether it did is not
+        # followed, so a read of it is never said to be unset, only unchecked.
+        init_may_bind = StaticBuilder._collect_leaking_bound_names(init_tree) - init_bound
 
         # variable -> {assigning item: guard or None}
         assigners: dict[str, dict[str, ast.expr | None]] = {}
-        own_bound: dict[str, set[str]] = {}
         code_trees: dict[str, ast.Module] = {}
         for item in self.state.get_all_items():
             code = item.get("codeBlock")
@@ -2400,9 +2414,11 @@ class ValidationProcessor:
                 continue  # the syntax lint owns this block
             item_id = item["id"]
             code_trees[item_id] = tree
-            own_bound[item_id] = StaticBuilder._collect_bound_names(tree)
             for name in StaticBuilder._collect_leaking_bound_names(tree):
                 assigners.setdefault(name, {})[item_id] = _assignment_guard(tree, name)
+
+        for name in init_may_bind:
+            assigners.setdefault(name, {})
 
         candidates = set(assigners) - init_bound - set(builder.item_details)
         if not candidates:
@@ -2501,8 +2517,9 @@ class ValidationProcessor:
                     held = builder.compile_conditions(reader, site.before, kind="precondition")
                     if site.kind == "codeBlock":
                         sure, every = builder.reads_when(reader, name)
-                        if every:
-                            solver.add(sure)
+                        if not every:
+                            return False  # Python may not evaluate the read: ``judged`` says so.
+                        solver.add(sure)
                     earlier = [assigner for assigner in assigners[name] if order[assigner] < order[reader]]
                     solver.add(held)
                     solver.add([Not(ran(assigner, name)) for assigner in earlier])
@@ -2584,7 +2601,8 @@ class ValidationProcessor:
             (``undecided_check`` reports it); ``unreached`` when the checks that
             only warn have no allowance left to tell."""
             earlier = [a for a in assigners[name] if order[a] < order[reader]]
-            if not earlier and site.kind == "codeBlock":
+            if not earlier and site.kind == "codeBlock" and reader not in assigners[name] and name not in init_may_bind:
+                self._reads_of_nothing.add((reader, name))
                 return None  # ``code_reads_later`` names what sets it.
             if any(
                 not builder.item_details[a]["preconditions"] and builder._plain_writer(a) and builder._code_answered(a) is None
@@ -2597,6 +2615,7 @@ class ValidationProcessor:
             # Neither list is the reader's own, so neither records a gap: the
             # classifier has recorded those of its conditions.
             held, whole = builder.compile_conditions_exactly(reader, site.before, kind="precondition", record_gaps=False)
+            whole = whole and name not in init_may_bind
             if site.checked:
                 # The runtime reads on only past a check that did not refuse.
                 passed, sure = builder.compile_conditions_exactly(reader, site.checked, kind="postcondition", record_gaps=False)
@@ -2621,9 +2640,18 @@ class ValidationProcessor:
                 whole = whole and every and exact(assigner)
                 if exact(assigner):
                     set_there.append(And(asked(assigner), when))
+            # An earlier block that stops at its own read of the name (``x = x + 1``)
+            # has that read reported against it, so it counts as having set the name
+            # for the readers after it.
+            own_stops = [
+                choice
+                for formula in set_there
+                for choice in builder.raise_choices(formula)
+                if str(choice).startswith(f"unbound@{name}#")
+            ]
             walk_to(reader)
             with pushed(world):
-                world.add(held, read, builder.late_state(reader), *(Not(formula) for formula in set_there))
+                world.add(held, read, builder.late_state(reader), *(Not(formula) for formula in (*set_there, *own_stops)))
                 tie_none_tests(held, read, *set_there)
                 found = budget.check(world, item_id=reader, what="uninitialized_read")
                 if found != sat:
@@ -2639,7 +2667,7 @@ class ValidationProcessor:
                     if unsure
                 ]
                 raises = [choice for formula in (held, read, *set_there) for choice in builder.raise_choices(formula)]
-                doubtful += [Not(choice) for choice in (*walked_raises, *raises)]
+                doubtful += [builder.cannot_raise(choice) for choice in (*walked_raises, *raises)]
                 if not doubtful:
                     return "unset"
                 world.add(doubtful)
@@ -2655,7 +2683,7 @@ class ValidationProcessor:
             (reader, name, site)
             for reader in sorted(builder.item_details, key=lambda i: order.get(i, len(order)))
             if reader in order
-            for name, site in self._variable_reads(reader, candidates, code_trees.get(reader), own_bound.get(reader))
+            for name, site in self._variable_reads(reader, candidates, code_trees.get(reader))
         ]
         found: dict[tuple[str, str, str], tuple[_Unset, str, _ReadSite]] = {}
         # Every read first gets the question that costs least: a warning it
@@ -2664,7 +2692,11 @@ class ValidationProcessor:
             if budget.warnings_ended:
                 break
             key = (site.owner, site.kind, name)
-            if key not in found and site.kind != "iterateOver" and readable_unassigned(reader, name, site):
+            # A block that sets the name itself is ``judged`` alone: whether it had
+            # set it by then can turn on a blank, which this question leaves open.
+            own = site.kind == "codeBlock" and reader in assigners[name]
+            asks = site.kind != "iterateOver" and not own and name not in init_may_bind
+            if key not in found and asks and readable_unassigned(reader, name, site):
                 found[key] = ("unset", reader, site)
         unreached: set[tuple[str, str, str]] = set()
         for reader, name, site in reads:
@@ -2690,14 +2722,23 @@ class ValidationProcessor:
             later = sorted(a for a in assigners[name] if order[a] >= order[reader])
             earlier = sorted(a for a in assigners[name] if order[a] < order[reader])
             causes = "skipped by its precondition, assigned on one branch only, or its codeBlock stopped at a missing answer"
-            where = (
-                "it is assigned only by "
-                + ", ".join("its own codeBlock" if a == reader else repr(a) for a in later)
-                + ", which runs after the read"
-                if not earlier
-                else f"a respondent can reach it without {', '.join(repr(a) for a in earlier)} "
-                f"having assigned it ({causes})"
-            )
+            if earlier:
+                where = (
+                    f"a respondent can reach it without {', '.join(repr(a) for a in earlier)} "
+                    f"having assigned it ({causes})"
+                )
+            elif kind == "codeBlock" and reader in later:
+                others = ", ".join(repr(a) for a in later if a != reader)
+                where = (
+                    "a respondent can reach it with nothing having set it: the codeBlock itself sets it "
+                    "only after that read or on a branch not taken"
+                ) + (f", and {others} later in the file" if others else "")
+            else:
+                where = (
+                    "it is assigned only by "
+                    + ", ".join("its own codeBlock" if a == reader else repr(a) for a in later)
+                    + ", which runs after the read"
+                )
             if kind == "codeBlock":
                 self._uninitialized_code_reads.add((owner, name))
             issues.append(
@@ -2720,11 +2761,11 @@ class ValidationProcessor:
             )
 
     def _variable_reads(
-        self, reader: str, candidates: set[str], code: ast.Module | None, own_bound: set[str] | None
+        self, reader: str, candidates: set[str], code: ast.Module | None
     ) -> Iterator[tuple[str, _ReadSite]]:
         """Each read *reader* makes of a variable in *candidates*, by name: in
-        its conditions, in its codeBlock (*code*, less the names *own_bound* it
-        binds itself) and, for the first item of a Roster, in the iterateOver."""
+        its conditions, in its codeBlock (*code*, where the block may not have
+        set it yet) and, for the first item of a Roster, in the iterateOver."""
         builder = self.engine.static_builder
         reads: list[tuple[str, _ReadSite]] = []
         details = builder.item_details[reader]
@@ -2740,7 +2781,7 @@ class ValidationProcessor:
                     checked = [] if gated else details["postconditions"][:idx]
                     reads.append((name, _ReadSite(kind, owner, scope, before, checked, condition)))
         if code is not None:
-            for name in (_free_reads(code) - (own_bound or set())) & candidates:
+            for name in set().union(*unbound_reads(code).values()) & candidates:
                 reads.append((name, _ReadSite("codeBlock", reader, "item", gates, [], None)))
         item = self.state.get_item(reader) or {}
         block_id = item.get("_roster_block_id")

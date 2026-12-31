@@ -193,6 +193,8 @@ def surely_read_names(tree: ast.AST) -> set[str]:
             parts = [tree.subject]
         case ast.AnnAssign():
             parts = [] if tree.value is None else [tree.value]
+        case ast.AugAssign(target=ast.Name(id=target)):
+            return {target} | surely_read_names(tree.value)
         case ast.Lambda() | ast.FunctionDef() | ast.With() | ast.Try() | ast.TryStar():
             parts = []
         case _:
@@ -559,6 +561,187 @@ def definitely_assigned(statements: list[ast.stmt]) -> set[str]:
         elif isinstance(st, (ast.With, ast.Try)):
             bound |= definitely_assigned(st.body)
     return bound
+
+
+def unbound_reads(tree: ast.Module) -> dict[ast.stmt, set[str]]:
+    """The names each statement of a codeBlock may read before the block has
+    bound them itself, item ids included. The branches of an ``if`` are statements
+    of their own, and the ``if`` stands for its test; any other compound
+    statement stands for all it holds.
+
+    A name counts as bound only where every way to the read binds it: by an
+    assignment, on both branches of an ``if``, in a loop over something written
+    out that is not empty. What a branch or a loop may leave out stays a read
+    here, for the caller to judge. So does a name the block has read for certain:
+    the block stops at that read when nothing set it, and reads no further."""
+    found: dict[ast.stmt, set[str]] = {}
+    _follow_reads(tree.body, set(), _stored_names(tree), found, [])
+    return found
+
+
+def surely_bound(tree: ast.Module) -> set[str]:
+    """The names codeInit or a codeBlock has bound whenever it runs to its end."""
+    own = _stored_names(tree) | {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)}
+    return (_follow_reads(tree.body, set(), own, {}, []) or set()) & own
+
+
+def _stored_names(tree: ast.AST) -> set[str]:
+    return {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+
+
+def _names_read(node: ast.AST) -> set[str]:
+    """The names an expression loads from outside itself. A comprehension reads
+    its first iterable before its variable hides a name; its variable and a
+    ``lambda``'s arguments are no names of the block. One that a walrus sets
+    counts only where the walrus reads it itself (``(x := x + 1)``)."""
+
+    def loaded(part: ast.AST) -> set[str]:
+        if isinstance(part, ast.Name):
+            return {part.id} if isinstance(part.ctx, ast.Load) else set()
+        if isinstance(part, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            first = part.generators[0]
+            every = set().union(*(loaded(child) for child in ast.iter_child_nodes(part)))
+            hidden = set().union(*(_stored_names(generator.target) for generator in part.generators))
+            return loaded(first.iter) | (every - hidden)
+        if isinstance(part, ast.Lambda):
+            return loaded(part.args) | (loaded(part.body) - _arguments(part))
+        return set().union(*(loaded(child) for child in ast.iter_child_nodes(part)))
+
+    walruses = [part for part in ast.walk(node) if isinstance(part, ast.NamedExpr)]
+    own = {walrus.target.id for walrus in walruses if walrus.target.id in loaded(walrus.value)}
+    return (loaded(node) - {walrus.target.id for walrus in walruses}) | own
+
+
+def _arguments(node: ast.Lambda | ast.FunctionDef) -> set[str]:
+    return {arg.arg for arg in ast.walk(node) if isinstance(arg, ast.arg)}
+
+
+def _follow_reads(
+    statements: Iterable[ast.stmt],
+    bound: set[str],
+    own: set[str],
+    found: dict[ast.stmt, set[str]],
+    left: list[set[str]],
+) -> set[str] | None:
+    """The names bound after ``statements``, reached with ``bound``, or ``None``
+    where nothing after them runs. ``own`` are the names the block binds
+    anywhere; ``left`` takes the names bound at each ``break`` and ``continue``
+    of the loop around them."""
+
+    def inside(body: Iterable[ast.stmt], entry: set[str], ways: list[set[str]] = left) -> set[str] | None:
+        """Follow a body whose reads are those of the statement holding it."""
+        held: dict[ast.stmt, set[str]] = {}
+        end = _follow_reads(body, entry, own, held, ways)
+        reads.update(*held.values())
+        return end
+
+    def joined(*ends: set[str] | None) -> set[str] | None:
+        reached = [end for end in ends if end is not None]
+        return set.intersection(*reached) if reached else None
+
+    for st in statements:
+        reads: set[str] = set()
+        assigned: set[str] = set()
+        # A comprehension's variable is no name of the block.
+        hidden = {
+            id(node) for part in ast.walk(st) if isinstance(part, ast.comprehension) for node in ast.walk(part.target)
+        }
+        for field, value in ast.iter_fields(st):
+            if field in ("body", "orelse", "finalbody", "handlers", "cases"):
+                continue
+            for part in value if isinstance(value, list) else [value]:
+                if isinstance(part, ast.AST):
+                    assigned |= {
+                        node.id for node in ast.walk(part)
+                        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store) and id(node) not in hidden
+                    }
+                    reads |= _names_read(part)
+        if isinstance(st, ast.AugAssign):
+            reads |= assigned & {getattr(st.target, "id", None)}
+        reads -= bound
+        bound = bound | surely_read_names(st.test if isinstance(st, ast.If) else st)
+        after: set[str] | None = bound | assigned
+        match st:
+            case ast.If():
+                after = joined(
+                    _follow_reads(st.body, bound | assigned, own, found, left),
+                    _follow_reads(st.orelse, bound | assigned, own, found, left),
+                )
+            case ast.AnnAssign(value=None):
+                after = bound
+            case ast.For() | ast.While():
+                ways: list[set[str]] = []
+                end = inside(st.body, bound | assigned, ways)
+                after = bound
+                if isinstance(st, ast.For) and _is_never_empty(st.iter):
+                    after = joined(end, *ways)
+                if after is not None:
+                    inside(st.orelse, after | assigned)
+            case ast.With():
+                after = inside(st.body, bound | assigned)
+            case ast.Try() | ast.TryStar():
+                done = inside(st.body, bound)
+                # What a ``try`` assigns first, from a literal, is set before
+                # anything in it can fail.
+                started = set(bound)
+                for first in st.body:
+                    if not (isinstance(first, ast.Assign) and isinstance(first.value, ast.Constant)):
+                        break
+                    started |= {target.id for target in first.targets if isinstance(target, ast.Name)}
+                ends = [done if done is None else inside(st.orelse, done)]
+                for handler in st.handlers:
+                    if handler.type is not None:
+                        reads |= name_reads(handler.type) - bound
+                    ends.append(inside(handler.body, started | ({handler.name} if handler.name else set())))
+                # Where a failure goes on past the ``finally``, the block had
+                # stopped already.
+                after = joined(*ends)
+                closed = inside(st.finalbody, started if after is None else after)
+                after = None if after is None else closed
+            case ast.Match():
+                ends = []
+                for case in st.cases:
+                    captured = {
+                        name for part in ast.walk(case.pattern)
+                        for name in (getattr(part, "name", None), getattr(part, "rest", None)) if name
+                    }
+                    reads |= name_reads(case.pattern) - bound
+                    if case.guard is not None:
+                        reads |= _names_read(case.guard) - bound - captured
+                    ends.append(inside(case.body, bound | captured))
+                last = st.cases[-1]
+                whole = last.guard is None and isinstance(last.pattern, ast.MatchAs) and last.pattern.pattern is None
+                after = joined(*ends) if whole else bound
+            case ast.FunctionDef():
+                # The defaults are read here; the body runs when it is called, by
+                # when the block may have bound any name of its own.
+                defaults = [*st.args.defaults, *(default for default in st.args.kw_defaults if default is not None)]
+                reads = set().union(*(_names_read(default) for default in defaults))
+                reads = (reads | (name_reads(st) - own - _arguments(st))) - bound
+                after = bound | {st.name}
+            case ast.Break() | ast.Continue():
+                left.append(bound)
+                after = None
+            case ast.Raise():
+                after = None
+        found[st] = reads
+        if after is None:
+            return None
+        bound = after
+    return bound
+
+
+def _is_never_empty(node: ast.expr) -> bool:
+    """Whether a loop over ``node`` runs at least once, as written: a list, tuple
+    or set of values, or a ``range`` of whole numbers."""
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return any(not isinstance(value, ast.Starred) for value in node.elts)
+    if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "range") or node.keywords:
+        return False
+    try:
+        return bool(range(*(ast.literal_eval(bound) for bound in node.args)))
+    except (ValueError, TypeError):
+        return False
 
 
 def certainly_binds(tree: ast.Module, name: str, answered: str | None, numbers: Collection[str]) -> bool:

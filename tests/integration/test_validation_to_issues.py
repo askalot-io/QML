@@ -13,7 +13,7 @@ severity (error/warning), machine type, human message, and suggestion:
   blanks only can), so its finding does not advise removing it (#3195), nor does
   the one on a check that repeats its control's limits (#3203).
 - A variable a codeBlock may leave unset where it is read, on a branch, at a
-  missing answer or in a Roster's mask, is an ``uninitialized_read``; where the
+  missing answer, in a Roster's mask or in the codeBlock that sets it, is an ``uninitialized_read``; where the
   model does not hold what decides it, the finding says it was not checked (#3199).
 - A check that raises is said in the result (#3188): one whose finding could
   block publication blocks it (``validation_incomplete``), any other is a
@@ -1029,6 +1029,130 @@ class TestUninitializedVariableRead:
             _item("q_b", _code("risk = 1")), _item("q_c", _gate("risk == 1"))
         )
         assert found == set()
+
+    @pytest.mark.parametrize(
+        ("code", "said"),
+        [
+            ("x = x + 1", "unset"),
+            ("x += 1", "unset"),
+            ("y = x\nx = 1", "unset"),
+            ("if r.outcome == 9:\n    x = x + 1", "unset"),
+            ("if r.outcome == 9:\n    x = 1\ny = x", "unset"),
+            ("for k in [1, 2]:\n    x = x + k", "unchecked"),
+            ("y = x + 1 if r.outcome == 9 else 0\nx = 1", "unchecked"),
+            ("if not x:\n    x = x\nif r.outcome * 2 == 4:\n    x = 1", "unset"),
+            ("x = 1\nx = x + 1", None),
+            ("match r.outcome:\n    case x:\n        y = x", None),
+            ("x = 1\nx += 1", None),
+            ("if r.outcome == 9:\n    x = 1\nelse:\n    x = 2\nx = x + 1", None),
+            ("if r.outcome == 9:\n    x = 1\nif r.outcome == 9:\n    x = x + 1", None),
+            ("if r.outcome is None:\n    x = 1\nif r.outcome is not None:\n    x = 2\ny = x", None),
+            ("for k in [1, 2]:\n    x = k\nx = x + 1", None),
+            ("x = 0\nfor k in [1, 2]:\n    x = x + k", None),
+            ("try:\n    x = r.outcome + 1\nexcept:\n    x = 0\nx = x + 1", None),
+            ("for k in [1, 2]:\n    x = max([x for x in [1, 2]])\ny = x", None),
+            ("for k in [1, 2]:\n    x = k\n    break\ny = x", None),
+            ("for k in [1, 2]:\n    if r.outcome == 9:\n        x = 1\n        continue\n    x = k\ny = x", None),
+            ("try:\n    x = 1\nfinally:\n    y = x", None),
+            ("try:\n    x = 0\n    x = r.outcome + 1\nexcept:\n    y = x", None),
+            ("x = [x for x in [1, 2]]\ny = x", None),
+            ("x = [x for x in x]", "unset"),
+            # A blank answer stops the block at the first test, before the read.
+            ("if r.outcome > 5:\n    x = 1\nif r.outcome <= 5:\n    x = 2\ny = x", None),
+            ("if r.outcome > 5:\n    x = 1\ny = x", "unset"),
+        ],
+    )
+    def test_a_block_that_builds_on_its_own_variable_needs_a_value_for_it(self, code, said):
+        """#3213: a codeBlock may set the variable it reads; the read still fails
+        where nothing set it before. A start value in codeInit or in an earlier
+        codeBlock silences it."""
+        reader = _item("r", _code(code))
+        assert _says_unset(_main_block(reader), "x") == ([("r", said)] if said else [])
+        assert ("r" in _name_errors(_main_block(reader))) is (said is not None)
+        for started in (_main_block(reader, init="x = 0"), _main_block(_item("a", _code("x = 0")), reader)):
+            assert _says_unset(started, "x") == []
+            assert _name_errors(started) == set()
+
+    def test_a_running_count_is_warned_about_until_every_walk_starts_it(self):
+        """The start value counts as far as the walk sets it: on one branch, behind
+        a gate or stopped by a blank answer, some walk reaches the count without it."""
+        count = _item("r", _code("x = x + 1"))
+        for starts, said in (
+            ([_item("a", _code("x = 0"))], []),
+            ([_item("a", _code("if a.outcome == 9:\n    x = 0"))], [("r", "unset")]),
+            ([_item("a"), _item("b", _gate("a.outcome == 9") + _code("x = 0"))], [("r", "unset")]),
+            ([_item("a", _code("x = a.outcome + 1"))], [("r", "unset")]),
+            ([_item("a", _check("a.outcome is not None") + _code("x = a.outcome + 1"))], []),
+            ([_item("a", _code("for k in [1]:\n    x = k"))], [("r", "unchecked")]),
+        ):
+            qml = _main_block(*starts, count)
+            assert _says_unset(qml, "x") == said
+            assert ("r" in _name_errors(qml)) is (("r", "unset") in said)
+
+    def test_a_count_nothing_starts_is_reported_once(self):
+        """The block that starts the count wrong is named, not every one after it."""
+        counts = [_item(name, _code("x = x + 1")) for name in ("a", "b", "c")]
+        assert _says_unset(_main_block(*counts, _item("d", _gate("x == 2"))), "x") == [("a", "unset")]
+
+    @pytest.mark.parametrize(
+        "code", ["try:\n    y = x\nexcept:\n    y = 0", "if (k := r.outcome) == 7:\n    y = x"], ids=["try", "unverified_branch"]
+    )
+    def test_a_read_that_may_not_run_is_not_claimed_to_fail(self, code):
+        """The one codeBlock that sets ``x`` comes later in the file, which is said; that
+        this block stops at the read is not."""
+        qml = _main_block(_item("r", _code(code)), _item("z", _code("x = 1")))
+        assert _says_unset(qml, "x") == []
+        assert _name_errors(qml) == set()
+        issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+        assert [i["type"] for i in issues if i["item_id"] == "r" and "'x'" in i["message"]] == ["code_reads_later"]
+
+    def test_a_late_read_with_no_earlier_value_is_said_to_stop_the_block(self):
+        """The model does not follow the branch, so ``code_reads_later`` alone reports the
+        read: it must not promise an earlier value where nothing sets one."""
+        reader, later = _item("r", _code("if r.outcome <= 5:\n    y = x")), _item("z", _code("x = 1"))
+        for items, init, stops in (((reader, later), "", True), ((reader, later), "x = 0", False), ((_item("a", _code("x = 0")), reader, later), "", False)):
+            qml = _main_block(*items, init=init)
+            issues = ValidationProcessor(QMLState(QMLLoader(schema_path=None).load_from_string(qml))).to_issues()
+            (late,) = [i["message"] for i in issues if i["type"] == "code_reads_later"]
+            assert ("nothing sets it before" in late, "its earlier value" in late) == (stops, not stops)
+            assert ("r" in _name_errors(qml)) is stops
+
+    def test_a_blank_that_stops_the_block_inside_a_branch_is_no_unset_read(self):
+        """The nested test raises on the blank before the read; whether it does is only
+        bounded by the model, so the finding claims no walk."""
+        code = "if r.outcome != 2:\n    if r.outcome > 5:\n        x = 1\n    y = x\nelse:\n    x = 1"
+        qml = _main_block(_item("r", _code(code)))
+        assert _name_errors(qml) == set()
+        assert _says_unset(qml, "x") == [("r", "unchecked")]
+
+    def test_a_codeinit_that_sets_the_variable_only_on_a_branch_is_no_start(self):
+        """The branch is not followed, so nothing is claimed of it; codeInit that
+        sets it on both branches is a start value."""
+        count, reader = _item("r", _code("x += 1")), _item("g", _gate("x == 1"))
+        for init, failing, said in (
+            ("if 1 > 2:\\n    x = 0", {"r"}, "unchecked"),
+            ("if 1 > 2:\\n    x = 0\\nelse:\\n    x = 1", set(), None),
+            ("for k in range(2):\\n    x = k", set(), None),
+        ):
+            qml = _main_block(count, init=init)
+            assert _name_errors(qml) == failing
+            assert _says_unset(qml, "x") == ([("r", said)] if said else [])
+            assert _says_unset(_main_block(reader, init=init), "x") == ([("g", said)] if said else [])
+
+    def test_a_block_whose_check_refuses_the_blank_has_set_its_variable(self):
+        code = _code("if r.outcome is not None:\n    x = 1\ny = x")
+        for check, said in (("", [("r", "unset")]), (_check("r.outcome is not None"), [])):
+            qml = _main_block(_item("r", check + code))
+            assert _says_unset(qml, "x") == said
+            assert bool(_name_errors(qml)) is bool(said)
+
+    def test_the_message_of_a_self_setting_block_says_what_sets_the_variable(self):
+        alone, later = (
+            _uninitialized_read_issues(_item("r", _code("x = x + 1")), *more)[0] for more in ([], [_item("z", _code("x = 2"))])
+        )
+        assert "the codeBlock itself sets it only after that read or on a branch not taken. At runtime" in alone["message"]
+        assert "on a branch not taken, and 'z' later in the file. At runtime" in later["message"]
+        assert "'x = 0'" in alone["suggestion"] and alone["severity"] == "warning"
 
     def test_a_read_after_its_own_assignment_in_one_block_is_not_flagged(self):
         found = _uninitialized_reads(

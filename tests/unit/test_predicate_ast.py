@@ -12,6 +12,8 @@ evaluates and the validator proves:
 - every node of an unfolded part is a new one
 - ``sum()`` keeps raising on an empty answer and on text
 - ``surely_read_names``: the names a statement loads whenever it runs
+- ``unbound_reads``: the names a codeBlock may read before it has bound them itself;
+  ``surely_bound``: the names it has bound whenever it ends
 
 These unit tests compare source text and evaluate both forms with plain Python
 over small answers, so the oracle is Python's own fold.
@@ -26,7 +28,9 @@ from askalot_qml.predicate_ast import (
     MAX_UNFOLDED_VALUES,
     declared_lengths,
     parse_condition,
+    surely_bound,
     surely_read_names,
+    unbound_reads,
 )
 
 LENGTHS = declared_lengths(
@@ -213,7 +217,87 @@ def test_an_item_whose_lists_are_not_lists_declares_no_length():
         ("assert x, k", {"x"}),
         ("y: x = k", {"k"}),
         ("x = 1", set()),
+        ("x += k", {"x", "k"}),
     ],
 )
 def test_only_a_name_python_always_loads_is_surely_read(statement, sure):
     assert surely_read_names(ast.parse(statement).body[0]) == sure
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("code", "unbound"),
+    [
+        ("x = x + 1", {"x"}),
+        ("x += 1", {"x"}),
+        ("x = 1\nx = x + 1\nx += 1", set()),
+        ("y = x\nx = 1", {"x"}),
+        ("x, y = 1, 2\nz = x + y", set()),
+        ("if k:\n    x = 1\ny = x", {"k", "x"}),
+        ("if k:\n    x = 1\nelse:\n    x = 2\ny = x", {"k"}),
+        ("if k:\n    x = 1\nelif j:\n    pass\nelse:\n    x = 2\ny = x", {"k", "j", "x"}),
+        ("if k:\n    x = 1\n    y = x", {"k"}),
+        ("if (x := x + 1) > 1:\n    y = x", {"x"}),
+        ("if (x := k) > 1:\n    y = x\nz = x", {"k"}),
+        ("for x in [1, 2]:\n    pass\ny = x", set()),
+        ("for i in range(3):\n    x = i\ny = x + i", set()),
+        ("for i in range(0):\n    x = i\ny = x", {"x", "range"}),
+        ("for i in range(k):\n    x = i\ny = x", {"x", "k", "range"}),
+        ("for i in [1]:\n    if k:\n        break\n    x = i\ny = x", {"k", "x"}),
+        ("for i in [1, 2]:\n    x = x + i", {"x"}),
+        ("x = 0\nfor i in [1, 2]:\n    x = x + i", set()),
+        ("while k:\n    x = 1\ny = x", {"k", "x"}),
+        ("try:\n    x = k\nexcept TypeError:\n    x = 0\ny = x", {"k", "TypeError"}),
+        ("try:\n    x = k\nexcept TypeError:\n    pass\ny = x", {"k", "TypeError", "x"}),
+        ("try:\n    j = k\nfinally:\n    x = 0\ny = x", {"k"}),
+        ("match k:\n    case 1:\n        x = 1\n    case _:\n        x = 2\ny = x", {"k"}),
+        ("match k:\n    case 1:\n        x = 1\ny = x", {"k", "x"}),
+        ("match k:\n    case x if x > 1:\n        y = x", {"k"}),
+        ("y = [x for x in k]\nz = x", {"k", "x"}),
+        ("y = [x for x in k]\nx = 1\nz = x", {"k"}),
+        ("x = [x for x in k]\ny = x", {"k"}),
+        ("for i in [1]:\n    x = [x for x in k]\ny = x", {"k"}),
+        ("x = [x for x in x]", {"x"}),
+        ("y = [i + x for i in k for x in j if x]\nx = 1", {"k", "j"}),
+        ("for i in [1]:\n    x = i\n    break\ny = x", set()),
+        ("for i in [1, 2]:\n    if k:\n        x = 1\n        continue\n    x = 2\ny = x", {"k"}),
+        ("for i in [1]:\n    for j in [1]:\n        break\n    x = i\ny = x", set()),
+        ("for i in [1, 2]:\n    x = i\nelse:\n    y = x", set()),
+        ("try:\n    x = 1\nfinally:\n    y = x", set()),
+        ("try:\n    x = 0\n    x = k\nexcept TypeError:\n    y = x", {"k", "TypeError"}),
+        ("try:\n    x = k\nexcept TypeError:\n    y = x", {"k", "TypeError", "x"}),
+        ("match k:\n    case x.real:\n        pass\nx = 1", {"k", "x"}),
+        ("def f(t=x):\n    return t\nx = 1", {"x"}),
+        ("y = (lambda t=x: t)()\nx = 1", {"x"}),
+        ("y = (lambda x: x)(k)", {"k"}),
+        ("def f(n):\n    return n + t + j\nt = 1\ny = f(k)", {"j", "k"}),
+        ("x[0] = 1\nx = []", {"x"}),
+    ],
+)
+def test_a_name_counts_as_unbound_until_every_way_to_the_read_binds_it(code, unbound):
+    names = set().union(*unbound_reads(ast.parse(code)).values())
+    assert names - {"range"} == unbound - {"range"}
+
+
+@pytest.mark.unit
+def test_a_read_the_block_reaches_only_past_a_certain_one_is_left_out():
+    """Unset, ``x`` stops the block at the first of them; inside a ``try`` it does not."""
+    for code, reads in (("y = x\nz = x", ["x"]), ("y = x if k else 0\nz = x", ["k", "x", "x"]), ("try:\n    y = x\nexcept:\n    pass\nz = x", ["x", "x"])):
+        found = unbound_reads(ast.parse(code))
+        assert sorted(name for names in found.values() for name in names) == reads
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("code", "bound"),
+    [
+        ("x = 0\ny: int = 1", {"x", "y"}),
+        ("if k:\n    x = 0", set()),
+        ("if k:\n    x = 0\nelse:\n    x = 1", {"x"}),
+        ("for i in range(3):\n    x = i", {"i", "x"}),
+        ("for i in range(k):\n    x = i", set()),
+        ("def f(n):\n    t = n", {"f"}),
+    ],
+)
+def test_a_name_is_surely_bound_when_every_run_to_the_end_binds_it(code, bound):
+    assert surely_bound(ast.parse(code)) == bound

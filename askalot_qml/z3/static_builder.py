@@ -59,6 +59,7 @@ from askalot_qml.predicate_ast import (
     outcome_ref_name,
     parse_condition,
     surely_read_names,
+    unbound_reads,
 )
 from askalot_qml.z3.grammar import (
     FOLD_TOO_LONG,
@@ -1380,7 +1381,9 @@ class _CodeReads:
         if certain:
             builder.codeblock_constraints.append(Implies(builder._disjoin(certain), raised))
         if not unheld:
-            builder.codeblock_constraints.append(Implies(raised, builder._disjoin(certain + possible)))
+            bound = builder._disjoin(certain + possible)
+            builder.codeblock_constraints.append(Implies(raised, bound))
+            builder._raise_bounds[str(raised)] = bound
         return raised
 
     def _statement_raise(self, statement: ast.stmt) -> BoolRef | None:
@@ -1403,7 +1406,7 @@ class _CodeReads:
         """Whether top-level ``statement`` stopped the block: its own raise for
         a simple one; for a compound one, a free Bool bounded by every read
         inside it that may raise (which of its statements ran is not
-        modelled)."""
+        modelled) and held by a raise of a top-level ``if``'s own test."""
         if not isinstance(statement, self._COMPOUND):
             return self._statement_raise(statement)
         if id(statement) not in self._compound_raised:
@@ -1414,8 +1417,14 @@ class _CodeReads:
                 for _, effect, _, choice in self._reads.get(id(node_statement), [])
                 if effect in ("raise", "other")
             ]
+            # A top-level ``if`` always evaluates its test, so a raise there
+            # stops the block whatever its branches hold.
+            certain = []
+            if isinstance(statement, ast.If) and id(statement) in self._top_level:
+                tested = self._statement_raise(statement)
+                certain = [] if tested is None else [tested]
             self._compound_raised[id(statement)] = self._bounded_raise(
-                [], possible, unheld=any(id(inner) in self._unheld for inner in ast.walk(statement))
+                certain, possible, unheld=any(id(inner) in self._unheld for inner in ast.walk(statement))
             )
         return self._compound_raised[id(statement)]
 
@@ -2048,6 +2057,9 @@ class StaticBuilder:
         # where the model cannot tell (``binds_when``, ``reads_when``).
         self._assignment_runs: dict[tuple[str, str], list[tuple[BoolRef | None, BoolRef | None]]] = {}
         self._code_read_paths: dict[tuple[str, str], list[BoolRef | None]] = {}
+        # The names each statement of the block being lowered may read before
+        # the block has bound them (``unbound_reads``).
+        self._unbound_names: dict[ast.stmt, set[str]] = {}
         self._non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
         self._blank_non_numbers: tuple[frozenset[str], frozenset[str]] | None = None
         self._answer_nones: frozenset[str] | None = None
@@ -2058,6 +2070,9 @@ class StaticBuilder:
         self._deleted: frozenset[str] | None = None
         self._init_bound: frozenset[str] | None = None
         self._variable_raise_count = 0
+        # What each ``raised@`` Bool with an upper bound holds only under
+        # (``_CodeReads._bounded_raise``, ``cannot_raise``).
+        self._raise_bounds: dict[str, BoolRef] = {}
         self._fresh_skip_choices: dict[str, list[BoolRef]] = {}
         self._code_written: set[str] | None = None
         # #2300: per code-written matrix, the cells no code may reach
@@ -3969,6 +3984,7 @@ class StaticBuilder:
         path condition of the ``if`` / ``elif`` / ``else`` branches holding it
         (#1843), its value read through ``reads`` (#1776)."""
         outer, self._block_unheld = self._block_unheld, False
+        self._unbound_names = unbound_reads(tree)
         try:
             self._code_roster = self._roster_of(context_id)
             try:
@@ -5015,26 +5031,33 @@ class StaticBuilder:
         return self._any_known([run if stops else path for path, run in self._assignment_runs.get((item_id, name), [])])
 
     def reads_when(self, item_id: str, name: str) -> tuple[BoolRef, bool]:
-        """``(when item_id's codeBlock certainly reads variable name, whether that
-        is every time it does)``, by the branches holding the reads and the
+        """``(when item_id's codeBlock certainly reads variable name without having
+        set it itself, whether that is every time it does)``, by the branches
+        holding the reads, those holding its own assignments before them, and the
         statements before them that may stop the block. The second is False when
-        one sits where Python may not evaluate it."""
+        a read sits where Python may not evaluate it, or the model does not hold
+        an own assignment before it."""
         return self._any_known(self._code_read_paths.get((item_id, name), []))
 
     def _note_reads(self, statement: ast.stmt, path: BoolRef | None, context_id: str, reads: _CodeReads) -> None:
-        """Record on which branches ``statement`` reads each variable, no
-        statement before it having stopped the block. The branches of an
-        ``if`` are statements of their own."""
-        whole = statement.test if isinstance(statement, ast.If) else statement
-        names = sorted(name_reads(whole) - set(self.item_details))
+        """Record on which branches ``statement`` reads each variable the block
+        has not set yet, no statement before it having stopped the block. The
+        branches of an ``if`` are statements of their own."""
+        names = sorted(self._unbound_names.get(statement, set()) - set(self.item_details))
         if not names or context_id == "__init__":
             return
-        sure = surely_read_names(whole)
+        sure = surely_read_names(statement.test if isinstance(statement, ast.If) else statement)
         held = self._held_path(path)
         if held is not None:
             held = self._runs_when(held, reads.stop_before(statement))
         for name in names:
-            self._code_read_paths.setdefault((context_id, name), []).append(held if name in sure else None)
+            # The block's own assignments up to here, each on a branch: one on
+            # every way to this read leaves the name out of ``_unbound_names``.
+            own = [taken for taken, _ in self._assignment_runs.get((context_id, name), [])]
+            unset = None
+            if held is not None and name in sure and None not in own:
+                unset = And(held, *(Not(taken) for taken in own)) if own else held
+            self._code_read_paths.setdefault((context_id, name), []).append(unset)
 
     def _binds_for_certain(
         self, statement: ast.stmt, path: BoolRef | None, context_id: str, reads: _CodeReads
@@ -8371,6 +8394,13 @@ class StaticBuilder:
             for name, constant in sorted(_constants(formula).items())
             if is_bool(constant) and name.startswith(("raised@", "unbound@", "none@"))
         ]
+
+    def cannot_raise(self, choice: BoolRef) -> BoolRef:
+        """When ``choice`` (one of ``raise_choices``) is false for certain: not
+        only taken as false, which the model leaves free where a read under it
+        may raise, but with no such read either."""
+        bound = self._raise_bounds.get(str(choice))
+        return Not(choice) if bound is None else And(Not(choice), Not(bound))
 
     def answered_by_world(self, item_id: str, *, skippable: bool) -> BoolRef | None:
         """Whether ``item_id`` holds an answer, as the world's choices state it
