@@ -129,11 +129,11 @@ msgstr ""
 msgid "Call to disallowed function: %(name)s"
 msgstr "Nem engedélyezett függvény hívása: %(name)s"
 
-msgid "Code block error"
-msgstr "Hiba a kódblokkban"
-
 msgid "Code block computed a fraction"
 msgstr "A kódblokk eredménye nem egész szám"
+
+msgid "Code block error"
+msgstr "Hiba a kódblokkban"
 
 msgid "Code block left a value an item cannot hold"
 msgstr "A kódblokk egy kérdéshez nem megengedett értéket rendelt"
@@ -296,35 +296,47 @@ msgid "No respondent can complete the questionnaire"
 msgstr "Egyetlen válaszadó sem tudja kitölteni a kérdőívet"
 
 msgid ""
-"Not graded: an item is asked before what its conditions read, so the "
-"logic check classified no item."
+"Not available: an item is asked before what its conditions read, so the "
+"logic check could not follow the interview."
 msgstr ""
-"Nincs értékelve: egy kérdés előbb kerül elő, mint amit a feltételei "
-"olvasnak, ezért a logikai ellenőrzés egyetlen kérdést sem sorolt be."
-
-msgid "Not graded: the logic check classified no items."
-msgstr "Nincs értékelve: a logikai ellenőrzés egyetlen kérdést sem sorolt be."
+"Nem elérhető: egy kérdés előbb kerül elő, mint amit a feltételei olvasnak, "
+"ezért a logikai ellenőrzés nem tudta követni az interjút."
 
 msgid ""
-"Not graded: the logic check could not follow the order an interview asks "
-"the items in, so it classified no item."
+"Not available: the item inventory names no construct that is an opinion, a "
+"feeling, an evaluation, an intention or knowledge."
 msgstr ""
-"Nincs értékelve: a logikai ellenőrzés nem tudta követni, milyen "
-"sorrendben kerülnek elő a kérdések az interjúban, ezért egyetlen kérdést "
-"sem sorolt be."
+"Nem elérhető: a kérdésleltár nem nevez meg olyan konstruktumot, amely "
+"vélemény, érzés, értékelés, szándék vagy ismeret."
 
 msgid ""
-"Not graded: the logic check left every item this dimension grades "
-"undecided."
+"Not available: the logic check could not decide who is asked any of the "
+"questions."
 msgstr ""
-"Nincs értékelve: a logikai ellenőrzés az ehhez a dimenzióhoz tartozó "
-"kérdések egyikét sem tudta besorolni."
+"Nem elérhető: a logikai ellenőrzés egyetlen kérdésről sem tudta eldönteni, "
+"kinek teszi fel az interjú."
 
-msgid "Not graded: the logic check did not finish."
-msgstr "Nincs értékelve: a logikai ellenőrzés nem fejeződött be."
+msgid ""
+"Not available: the logic check could not follow the order an interview asks "
+"the items in."
+msgstr ""
+"Nem elérhető: a logikai ellenőrzés nem tudta követni, milyen sorrendben "
+"teszi fel az interjú a kérdéseket."
 
-msgid "Not graded: there are no numeric-input items to bound."
-msgstr "Nincs értékelve: nincsenek korlátozható numerikus beviteli kérdések."
+msgid "Not available: the logic check did not finish."
+msgstr "Nem elérhető: a logikai ellenőrzés nem fejeződött be."
+
+msgid "Not available: the measurement failed."
+msgstr "Nem elérhető: a mérés nem sikerült."
+
+msgid "Not available: the questionnaire asks no questions."
+msgstr "Nem elérhető: a kérdőívben nincsenek kérdések."
+
+msgid "Not available: the questionnaire could not be loaded."
+msgstr "Nem elérhető: a kérdőívet nem sikerült betölteni."
+
+msgid "Not available: the questionnaire has no item inventory."
+msgstr "Nem elérhető: a kérdőívnek nincs kérdésleltára."
 
 msgid "Ordered comparison that includes out-of-scale answers"
 msgstr "Sorrendi összehasonlítás, amely a skálán kívüli válaszokat is tartalmazza"
@@ -560,4 +572,3 @@ msgstr "a negatív kitevős hatványozás"
 #, python-format
 msgid "the number %(value)s"
 msgstr "a(z) %(value)s szám"
-

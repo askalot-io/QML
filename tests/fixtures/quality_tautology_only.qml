@@ -1,5 +1,5 @@
 questionnaire:
-  title: "Quality Scorecard - Tautological Gates and Dead Weight"
+  title: "Tautological Checks and Unused Variables"
   codeInit: |
     unused_var = 5
   blocks:

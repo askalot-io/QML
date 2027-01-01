@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "askalot_qml"
-version = "1.181.0"
+version = "1.182.1"
 description = "QML, a declarative language for branching questionnaires and procedures: schema, validator and runtime"
 authors = [
     {name = "Askalot IO", email = "info@askalot.io"}

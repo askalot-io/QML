@@ -805,7 +805,7 @@ class TestAFailedCheckIsSaid:
         assert ["The proposed order" in i["suggestion"] for i in conflicts] == [True, False]
 
     def test_a_proven_verdict_stands_when_a_later_item_fails(self):
-        """And the scorecard grades no part of the verdicts."""
+        """And the shape is not measured from a part of the verdicts."""
         qml = _main_block(_item("a", _check("a.outcome > 5000")), _item("b"))
         classify = ItemClassifier.classify_item
 
@@ -817,9 +817,9 @@ class TestAFailedCheckIsSaid:
         with patch.object(ItemClassifier, "classify_item", failing):
             result = evaluate_publish_gate_content(qml)
         assert {"infeasible_postcondition", "validation_incomplete"} <= {i["type"] for i in result.errors}
-        for name in ("quality_gate_density", "path_diversity", "burden_balance"):
-            dimension = result.quality_report["dimensions"][name]
-            assert (dimension["grade"], dimension["metrics"]["reason"]) == ("not_applicable", "no Z3 classifications")
+        for name in ("length", "tailoring"):
+            assert result.quality_report["measures"][name]["value"] is None
+            assert result.quality_report["measures"][name]["reason"]
 
     @pytest.mark.parametrize(
         "owner, method",
@@ -835,24 +835,6 @@ class TestAFailedCheckIsSaid:
             for _ in range(2):
                 assert [i["type"] for i in processor.to_issues()] == ["validation_incomplete"]
         assert processor.to_issues() == []
-
-    def test_the_scorecard_does_not_grade_what_a_failed_lint_would_have_counted(self):
-        """D2 counts the hygiene lint's findings: none from a lint that raised is no ``strong``."""
-        dead = _main_block(_item("a", _code("dead = a.outcome * 2")))
-        economy = evaluate_publish_gate_content(dead).quality_report["dimensions"]["instrument_economy"]
-        assert economy["grade"] == "weak"
-        with patch.object(ValidationProcessor, "_hygiene_issues", side_effect=RuntimeError("boom")):
-            result = evaluate_publish_gate_content(dead)
-        economy = result.quality_report["dimensions"]["instrument_economy"]
-        assert (economy["grade"], economy["metrics"]) == ("not_applicable", {"reason": "the logic check did not finish"})
-
-    def test_the_scorecard_grades_no_burden_on_a_classification_that_failed(self):
-        """Without verdicts nothing reads as guaranteed, which is no ``adequate``."""
-        with patch("askalot_qml.core.validation_processor.ItemClassifier", side_effect=RuntimeError("boom")):
-            result = evaluate_publish_gate_content(_main_block(_item("a"), _item("b", _gate("a.outcome == 9"))))
-        grades = {name: d["grade"] for name, d in result.quality_report["dimensions"].items()}
-        for name in ("quality_gate_density", "path_diversity", "burden_balance"):
-            assert grades[name] == "not_applicable", name
 
     def test_a_lint_that_does_not_block_makes_no_error(self):
         """A lint declared advisory that made an error would fail open: the
@@ -5175,13 +5157,6 @@ class TestABlockConditionIsReportedOnce:
 
         assert sorted(i["item_id"] for i in issues) == ["x0", "x1", "x2"], issues
 
-    def test_verification_coverage_counts_it_once(self):
-        report = ValidationProcessor(self._state("abs(q.outcome) >= 0")).get_quality_report()
-        d4 = report["dimensions"]["verification_coverage"]
-
-        assert d4["metrics"]["degraded_predicates"] == 1, d4
-        assert [o["item_id"] for o in d4["offenders"]] == ["b2"]
-
 
 @pytest.mark.integration
 class TestHygieneOwnerFallback:
@@ -5273,9 +5248,9 @@ class TestPublishGate:
 
         assert result.ok is False
         assert any(i["type"] == "load_error" for i in result.issues)
-        # No artifacts were produced — a null report is the "not assessed"
-        # signal publish doors persist (R7).
-        assert result.quality_report is None
+        # The report says why there is nothing to read, so a door that stores it
+        # records that this version was looked at.
+        assert all(found["reason"] for found in result.quality_report["measures"].values())
 
     def test_refuses_a_non_string_instead_of_reading_it(self):
         """A stream-like non-string must be refused, never handed to PyYAML.
@@ -5293,7 +5268,7 @@ class TestPublishGate:
 
         assert result.ok is False
         assert any(i["type"] == "load_error" for i in result.issues)
-        assert result.quality_report is None
+        assert result.quality_report["measures"]["length"]["value"] is None
 
     def test_phantom_name_blocks(self):
         from askalot_qml.core import evaluate_publish_gate_content
@@ -5338,19 +5313,18 @@ class TestPublishGate:
         assert any(i["severity"] == "warning" for i in result.issues)
 
     def test_clean_content_carries_quality_report(self):
-        # The gate computes the advisory D2-D8 scorecard from the same
-        # ValidationProcessor artifacts, so sound content carries a report.
+        # The gate measures the shape from the same ValidationProcessor
+        # artifacts, so sound content carries its numbers.
         from askalot_qml.core import evaluate_publish_gate_content
 
         result = evaluate_publish_gate_content(self._qml(self._CLEAN_DOC))
         assert result.ok
-        assert isinstance(result.quality_report, dict)
-        assert "dimensions" in result.quality_report
+        assert result.quality_report["measures"]["length"]["value"] is not None
 
     def test_error_severity_content_still_carries_quality_report(self):
         # Content that loads and analyzes but has an error-severity issue is
-        # unsound (ok=False) yet still analyzable — the scorecard is
-        # soundness-independent, so the report is present (R7 distinction).
+        # unsound (ok=False) yet still analyzable, and the shape does
+        # not depend on soundness, so the report holds numbers.
         from askalot_qml.core import evaluate_publish_gate_content
 
         doc = copy.deepcopy(self._CLEAN_DOC)
@@ -5359,8 +5333,7 @@ class TestPublishGate:
         ]
         result = evaluate_publish_gate_content(self._qml(doc))
         assert not result.ok
-        assert isinstance(result.quality_report, dict)
-        assert "dimensions" in result.quality_report
+        assert result.quality_report["measures"]["length"]["value"] is not None
 
     def test_unparseable_yaml_fails_closed(self):
         from askalot_qml.core import evaluate_publish_gate_content
@@ -5368,7 +5341,7 @@ class TestPublishGate:
         result = evaluate_publish_gate_content("title: [unclosed\nitems: - half a sketch:\n")
         assert not result.ok
         assert result.errors[0]["type"] == "load_error"
-        assert result.quality_report is None
+        assert result.quality_report["measures"]["length"]["value"] is None
 
     def test_schema_invalid_fails_closed(self):
         from askalot_qml.core import evaluate_publish_gate_content

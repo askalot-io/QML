@@ -21,7 +21,12 @@ from askalot_qml.core.qml_translation import (
     untranslated,
     validate_translation,
 )
-from askalot_qml.core.quality_metrics import compute_quality_report
+from askalot_qml.core.questionnaire_shape import (
+    DIMENSIONS,
+    SHAPE_RULES,
+    compute_shape_report,
+    unavailable_shape_report,
+)
 from askalot_qml.core.validation_processor import ValidationProcessor
 
 __all__ = [
@@ -33,7 +38,7 @@ __all__ = [
     "ValidationProcessor",
     "PublishGateResult",
     "PythonRunner",
-    "compute_quality_report",
+    "compute_shape_report",
     "evaluate_publish_gate_content",
     "list_external_items",
     "outcome_in_domain",
@@ -45,4 +50,7 @@ __all__ = [
     "text_keys",
     "untranslated",
     "validate_translation",
+    "DIMENSIONS",
+    "SHAPE_RULES",
+    "unavailable_shape_report",
 ]

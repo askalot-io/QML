@@ -72,6 +72,7 @@ from typing import Any
 import yaml
 from askalot_qml.core.flow_processor import FlowProcessor
 from askalot_qml.core.python_runner import sandbox_names
+from askalot_qml.core.questionnaire_shape import answer_cost
 from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.models.qml_state import SOURCE_RESPONDENT, QMLState
 from askalot_qml.predicate_ast import (
@@ -179,6 +180,9 @@ class Facts:
     # A walk was presented a place it had already answered and was ended
     # there: it is no completion.
     looped: bool = False
+    # The most answers one walk was asked for, finished or not, as the length
+    # measure counts them (``answer_cost``).
+    longest: int = 0
 
     @property
     def exhaustive(self) -> bool:
@@ -2003,6 +2007,7 @@ def explore(c: Case, max_runs: int = 400, prefill: dict[str, Any] | None = None)
     if prefill:
         processor.apply_external_inputs(state, dict(prefill))
     order = [item["id"] for item in c.doc["items"]]
+    costs = {item["id"]: answer_cost(item) for item in c.doc["items"]}
 
     def walk(current: QMLState, presented: list[Any]) -> None:
         if facts.runs >= max_runs:
@@ -2033,6 +2038,7 @@ def explore(c: Case, max_runs: int = 400, prefill: dict[str, Any] | None = None)
             return
         item_id = item["id"]
         facts.reached.add(item_id)
+        facts.longest = max(facts.longest, costs[item_id] + sum(costs[seen] for seen, _ in presented))
         for answer in c.answers[item_id]:
             branch = copy.deepcopy(current)
             result = FlowProcessor.from_cached_state(branch).process_item(

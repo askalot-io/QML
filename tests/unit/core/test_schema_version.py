@@ -414,7 +414,7 @@ class TestRadioLayout:
 #: with ``schema_path=None`` everywhere it is used
 #: (``tests/integration/test_qml_parsing.py``), so nothing has ever forced these
 #: documents through the schema. Listed rather than skipped so the gap is
-#: visible and so the sweep below still guards the other 31 fixtures.
+#: visible and so the sweep below still guards the other fixtures.
 _FIXTURES_THAT_DO_NOT_VALIDATE = frozenset(
     {
         "block_preconditions.qml",
@@ -423,8 +423,6 @@ _FIXTURES_THAT_DO_NOT_VALIDATE = frozenset(
         "cycles.qml",
         "dependencies.qml",
         "malformed_precondition.qml",
-        "quality_capped_group.qml",
-        "quality_inverted_order.qml",
         "scoring.qml",
     }
 )

@@ -18,7 +18,7 @@ when a codeBlock computes ``v`` with each construct:
   text value, ``None``, a boolean literal, a list, a
   dict, an annotated assignment, a walrus, a sandbox name, an item read
   without ``.outcome``) passes the gate with an ``inexact_condition`` warning
-  naming ``v`` and the construct, and D4 counts the condition as degraded (#2492)
+  naming ``v`` and the construct (#2492)
 - the construct is carried through a copy (``w = bool(k)``, ``v = w + 1``)
   and through a write that may not run (``if k > 9: v = 0``); a later
   verified write clears it after a literal bound to a name (``v = k`` after
@@ -56,8 +56,7 @@ when a codeBlock computes ``v`` with each construct:
 - each condition form inside the verified grammar finds a precondition no
   answer can satisfy (``unreachable_item``); each form outside it is left
   out whole: an impossible postcondition passes the gate with a
-  ``skipped_condition`` naming the construct, no verdict is claimed, and D4
-  counts the condition as degraded
+  ``skipped_condition`` naming the construct, and no verdict is claimed
 - a Textarea text comparison in a precondition claims neither NEVER nor ALWAYS
   and is reported once, as a skipped condition
 - every verified condition form lowers whole (none is left out), and a form
@@ -244,12 +243,6 @@ def _issues(result, issue_type: str) -> list[dict]:
     ]
 
 
-def _degraded(result) -> int:
-    return result.quality_report["dimensions"]["verification_coverage"]["metrics"][
-        "degraded_predicates"
-    ]
-
-
 @pytest.mark.integration
 @pytest.mark.z3
 @pytest.mark.parametrize("code", list(VERIFIED.values()), ids=list(VERIFIED))
@@ -275,7 +268,6 @@ def test_condition_reading_an_unlowered_variable_is_flagged(code: str, construct
     assert warnings[0]["severity"] == "warning"
     assert "'v'" in warnings[0]["message"]
     assert construct in warnings[0]["message"]
-    assert _degraded(result) > 0
 
 
 #: An ``if`` whose test only may raise on a blank answer is modelled exactly
@@ -306,7 +298,6 @@ def test_a_branch_test_that_only_may_raise_is_modelled_exactly(code: str) -> Non
     assert not result.ok
     assert _issues(result, "infeasible_postcondition"), result.issues
     assert not _issues(result, "inexact_condition"), result.issues
-    assert _degraded(result) == 0
 
 
 @pytest.mark.integration
@@ -324,7 +315,6 @@ def test_a_condition_under_an_unmodelled_branch_test_is_flagged(code: str, const
     assert warnings[0]["severity"] == "warning"
     assert "'v'" in warnings[0]["message"]
     assert construct in warnings[0]["message"]
-    assert _degraded(result) > 0
 
 
 def _blankable_document(code: str, predicate: str) -> str:
@@ -1382,7 +1372,6 @@ def test_a_copy_carries_the_construct_and_a_verified_write_clears_it() -> None:
     overwritten = evaluate_publish_gate_content(_document('v = "a"\nv = k'))
     assert _issues(overwritten, "infeasible_postcondition"), overwritten.issues
     assert not _issues(overwritten, "inexact_condition"), overwritten.issues
-    assert _degraded(overwritten) == 0
 
     # Any other statement outside the grammar may raise where the model cannot
     # tell: the write after it is not certain to run, and clears nothing.
@@ -1603,7 +1592,6 @@ def test_condition_outside_the_grammar_is_skipped_naming_the_construct(predicate
     assert len(skipped) == 1, result.issues
     assert skipped[0]["severity"] == "warning"
     assert f"uses {construct}," in skipped[0]["message"]
-    assert _degraded(result) > 0
 
 
 @pytest.mark.integration
@@ -1654,7 +1642,6 @@ def test_a_skipped_call_never_quotes_the_literal_it_is_called_on(caplog: pytest.
     assert len(skipped) == 1 and "uses a call (.strip)," in skipped[0]["message"], result.issues
     assert "a call (.strip)" in caplog.text
     reported = json.dumps([result.issues, result.quality_report], default=str)
-    assert "a call (.strip)" in json.dumps(result.quality_report, default=str)
     assert "private" not in reported
     assert "private" not in caplog.text
 
@@ -1705,7 +1692,6 @@ def test_a_verified_form_the_model_cannot_hold_is_still_a_skipped_condition() ->
     assert result.ok, result.errors
     skipped = [i for i in result.issues if i["type"] == "skipped_condition" and i["item_id"] == "t"]
     assert len(skipped) == 1 and UNMODELLED_FORM in skipped[0]["message"], result.issues
-    assert _degraded(result) > 0
 
 
 def _engine(document: str) -> QMLEngine:
@@ -2000,7 +1986,6 @@ def test_an_answer_code_stores_text_into_is_read_unverified(predicate: str) -> N
     warnings = _issues(result, "inexact_condition")
     assert len(warnings) == 1, result.issues
     assert "'q_a.outcome'" in warnings[0]["message"] and "a text value" in warnings[0]["message"]
-    assert _degraded(result) > 0
 
 
 @pytest.mark.integration

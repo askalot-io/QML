@@ -24,7 +24,7 @@ One entry point, and it takes CONTENT. ``evaluate_publish_gate_content`` is the
 whole gate: QML is canonical in Postgres, and a merge candidate is synthesised
 in memory and never belongs on disk at all, so neither caller holds a path.
 Everything that defines "sound" — the severity policy, the ``deep=True``
-hierarchy choice, the fail-closed branches, the advisory scorecard — lives in
+hierarchy choice, the fail-closed branches, the advisory shape report — lives in
 ``_analyze``, reached only from here, so there is no second definition of
 soundness to drift against.
 """
@@ -35,6 +35,11 @@ from typing import Any
 
 from askalot_qml.core.load_refusal import load_refusal
 from askalot_qml.core.qml_loader import QMLLoader
+from askalot_qml.core.questionnaire_shape import (
+    REASON_FAILED,
+    REASON_NOT_LOADED,
+    unavailable_shape_report,
+)
 from askalot_qml.core.validation_processor import ValidationProcessor
 from askalot_qml.messages import N_
 from askalot_qml.models import QMLState
@@ -111,13 +116,12 @@ class PublishGateResult:
     ``item_id`` / ``severity`` / ``type`` / ``message`` / ``suggestion``) so
     callers can render warnings even on a passing gate.
 
-    ``quality_report`` is the advisory D2–D8 design-quality scorecard computed
-    from the same validation artifacts (``compute_quality_report`` shape). It
-    is ``None`` exactly when the gate failed CLOSED before analysis produced
-    artifacts (missing file, load/schema failure, analysis crash) — the
-    "no artifacts" signal publish doors persist as "not assessed". A file that
-    loads and analyzes carries a report even when ``ok`` is False (an
-    error-severity issue), because the scorecard is soundness-independent.
+    ``quality_report`` is the questionnaire's shape, measured from the same
+    validation artifacts (``questionnaire_shape.compute_shape_report``). It informs
+    only and is there whether or not ``ok`` is True. It is never ``None``: where
+    nothing could be measured (content that does not load, an analysis that
+    crashed) every measure carries the reason, so a stored report says that the
+    version was looked at.
 
     ``proposed_order`` is the validation answer's ``proposed_order``
     (``ProposedOrder.advice``), set only when ``issues`` holds a
@@ -130,7 +134,7 @@ class PublishGateResult:
 
     ok: bool
     issues: list[dict[str, Any]] = field(default_factory=list)
-    quality_report: dict[str, Any] | None = None
+    quality_report: dict[str, Any] = field(default_factory=lambda: unavailable_shape_report(REASON_FAILED))
     proposed_order: list[str] | None = None
 
     @property
@@ -152,6 +156,7 @@ def _load_failure(kind: str, message: str, suggestion: str) -> PublishGateResult
                 "suggestion": suggestion,
             }
         ],
+        quality_report=unavailable_shape_report(REASON_NOT_LOADED if kind == "load_error" else REASON_FAILED),
     )
 
 
@@ -184,16 +189,13 @@ def _analyze(
             "Check the file structure; run validate_qml_file for details.",
         )
 
-    # Advisory design-quality scorecard, derived from the SAME processor's
-    # artifacts (no second load/Z3 pass) and reusing the ``issues`` already
-    # computed above (no redundant to_issues() walk). It never gates
-    # publication, so a scorecard failure degrades to None (not assessed)
-    # rather than failing an otherwise-sound gate.
+    # The shape informs only, so a failure to measure it is logged and said in
+    # the report, and an otherwise sound questionnaire stays publishable.
     try:
-        quality_report = processor.get_quality_report(issues=issues)
+        quality_report = processor.get_shape_report()
     except Exception as e:
-        log.warning(f"Publish-gate quality report failed for {source_label}: {e}")
-        quality_report = None
+        log.warning("Measuring the shape of %s failed: %s", source_label, e, exc_info=True)
+        quality_report = unavailable_shape_report(REASON_FAILED)
 
     ok = not any(i.get("severity") == "error" for i in issues)
     # ``to_issues`` already computed the proposal (it fails closed into a

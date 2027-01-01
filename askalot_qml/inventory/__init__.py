@@ -4,8 +4,9 @@
 and the row rules of a battery; ``warnings`` compares an inventory with a
 loaded QML and answers the disagreements; ``coverage`` reads goal coverage off
 the KPIs the entries name; ``view`` joins the two into the plain facts a
-readable document is drawn from. All four are pure functions over content the
-caller holds.
+readable document is drawn from; ``shape`` measures the two dimensions of a
+questionnaire's shape that need an inventory. All are pure functions over
+content the caller holds.
 """
 
 from askalot_qml.inventory.coverage import collection_modes, covering_links, goal_coverage
@@ -30,6 +31,7 @@ from askalot_qml.inventory.model import (
     serialize_inventory,
     without_kpis,
 )
+from askalot_qml.inventory.shape import depth_measure, focus_measure
 from askalot_qml.inventory.view import inventory_view_facts, item_hints
 from askalot_qml.inventory.warnings import (
     ENTRY_ITEM_KINDS,
@@ -57,7 +59,9 @@ __all__ = [
     "collection_modes",
     "construct_key",
     "covering_links",
+    "depth_measure",
     "empty_inventory",
+    "focus_measure",
     "goal_coverage",
     "inventory_view_facts",
     "inventory_warnings",

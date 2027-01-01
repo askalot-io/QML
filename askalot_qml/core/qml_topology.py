@@ -6,7 +6,7 @@ The interview asks items in file order (owner decision 2026-12-16), so
 is the one surface every reader of the order uses: ``FlowProcessor`` freezes
 ``topological_order`` into a survey's navigation path, ``StaticBuilder``
 lowers its conditions and codeBlocks in it, and the diagram IR, guard tree,
-path-based validation and scorecard read it, so the model and the walk agree
+path-based validation and shape measures read it, so the model and the walk agree
 on the order by construction.
 
 What the conditions wait for comes from ``asking_order``, computed from the
@@ -14,8 +14,7 @@ text alone (a census of what each condition and codeBlock reads and may bind,
 and the D91 accumulator rule). It is a diagnosis, not an order: an item
 written before what it waits for is a ``file_order_conflict``, a set of items
 waiting for each other a ``dependency_cycle``, and ``dependency_order`` (the
-order the file would satisfy every condition in) feeds the proposed order and
-the scorecard's order coherence.
+order the file would satisfy every condition in) feeds the proposed order.
 """
 
 import logging

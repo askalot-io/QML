@@ -61,6 +61,9 @@ codeBlocks write variables and answers in verified and unverified forms:
 - a precision ratchet: per lane, the number of items whose reachability
   verdict is exactly what the walks show equals the record, so a change
   that makes verdicts vaguer but still sound fails, and a gain is recorded
+- on every lane, the length measure (``core/questionnaire_shape.py``) is never
+  less than the most answers a walk was asked for, and where every answer is
+  tried, the interview it found is never longer than that
 - the lanes draw the same questionnaires as when their digests were
   recorded (a new construct goes into a new lane), and the CI seeds draw the
   constructs the census lists
@@ -669,6 +672,53 @@ def test_the_share_of_tight_verdicts_does_not_fall(name):
     tight, total = precision(lane, _PRECISION_SEEDS, max_runs)
 
     assert _against_the_record(name, tight, total) is None
+
+
+def _length_of(c: Case) -> dict:
+    return ValidationProcessor(QMLState(copy.deepcopy(c.doc))).get_shape_report()["measures"]["length"]
+
+
+@pytest.mark.parametrize("name", sorted(_PRECISION_LANES))
+def test_no_walk_is_asked_more_than_the_length(name):
+    """A tie that claims too much would make the maximum too low, and the
+    number would still look right. Each walk counts, finished or refused."""
+    lane, max_runs = _PRECISION_LANES[name]
+    measured = tight = 0
+    for seed in range(40):
+        c = lane(seed)
+        # The bound has to hold for the walks seen, so a few hundred will do.
+        facts, found = explore(c, min(max_runs, 1000)), _length_of(c)
+        if found["value"] is None:
+            continue
+        measured += 1
+        tight += found["value"] == facts.longest
+        assert facts.longest <= found["value"], (name, seed, facts.longest, found)
+    # Not vacuous: most lanes measure most cases, and some bounds are reached.
+    assert measured >= 25 and tight >= 1, (name, measured, tight)
+
+
+@pytest.mark.parametrize("name", ["block_case", "checkbox_case", "compound_case", "controls_case", "fold_case"])
+def test_the_interview_found_is_one_a_walk_can_take(name):
+    """The lanes whose answers can all be tried: a longest interview found that
+    no walk reaches would call a questionnaire too long that is not."""
+    lane, _ = _PRECISION_LANES[name]
+    compared = 0
+    for seed in range(40):
+        c = lane(seed)
+        for entry in c.doc["items"]:
+            spec = entry["input"]
+            if entry.get("kind", "Question") != "Question" or spec["control"] == "Range":
+                continue
+            if spec["control"] == "Checkbox":
+                ticks = sum(spec["labels"])
+                c.answers[entry["id"]] = [mask for mask in range(ticks + 1) if mask & ~ticks == 0]
+            elif "labels" in spec:
+                c.answers[entry["id"]] = list(spec["labels"])
+        facts, found = explore(c, 4000), _length_of(c)
+        if facts.exhaustive and found["found"] is not None:
+            compared += 1
+            assert found["found"] <= facts.longest, (name, seed, facts.longest, found)
+    assert compared >= 15, (name, compared)
 
 
 def test_the_precision_record_names_every_lane():

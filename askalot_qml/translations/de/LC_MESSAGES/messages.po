@@ -132,11 +132,11 @@ msgstr ""
 msgid "Call to disallowed function: %(name)s"
 msgstr "Aufruf einer nicht erlaubten Funktion: %(name)s"
 
-msgid "Code block error"
-msgstr "Fehler im codeBlock"
-
 msgid "Code block computed a fraction"
 msgstr "Der codeBlock hat einen nicht ganzzahligen Wert berechnet"
+
+msgid "Code block error"
+msgstr "Fehler im codeBlock"
 
 msgid "Code block left a value an item cannot hold"
 msgstr "codeBlock hinterließ einen Wert, den ein Item nicht annehmen kann"
@@ -301,37 +301,47 @@ msgid "No respondent can complete the questionnaire"
 msgstr "Keine befragte Person kann den Fragebogen abschließen"
 
 msgid ""
-"Not graded: an item is asked before what its conditions read, so the "
-"logic check classified no item."
+"Not available: an item is asked before what its conditions read, so the "
+"logic check could not follow the interview."
 msgstr ""
-"Nicht bewertet: Ein Item wird vor dem abgefragt, was seine Bedingungen "
-"lesen, daher hat die Logikprüfung kein Item klassifiziert."
-
-msgid "Not graded: the logic check classified no items."
-msgstr "Nicht bewertet: Die Logikprüfung hat keine Items klassifiziert."
+"Nicht verfügbar: Ein Item wird abgefragt, bevor vorliegt, was seine "
+"Bedingungen lesen, daher konnte die Logikprüfung dem Interview nicht folgen."
 
 msgid ""
-"Not graded: the logic check could not follow the order an interview asks "
-"the items in, so it classified no item."
+"Not available: the item inventory names no construct that is an opinion, a "
+"feeling, an evaluation, an intention or knowledge."
 msgstr ""
-"Nicht bewertet: Die Logikprüfung konnte der Reihenfolge, in der ein "
-"Interview die Items abfragt, nicht folgen und hat daher kein Item "
-"klassifiziert."
+"Nicht verfügbar: Das Item-Inventar nennt kein Konstrukt, das eine Meinung, "
+"ein Gefühl, eine Bewertung, eine Absicht oder Wissen ist."
 
 msgid ""
-"Not graded: the logic check left every item this dimension grades "
-"undecided."
+"Not available: the logic check could not decide who is asked any of the "
+"questions."
 msgstr ""
-"Nicht bewertet: Die Logikprüfung hat jedes Item, das diese Dimension "
-"bewertet, unentschieden gelassen."
+"Nicht verfügbar: Die Logikprüfung konnte für keine der Fragen entscheiden, "
+"wem sie gestellt wird."
 
-msgid "Not graded: the logic check did not finish."
-msgstr "Nicht bewertet: Die Logikprüfung wurde nicht abgeschlossen."
-
-msgid "Not graded: there are no numeric-input items to bound."
+msgid ""
+"Not available: the logic check could not follow the order an interview asks "
+"the items in."
 msgstr ""
-"Nicht bewertet: Es gibt keine Items mit numerischer Eingabe, die begrenzt"
-" werden könnten."
+"Nicht verfügbar: Die Logikprüfung konnte der Reihenfolge, in der ein "
+"Interview die Items abfragt, nicht folgen."
+
+msgid "Not available: the logic check did not finish."
+msgstr "Nicht verfügbar: Die Logikprüfung wurde nicht abgeschlossen."
+
+msgid "Not available: the measurement failed."
+msgstr "Nicht verfügbar: Die Messung ist fehlgeschlagen."
+
+msgid "Not available: the questionnaire asks no questions."
+msgstr "Nicht verfügbar: Der Fragebogen stellt keine Fragen."
+
+msgid "Not available: the questionnaire could not be loaded."
+msgstr "Nicht verfügbar: Der Fragebogen konnte nicht geladen werden."
+
+msgid "Not available: the questionnaire has no item inventory."
+msgstr "Nicht verfügbar: Der Fragebogen hat kein Item-Inventar."
 
 msgid "Ordered comparison that includes out-of-scale answers"
 msgstr "Größenvergleich, der Antworten außerhalb der Skala einschließt"
@@ -571,4 +581,3 @@ msgstr "eine Potenz mit negativem Exponenten"
 #, python-format
 msgid "the number %(value)s"
 msgstr "die Zahl %(value)s"
-

@@ -2230,8 +2230,8 @@ class ValidationProcessor:
 
         WARNING, not ERROR: the shape is fielded in live instruments (BRFSS's
         ``q_cdem_01.outcome >= q_cchc_13.outcome`` excluded 58 of 60 surveys from
-        Bronze) and a publish-blocking error would strand them. It shows in the
-        quality report and never flips Portor's error-only ``is_valid`` gate.
+        Bronze) and a publish-blocking error would strand them. It shows
+        among the findings and never flips Portor's error-only ``is_valid`` gate.
         """
         builder = self.engine.static_builder
 
@@ -3807,33 +3807,24 @@ class ValidationProcessor:
 
         return base_report
 
-    def get_quality_report(self, issues: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-        """Compute the D2-D8 quality scorecard over this validation's artifacts.
+    def get_shape_report(self) -> dict[str, Any]:
+        """The questionnaire's shape, measured from this validation's artifacts
+        (:func:`askalot_qml.core.questionnaire_shape.compute_shape_report`).
 
-        Thin delegate to :func:`askalot_qml.core.quality_metrics.compute_quality_report`
-        — the scorecard is a *consumer* of validation artifacts, not a
-        validation level, so the metric definitions live in their own module.
-        Advisory only: nothing here feeds ``is_valid`` or the publish gate.
-
-        Args:
-            issues: Pre-computed ``to_issues()`` output. Callers that already
-                have it (the publish gate computes it first) pass it to avoid a
-                redundant second walk; ``None`` falls back to computing it here.
+        It informs only: nothing here feeds ``is_valid`` or the publish gate. It
+        solves in a context and on an allowance of its own, so asking for it
+        before ``to_issues`` changes no verdict.
         """
-        from askalot_qml.core.quality_metrics import compute_quality_report
+        from askalot_qml.core.questionnaire_shape import compute_shape_report
 
-        if issues is None:
-            issues = self.to_issues()
         classifications = self.get_item_classifications()
-        return compute_quality_report(
+        return compute_shape_report(
             state=self.state,
             topology=self.engine.topology,
             builder=self.engine.static_builder,
-            # A part of the verdicts is no ground for a grade.
+            # A part of the verdicts is no ground for a number.
             classifications={} if _ITEM_VERDICTS in self._failed_checks else classifications,
             postcondition_records=self._get_postcondition_records(),
-            issues=issues,
-            hygiene_checked=_HYGIENE not in self._failed_checks,
         )
 
     def get_statistics(self) -> dict[str, Any]:

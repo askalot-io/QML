@@ -132,11 +132,11 @@ msgstr ""
 msgid "Call to disallowed function: %(name)s"
 msgstr "Appel d'une fonction non autorisée : %(name)s"
 
-msgid "Code block error"
-msgstr "Erreur dans un bloc de code"
-
 msgid "Code block computed a fraction"
 msgstr "Le bloc de code a produit une fraction"
+
+msgid "Code block error"
+msgstr "Erreur dans un bloc de code"
 
 msgid "Code block left a value an item cannot hold"
 msgstr "Le bloc de code a laissé une valeur qu'un élément n'accepte pas"
@@ -301,34 +301,48 @@ msgid "No respondent can complete the questionnaire"
 msgstr "Aucun répondant ne peut terminer le questionnaire"
 
 msgid ""
-"Not graded: an item is asked before what its conditions read, so the "
-"logic check classified no item."
+"Not available: an item is asked before what its conditions read, so the "
+"logic check could not follow the interview."
 msgstr ""
-"Non noté : un élément est posé avant ce que lisent ses conditions ; la "
-"vérification logique n'a donc classé aucun élément."
-
-msgid "Not graded: the logic check classified no items."
-msgstr "Non noté : la vérification logique n'a classé aucun élément."
+"Non disponible : un élément est posé avant ce que lisent ses conditions ; "
+"la vérification logique n'a donc pas pu suivre l'entretien."
 
 msgid ""
-"Not graded: the logic check could not follow the order an interview asks "
-"the items in, so it classified no item."
+"Not available: the item inventory names no construct that is an opinion, a "
+"feeling, an evaluation, an intention or knowledge."
 msgstr ""
-"Non noté : la vérification logique n'a pas pu suivre l'ordre dans lequel "
-"un entretien pose les éléments ; elle n'a donc classé aucun élément."
+"Non disponible : l'inventaire des items ne nomme aucun construit qui soit "
+"une opinion, un sentiment, une évaluation, une intention ou une "
+"connaissance."
 
 msgid ""
-"Not graded: the logic check left every item this dimension grades "
-"undecided."
+"Not available: the logic check could not decide who is asked any of the "
+"questions."
 msgstr ""
-"Non noté : la vérification logique a laissé indécis tous les éléments que"
-" cette dimension note."
+"Non disponible : la vérification logique n'a pu déterminer pour aucune "
+"question à qui elle est posée."
 
-msgid "Not graded: the logic check did not finish."
-msgstr "Non noté : la vérification logique ne s'est pas terminée."
+msgid ""
+"Not available: the logic check could not follow the order an interview asks "
+"the items in."
+msgstr ""
+"Non disponible : la vérification logique n'a pas pu suivre l'ordre dans "
+"lequel un entretien pose les éléments."
 
-msgid "Not graded: there are no numeric-input items to bound."
-msgstr "Non noté : aucun élément à saisie numérique n'est à borner."
+msgid "Not available: the logic check did not finish."
+msgstr "Non disponible : la vérification logique ne s'est pas terminée."
+
+msgid "Not available: the measurement failed."
+msgstr "Non disponible : la mesure a échoué."
+
+msgid "Not available: the questionnaire asks no questions."
+msgstr "Non disponible : le questionnaire ne pose aucune question."
+
+msgid "Not available: the questionnaire could not be loaded."
+msgstr "Non disponible : le questionnaire n'a pas pu être chargé."
+
+msgid "Not available: the questionnaire has no item inventory."
+msgstr "Non disponible : le questionnaire n'a pas d'inventaire des items."
 
 msgid "Ordered comparison that includes out-of-scale answers"
 msgstr "Comparaison d'ordre qui inclut des réponses hors échelle"
@@ -567,4 +581,3 @@ msgstr "une puissance à exposant négatif"
 #, python-format
 msgid "the number %(value)s"
 msgstr "le nombre %(value)s"
-
